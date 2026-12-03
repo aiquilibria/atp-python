@@ -7,6 +7,7 @@ Handles configuration from environment variables and direct parameters.
 import json
 import logging
 import os
+import ssl
 
 from dotenv import load_dotenv
 
@@ -35,6 +36,7 @@ class ATPConfig:
         proof_storage_required: bool = True,
         proof_db_path: str | None = None,
         signing_key: SigningKey | None = None,
+        tls_context: ssl.SSLContext | None = None,
     ):
         """
         Initialize ATP configuration.
@@ -58,6 +60,10 @@ class ATPConfig:
                 ATP_SIGNING_KEY env var (``{"kty": "AKP", "alg": "ML-DSA-65",
                 "kid": …, "priv": …}``). Generate one with ``SigningKey.generate()``
                 and keep it: the private key never leaves the system's control.
+            tls_context: The client TLS context for https transport. Defaults to
+                ``atp.core.transport.pq_ssl_context()``: TLS 1.3 with key exchange
+                restricted to X25519MLKEM768 (spec §7.7). Pass your own only if it
+                enforces the same.
         """
         # Load from environment variables if not provided
         self.api_key = api_key or os.getenv("ATP_API_KEY")
@@ -93,6 +99,7 @@ class ATPConfig:
         )
 
         self.signing_key = signing_key or _signing_key_from_env()
+        self.tls_context = tls_context
 
         # Validate required fields
         if not self.api_key:

@@ -6,8 +6,10 @@ HTTP client for communicating with the AIquilibria backend.
 
 import asyncio
 import logging
+import ssl
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import UUID
 
 import httpx
@@ -55,6 +57,7 @@ from atp.core.signed_requests import (
     challenge_invocation,
     with_jsonrpc_params,
 )
+from atp.core.transport import is_loopback, pq_ssl_context
 from atp.core.verification import check_proof_hashes, compare_with_sketch, verify_outcome
 
 logger = logging.getLogger(__name__)
@@ -115,14 +118,34 @@ class ATPClient:
         # from the client's exchange_url e.g. when behind a reverse proxy).
         self._system_uris: dict[str, str] = {}  # system_id -> system_uri
         self._system_types: dict[str, str] = {}  # system_id -> type ("agent"/"construct"/…)
+        self._tls_context: ssl.SSLContext | None = None
         # The registered signing key (spec §4.6); defaults to config.signing_key.
         self._signing_key: SigningKey | None = config.signing_key
+
+    def tls_verify(self, url: str) -> ssl.SSLContext | bool:
+        """
+        The TLS configuration for a request to ``url`` (spec §7.7): for ``https``, a
+        context requiring TLS 1.3 with X25519MLKEM768 (``config.tls_context`` when
+        given, else ``pq_ssl_context()``). Plain HTTP is not ATP transport; it is
+        tolerated for development on this host and logged otherwise.
+
+        Raises:
+            TransportSecurityError: If post-quantum TLS cannot be configured
+        """
+        if urlsplit(url).scheme == "https":
+            if self._tls_context is None:
+                self._tls_context = self.config.tls_context or pq_ssl_context()
+            return self._tls_context
+        if url and not is_loopback(url):
+            logger.warning(f"{url} is not served over TLS; ATP transport requires TLS 1.3 (§7.7)")
+        return True
 
     async def __aenter__(self):
         """Async context manager entry."""
         self._http_client = httpx.AsyncClient(
             base_url=self.config.exchange_url,
             timeout=self.config.commit_timeout,
+            verify=self.tls_verify(self.config.exchange_url or ""),
             headers={
                 "Authorization": f"Bearer {self.config.api_key}",
                 "Content-Type": "application/json",
@@ -156,6 +179,7 @@ class ATPClient:
             self._http_client = httpx.AsyncClient(
                 base_url=base_url,
                 timeout=self.config.commit_timeout,
+                verify=self.tls_verify(base_url),
                 headers={
                     "Authorization": f"Bearer {self.config.api_key}",
                     "Content-Type": "application/json",
@@ -951,7 +975,9 @@ class ATPClient:
             logger.info(f"Challenging agent at {agent_url} for task {task_id}...")
 
             # Create a temporary client for the agent URL
-            async with httpx.AsyncClient(timeout=self.config.commit_timeout) as agent_client:
+            async with httpx.AsyncClient(
+                timeout=self.config.commit_timeout, verify=self.tls_verify(agent_url)
+            ) as agent_client:
                 response = await agent_client.post(agent_url, json=request_payload)
 
                 if response.status_code != 200:

@@ -1,0 +1,184 @@
+"""Post-quantum TLS 1.3 for ATP transport (spec v0.3 §7.7).
+
+The handshake tests run a local ``openssl s_server`` (OpenSSL 3.5 or later) offering
+only X25519MLKEM768, and another offering only X25519; they are skipped when this
+interpreter's ssl module or the openssl binary lacks ML-KEM.
+"""
+
+import shutil
+import socket
+import ssl
+import subprocess
+import time
+
+import pytest
+
+from atp.core import ATPClient, ATPConfig, transport
+from atp.core.transport import (
+    PERMITTED_GROUPS,
+    TransportSecurityError,
+    is_loopback,
+    pq_ssl_context,
+    pq_tls_support,
+)
+
+
+def test_permitted_groups_are_ml_kem_only():
+    assert PERMITTED_GROUPS[0] == "X25519MLKEM768"
+    assert all("MLKEM" in g for g in PERMITTED_GROUPS)
+    for classical in (["X25519"], ["X25519MLKEM768", "X25519"], ["secp256r1"], []):
+        with pytest.raises(TransportSecurityError, match="groups"):
+            pq_ssl_context(classical)
+
+
+def test_openssl_without_ml_kem_is_refused(monkeypatch):
+    monkeypatch.setattr(transport.ssl, "OPENSSL_VERSION_INFO", (3, 0, 0, 16, 0))
+    monkeypatch.setattr(transport.ssl, "OPENSSL_VERSION", "OpenSSL 3.0.16 11 Feb 2025")
+    supported, reason = pq_tls_support()
+    assert not supported and "OpenSSL 3.0.16" in reason and "3.5" in reason
+    with pytest.raises(TransportSecurityError, match="X25519MLKEM768"):
+        pq_ssl_context()
+
+
+def test_client_uses_the_configured_context_for_https():
+    ctx = ssl.create_default_context()
+    client = ATPClient(
+        ATPConfig(api_key="k", exchange_url="https://exchange.example.com", tls_context=ctx)
+    )
+    assert client.tls_verify("https://exchange.example.com") is ctx
+    assert client.tls_verify("http://localhost:8080") is True
+
+
+def test_plain_http_beyond_this_host_is_logged(caplog):
+    client = ATPClient(ATPConfig(api_key="k", exchange_url="http://exchange.example.com"))
+    assert client.tls_verify("http://exchange.example.com") is True
+    assert "TLS 1.3" in caplog.text
+    assert is_loopback("http://127.0.0.1:9") and is_loopback("http://agent.localhost")
+    assert not is_loopback("http://exchange.example.com")
+
+
+def test_client_refuses_https_without_pq_tls(monkeypatch):
+    monkeypatch.setattr("atp.core.client.pq_ssl_context", transport.pq_ssl_context)
+    monkeypatch.setattr(transport.ssl, "OPENSSL_VERSION_INFO", (3, 0, 0, 16, 0))
+    client = ATPClient(ATPConfig(api_key="k", exchange_url="https://exchange.example.com"))
+    with pytest.raises(TransportSecurityError):
+        client._get_client()
+
+
+# ---------------------------------------------------------------------------
+# Real handshakes against openssl s_server
+# ---------------------------------------------------------------------------
+
+
+def _openssl_with_ml_kem() -> str | None:
+    binary = shutil.which("openssl")
+    if not binary:
+        return None
+    out = subprocess.run([binary, "list", "-kem-algorithms"], capture_output=True, text=True)
+    return binary if "ML-KEM-768" in out.stdout else None
+
+
+OPENSSL = _openssl_with_ml_kem()
+needs_pq = pytest.mark.skipif(
+    not (pq_tls_support()[0] and OPENSSL),
+    reason="needs an ssl module and an openssl binary with ML-KEM (OpenSSL 3.5+): "
+    + ssl.OPENSSL_VERSION,
+)
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+@pytest.fixture
+def certificate(tmp_path):
+    key, cert = tmp_path / "key.pem", tmp_path / "cert.pem"
+    subprocess.run(
+        [
+            OPENSSL,
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-keyout",
+            str(key),
+            "-out",
+            str(cert),
+            "-days",
+            "1",
+            "-nodes",
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "subjectAltName=DNS:localhost",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return key, cert
+
+
+def _server(certificate, groups: str):
+    key, cert = certificate
+    port = _free_port()
+    proc = subprocess.Popen(
+        [
+            OPENSSL,
+            "s_server",
+            "-quiet",
+            "-accept",
+            str(port),
+            "-cert",
+            str(cert),
+            "-key",
+            str(key),
+            "-tls1_3",
+            "-groups",
+            groups,
+            "-www",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    for _ in range(50):
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=0.1).close()
+            break
+        except OSError:
+            time.sleep(0.05)
+    return proc, port
+
+
+def _handshake(ctx: ssl.SSLContext, port: int) -> str:
+    with socket.create_connection(("127.0.0.1", port)) as raw:
+        with ctx.wrap_socket(raw, server_hostname="localhost") as tls:
+            group = getattr(tls, "group", lambda: None)()
+            return f"{tls.version()} {group}"
+
+
+@needs_pq
+def test_handshake_with_a_post_quantum_server(certificate):
+    proc, port = _server(certificate, "X25519MLKEM768")
+    try:
+        ctx = pq_ssl_context(cafile=str(certificate[1]))
+        assert _handshake(ctx, port).startswith("TLSv1.3")
+    finally:
+        proc.terminate()
+
+
+@needs_pq
+def test_no_handshake_with_a_classical_only_server(certificate):
+    proc, port = _server(certificate, "X25519:secp256r1")
+    try:
+        ctx = pq_ssl_context(cafile=str(certificate[1]))
+        with pytest.raises(ssl.SSLError):
+            _handshake(ctx, port)
+        # A default context would have downgraded to classical key exchange.
+        default = ssl.create_default_context(cafile=str(certificate[1]))
+        assert _handshake(default, port).startswith("TLSv1.3")
+    finally:
+        proc.terminate()

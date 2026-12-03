@@ -445,7 +445,7 @@ async def challenge_and_verify(
         return {}, False, f"Cannot sign the Challenge: {e}"
 
     try:
-        async with httpx.AsyncClient() as http_client:
+        async with httpx.AsyncClient(verify=client.tls_verify(agent_url)) as http_client:
             response = await http_client.post(agent_url, json=request_payload, timeout=30.0)
             response.raise_for_status()
             data = response.json()
