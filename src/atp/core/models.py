@@ -1,7 +1,7 @@
 """
 ATP Data Models
 
-Data structures for ATP proofs and commits — ATP spec v0.2 (v0.2.1).
+Data structures for ATP proofs and commits — ATP spec v0.3 (v0.3.0).
 """
 
 from datetime import datetime
@@ -17,8 +17,8 @@ from atp.core.hashing import canonical_timestamp, dependency_to_proof_entry
 # Protocol versions
 # ---------------------------------------------------------------------------
 
-SPEC_VERSION = "0.2.1"
-SPEC_URI = "https://agenttrustprotocol.org/spec/v0.2"
+SPEC_VERSION = "0.3.0"
+SPEC_URI = "https://agenttrustprotocol.org/spec/v0.3"
 ONTOLOGY_VERSION = "0.2.1"
 ONTOLOGY_URI = "https://agenttrustprotocol.org/ontology/v0.2.1"
 
@@ -119,7 +119,7 @@ class ATPMetadata(BaseModel):
     ATP protocol metadata for a proof sketch (spec v0.2 §5.1).
 
     Attributes:
-        spec_version: ATP spec version (defaults to ``SPEC_VERSION``, "0.2.1")
+        spec_version: ATP spec version (defaults to ``SPEC_VERSION``, "0.3.0")
         spec_uri: URI of the spec document
         system_uri: Full URI of the system: {exchange_base_url}/systems/{system_id}
         system_type: "agent", "toolbox", or "construct"

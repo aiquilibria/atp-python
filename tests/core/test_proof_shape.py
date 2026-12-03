@@ -141,8 +141,8 @@ class TestProofSketchSerialization:
         assert data["dependencies"] == [EXPECTED_ENTRY]
         assert data["cryptography"]["dependencies_hash"] == VECTOR_DEPS_HASH
         meta = data["atp_metadata"]
-        assert meta["spec_version"] == SPEC_VERSION == "0.2.1"
-        assert meta["spec_uri"] == "https://agenttrustprotocol.org/spec/v0.2"
+        assert meta["spec_version"] == SPEC_VERSION == "0.3.0"
+        assert meta["spec_uri"] == "https://agenttrustprotocol.org/spec/v0.3"
         ontology = meta["classification"]["ontology"]
         assert ontology["ontology_version"] == ONTOLOGY_VERSION == "0.2.1"
         assert ontology["ontology_uri"] == ONTOLOGY_URI

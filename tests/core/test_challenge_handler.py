@@ -102,7 +102,7 @@ async def test_authorized_challenge_returns_full_proof_record(handler, exchange)
         "storage",
     }
     assert result["atp_metadata"]["task_id"] == TASK_ID
-    assert result["atp_metadata"]["spec_version"] == "0.2.1"
+    assert result["atp_metadata"]["spec_version"] == "0.3.0"
     assert result["invocation"] == {
         "method": "query",
         "trigger": {"source": "user_api"},

@@ -1,5 +1,5 @@
 """
-ATP Core Module — ATP spec v0.2 (v0.2.1)
+ATP Core Module — ATP spec v0.3 (v0.3.0, draft)
 
 Framework-agnostic implementation of the Agent Trust Protocol.
 """
