@@ -45,19 +45,27 @@ def sign_commit(key: SigningKey, did: str, proof_hash: str) -> dict[str, str]:
 
 
 def verify_commit_signature(
-    signature: Any, proof_hash: str, keys: list[RegisteredKey], at: datetime
+    signature: Any,
+    proof_hash: str,
+    keys: list[RegisteredKey],
+    at: datetime,
+    *,
+    did: str | None = None,
 ) -> bool:
     """
     True when ``signature`` is a valid ``system_signature`` over ``proof_hash`` by the
     key its ``kid`` names among ``keys`` (the system's key history), valid at ``at``
-    (the Exchange's receipt time, spec §11.6).
+    (the Exchange's receipt time, spec §11.6). With ``did``, the ``kid`` must be a
+    key of that DID.
     """
     if not isinstance(signature, dict):
         return False
     alg, kid, sig = signature.get("alg"), signature.get("kid"), signature.get("sig")
     if not isinstance(kid, str) or not isinstance(sig, str):
         return False
-    kid = kid.rsplit("#", 1)[-1]
+    kid_did, _, kid = kid.rpartition("#")
+    if did is not None and kid_did != did:
+        return False
     try:
         sig_bytes = b64url_decode(sig)
     except ATPKeyError:
