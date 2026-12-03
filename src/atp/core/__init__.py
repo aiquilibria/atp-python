@@ -4,6 +4,7 @@ ATP Core Module — ATP spec v0.2 (v0.2.1)
 Framework-agnostic implementation of the Agent Trust Protocol.
 """
 
+from atp.core.challenge import ChallengeHandler, ChallengePolicy, challenge_result
 from atp.core.client import ATPClient
 from atp.core.config import ATPConfig
 from atp.core.exceptions import (
@@ -68,6 +69,10 @@ from atp.core.utils import ATPResponseWrapper, ATPTaskContext, atp_response, atp
 __all__ = [
     # Client
     "ATPClient",
+    # Challenge (target side)
+    "ChallengeHandler",
+    "ChallengePolicy",
+    "challenge_result",
     # Config
     "ATPConfig",
     # Exceptions

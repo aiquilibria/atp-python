@@ -27,6 +27,7 @@ from atp.core import (
     SystemRegistration,
     hash_with_prefix,
 )
+from atp.core.challenge import ChallengeHandler, ChallengePolicy, challenge_result
 from atp.core.exceptions import ATPProofNotFoundError
 from atp.core.hashing import compute_dependencies_hash
 from atp.core.models import DEFAULT_CLASSIFICATION, SPEC_URI, SPEC_VERSION
@@ -110,7 +111,12 @@ class FrameworkAdapter(ABC):
                 stored_proof = await self.proof_store.get(task_id)
                 if not stored_proof:
                     raise ProofNotFoundError(f"No proof for task {task_id}")
-                return stored_proof
+                return challenge_result(stored_proof)
+
+    To serve the JSON-RPC ``atp.challenge`` endpoint itself (challenger validation
+    against the Exchange and the spec §12.2 error codes), use
+    ``atp.core.ChallengeHandler`` — ``MinimalAdapter.handle_challenge`` shows the
+    wiring.
     """
 
     @abstractmethod
@@ -174,20 +180,25 @@ class MinimalAdapter(FrameworkAdapter):
             response="4"
         )
 
-        # On challenge
-        proof = await adapter.on_challenge(task_id=task_id)
+        # On challenge — mount handle_challenge on the registered url
+        response = await adapter.handle_challenge(request_body)
     """
 
-    def __init__(self, config: "ATPConfig"):
+    def __init__(self, config: "ATPConfig", challenge_policy: ChallengePolicy | None = None):
         """
         Initialize minimal adapter.
 
         Args:
             config: ATP configuration
+            challenge_policy: Optional policy that may bar registered challengers
+                (see ``ChallengeHandler``)
         """
         self.config = config
         self.proof_store = InMemoryProofStore(config)
         self.client = ATPClient(config)
+        self.challenge_handler = ChallengeHandler(
+            self.proof_store, self.client, policy=challenge_policy
+        )
         self.system_id: str | None = None
         self._system_uri: str | None = None
 
@@ -355,13 +366,27 @@ class MinimalAdapter(FrameworkAdapter):
         }
 
     async def on_challenge(self, task_id: str, **kwargs) -> dict[str, Any]:
-        """Retrieve full proof from local storage for challenge-response."""
+        """
+        Retrieve the full proof record for an already-authorized challenge.
+
+        Performs no challenger validation; serve the endpoint with
+        ``handle_challenge`` instead.
+        """
         stored_proof = await self.proof_store.get(task_id)
 
         if not stored_proof:
             raise ATPProofNotFoundError(f"No proof found for task {task_id}")
 
-        return stored_proof.model_dump(mode="json")
+        return challenge_result(stored_proof)
+
+    async def handle_challenge(self, request: Any) -> dict[str, Any] | None:
+        """
+        Serve one JSON-RPC 2.0 ``atp.challenge`` request (spec §12.2).
+
+        Validates the challenger against the Exchange, then returns the full proof
+        record or a JSON-RPC error (``-32001``/``-32002``/``-32003``).
+        """
+        return await self.challenge_handler.handle(request)
 
 
 __all__ = [
