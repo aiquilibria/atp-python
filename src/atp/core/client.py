@@ -177,15 +177,17 @@ class ATPClient:
                 endpoint). The Exchange performs a HEAD check and stores the result
                 in ``url_verified``. Required for marketplace publishing.
             proof_ttl_seconds: How long this system retains full proofs for
-                challenge-response (seconds). When ``None`` the Exchange applies
-                its own default (90 days). Surfaced in the dashboard so operators
-                can see the declared retention window.
+                challenge-response (seconds). Defaults to the local retention,
+                ``config.proof_ttl_seconds``. A system MUST retain each Proof at
+                least for the value it registers (spec §5.1), so a value above the
+                local retention is refused.
 
         Returns:
             SystemRegistration with system_uri, url_verified, and metadata
 
         Raises:
-            ATPRegistrationError: If registration fails
+            ATPRegistrationError: If registration fails, or the registered
+                retention exceeds the local retention (spec §5.1)
             ATPNetworkError: If network communication fails
             ATPAuthError: If API key authentication fails
 
@@ -215,6 +217,17 @@ class ATPClient:
             print(f"URL verified:  {registration.url_verified}")
             ```
         """
+        # Spec §5.1: local retention must cover the registered proof_ttl_seconds.
+        local_ttl = self.config.proof_ttl_seconds
+        if proof_ttl_seconds is None:
+            proof_ttl_seconds = local_ttl
+        elif proof_ttl_seconds > local_ttl:
+            raise ATPRegistrationError(
+                f"proof_ttl_seconds={proof_ttl_seconds} exceeds the local retention "
+                f"config.proof_ttl_seconds={local_ttl}; a system must retain each Proof "
+                "at least for the value it registers (spec §5.1)"
+            )
+
         # Check if already registered in this session
         if name in self._registered_systems:
             logger.info(
@@ -281,6 +294,14 @@ class ATPClient:
                 url_verified=data.get("url_verified", False),
                 proof_ttl_seconds=data.get("proof_ttl_seconds"),
             )
+
+            registered_ttl = registration.proof_ttl_seconds
+            if registered_ttl is not None and registered_ttl > local_ttl:
+                raise ATPRegistrationError(
+                    f"The Exchange registered proof_ttl_seconds={registered_ttl}, above the "
+                    f"local retention config.proof_ttl_seconds={local_ttl} (spec §5.1); "
+                    "raise the local retention or register a shorter window"
+                )
 
             # Cache the system_id, authoritative system_uri, and system type
             self._registered_systems[name] = registration.system_id

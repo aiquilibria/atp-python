@@ -140,6 +140,56 @@ class TestATPClientRegistration:
             assert registration.capabilities_registered == 0
             assert atp_client._registered_systems["TestAgent"] == "test-system-id"
 
+    @staticmethod
+    def _registering(atp_client, **response_fields):
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.json.return_value = {
+            "system_uri": "http://test.example.com/systems/test-system-id",
+            "system_id": "test-system-id",
+            "registered_at": "2026-01-19T12:00:00Z",
+            "status": "active",
+            "capabilities_registered": 0,
+            **response_fields,
+        }
+        mock_http_client = AsyncMock()
+        mock_http_client.post = AsyncMock(return_value=mock_response)
+        return patch.object(atp_client, "_get_client", return_value=mock_http_client), mock_http_client
+
+    @pytest.mark.asyncio
+    async def test_registers_local_retention_by_default(self, atp_client):
+        """Spec §5.1: the registered window defaults to what the system retains locally."""
+        patcher, http = self._registering(atp_client)
+        with patcher:
+            await atp_client.register_system(name="A")
+        payload = http.post.call_args.kwargs["json"]
+        assert payload["proof_ttl_seconds"] == atp_client.config.proof_ttl_seconds
+
+    @pytest.mark.asyncio
+    async def test_refuses_registered_ttl_above_local_retention(self, atp_client):
+        patcher, http = self._registering(atp_client)
+        with patcher, pytest.raises(ATPRegistrationError, match="local retention"):
+            await atp_client.register_system(
+                name="A", proof_ttl_seconds=atp_client.config.proof_ttl_seconds + 1
+            )
+        http.post.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_shorter_registered_ttl_is_allowed(self, atp_client):
+        patcher, http = self._registering(atp_client, proof_ttl_seconds=3600)
+        with patcher:
+            reg = await atp_client.register_system(name="A", proof_ttl_seconds=3600)
+        assert reg.proof_ttl_seconds == 3600
+
+    @pytest.mark.asyncio
+    async def test_refuses_exchange_registered_ttl_above_local_retention(self, atp_client):
+        patcher, _ = self._registering(
+            atp_client, proof_ttl_seconds=atp_client.config.proof_ttl_seconds * 10
+        )
+        with patcher, pytest.raises(ATPRegistrationError, match="local retention"):
+            await atp_client.register_system(name="A")
+        assert "A" not in atp_client._registered_systems
+
     @pytest.mark.asyncio
     async def test_registration_caching(self, atp_client):
         """Test that registration is cached and not repeated."""
