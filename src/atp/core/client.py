@@ -50,6 +50,11 @@ from atp.core.models import (
     SystemRegistration,
 )
 from atp.core.proof import is_valid_task_id
+from atp.core.signed_requests import (
+    SignedEnvelopes,
+    challenge_invocation,
+    with_jsonrpc_params,
+)
 from atp.core.verification import check_proof_hashes, compare_with_sketch, verify_outcome
 
 logger = logging.getLogger(__name__)
@@ -815,6 +820,57 @@ class ATPClient:
         )
         return verified, message, dependency
 
+    def target_did(self, system_id: str) -> str:
+        """The DID of a system registered at this client's Exchange (spec §4.6)."""
+        return did_from_system_uri(f"{self.exchange_base_uri()}/systems/{system_id}")
+
+    def challenge_request(
+        self,
+        task_id: str,
+        target_did: str,
+        *,
+        caller_task_id: str | None = None,
+        request_id: int | str = 1,
+    ) -> dict[str, Any]:
+        """
+        Build a signed ``atp.challenge`` JSON-RPC request (spec §7.5, §10, §12.2).
+
+        ``params.atp_invocation`` carries a UCAN invocation signed with this
+        system's registered key: ``iss`` this system, ``sub`` the target,
+        ``cmd`` ``/atp/challenge``, ``args`` ``{"task_id": …}``, and
+        ``meta.atp.caller_task_id`` when the Challenge is made within a Task.
+        ``params.challenger`` names this system as in the example of §12.2.
+
+        Raises:
+            RuntimeError: If no system is registered or no signing key is configured
+        """
+        system_id, did, key = self.system_id, self.did, self._signing_key
+        if system_id is None or did is None or key is None:
+            raise RuntimeError(
+                "Signing a challenge needs a registered system and its signing key "
+                "(spec §7.5). Call register_system() first."
+            )
+        invocation = challenge_invocation(
+            key, iss=did, target=target_did, task_id=task_id, caller_task_id=caller_task_id
+        )
+        params: dict[str, Any] = {
+            "task_id": task_id,
+            "challenger": {
+                "system_id": system_id,
+                "atp_exchange_url": self.config.exchange_url,
+                "system_type": self._system_types.get(system_id, "agent"),
+                "system_name": next(
+                    (n for n, i in self._registered_systems.items() if i == system_id), ""
+                ),
+            },
+        }
+        return {
+            "jsonrpc": "2.0",
+            "method": "atp.challenge",
+            "params": with_jsonrpc_params(params, SignedEnvelopes.of(invocation)),
+            "id": request_id,
+        }
+
     async def challenge(
         self,
         agent_url: str,
@@ -822,14 +878,16 @@ class ATPClient:
         verify: bool = True,
         assessor_task_id: str | None = None,
         target_system_id: str | None = None,
+        target_did: str | None = None,
     ) -> tuple[Proof, bool, str]:
         """
         Challenge an ATP-compliant agent to provide proof for a task and verify it.
 
-        Sends a JSON-RPC challenge (including this agent's identity for accountability),
-        receives the full Proof (spec §5.1), then verifies it against the ATP
-        Exchange in a single call — hashing the received objects exactly as received.  Callers just inspect the returned ``(verified, message)``
-        — they never need to touch raw hashes or proof fields.
+        Sends a signed JSON-RPC challenge (spec §7.5, §10), receives the full Proof
+        (spec §5.1), then verifies it against the ATP Exchange in a single call —
+        hashing the received objects exactly as received. Callers just inspect the
+        returned ``(verified, message)`` — they never need to touch raw hashes or
+        proof fields.
 
         After a definite verdict, the client automatically reports an integrity
         assessment (``verified`` or ``compromised``) to the ATP Exchange; nothing is
@@ -841,13 +899,17 @@ class ATPClient:
             task_id: Task identifier to challenge for
             verify: If True (default), automatically verifies against ATP Exchange
             assessor_task_id: Optional: the caller's own ATP task_id for this
-                verification work (links the assessment to a challengeable proof).
-                Pass ``verification_task.atp_task_id`` when calling from within
-                an ``atp_task`` context.
-            target_system_id: The challenged system's id at the Exchange. When
-                given and the target answers -32001/-32002, the raised
-                ``ATPChallengeError.unproducible`` tells whether the target
-                committed the task and is still inside its retention window.
+                verification work (links the assessment to a challengeable proof,
+                and is the signed request's ``caller_task_id``). Pass
+                ``verification_task.atp_task_id`` when calling from within an
+                ``atp_task`` context.
+            target_system_id: The challenged system's id at the Exchange. Names
+                the target the Challenge is signed for (its ``sub``) when
+                ``target_did`` is not given. When the target answers
+                -32001/-32002, the raised ``ATPChallengeError.unproducible`` tells
+                whether the target committed the task and is still inside its
+                retention window.
+            target_did: The challenged system's DID (spec §4.6).
 
         Returns:
             ``(proof, verified, message)`` — always a 3-tuple.
@@ -857,6 +919,7 @@ class ATPClient:
             ATPChallengeError: If the target answers with a JSON-RPC error
             ATPQueryError: If the challenge request fails or the proof is unparseable
             ATPNetworkError: If network communication fails
+            ValueError: If neither ``target_system_id`` nor ``target_did`` is given
             RuntimeError: If no system has been registered (challenger identity required)
 
         Example::
@@ -865,6 +928,7 @@ class ATPClient:
                 proof, verified, msg = await client.challenge(
                     agent_url="http://other-agent:8100",
                     task_id="1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+                    target_system_id="a1b2b3",
                     assessor_task_id=vt.atp_task_id,
                 )
             if verified:
@@ -872,52 +936,16 @@ class ATPClient:
             else:
                 logger.warning("❌ %s", msg)
         """
-        # Get challenger's system_id from registered systems
-        if not self._registered_systems:
-            raise RuntimeError(
-                "Cannot include challenger identity - no system registered. "
-                "Call register_system() first."
-            )
-
-        # Get system name from first registered system
-        challenger_name = list(self._registered_systems.keys())[0]
-        challenger_system_id = self._registered_systems[challenger_name]
-
-        # Get full system details for complete identity (ATP v0.2.0 field names)
-        try:
-            system = await self.get_system(challenger_system_id)
-            challenger_identity: dict[str, Any] = {
-                "atp_exchange_url": self.config.exchange_url,
-                "system_id": challenger_system_id,
-                "system_type": system.type,
-                "system_name": system.name,
-                "extensions": {},
-            }
-        except Exception as e:
-            # Fallback to minimal identity if we can't fetch system details
-            logger.warning(f"Could not fetch full system details: {e}")
-            challenger_identity = {
-                "atp_exchange_url": self.config.exchange_url,
-                "system_id": challenger_system_id,
-                "system_type": "agent",
-                "system_name": challenger_name,
-                "extensions": {},
-            }
-
-        logger.debug(
-            f"Including challenger identity: {challenger_system_id} ({challenger_identity.get('system_name', 'unknown')})"
+        if target_did is None:
+            if target_system_id is None:
+                raise ValueError(
+                    "A Challenge is signed for its target (sub, spec §10): pass "
+                    "target_system_id or target_did"
+                )
+            target_did = self.target_did(target_system_id)
+        request_payload = self.challenge_request(
+            task_id, target_did, caller_task_id=assessor_task_id
         )
-
-        # Build ATP v0.2.0 flat JSON-RPC challenge payload
-        request_payload = {
-            "jsonrpc": "2.0",
-            "method": "atp.challenge",
-            "params": {
-                "task_id": task_id,
-                "challenger": challenger_identity,
-            },
-            "id": 1,
-        }
 
         try:
             logger.info(f"Challenging agent at {agent_url} for task {task_id}...")

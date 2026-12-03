@@ -97,8 +97,8 @@ class FrameworkAdapter(ABC):
                     raise ProofNotFoundError(f"No proof for task {task_id}")
                 return record
 
-    To serve the JSON-RPC ``atp.challenge`` endpoint itself (challenger validation
-    against the Exchange and the spec §12.2 error codes), use
+    To serve the JSON-RPC ``atp.challenge`` endpoint itself (verification of the
+    signed Challenge and the spec §12.2 error codes), use
     ``atp.core.ChallengeHandler`` — ``MinimalAdapter.handle_challenge`` shows the
     wiring.
     """
@@ -366,8 +366,8 @@ class MinimalAdapter(FrameworkAdapter):
         """
         Serve one JSON-RPC 2.0 ``atp.challenge`` request (spec §12.2).
 
-        Validates the challenger against the Exchange, then returns the full proof
-        record or a JSON-RPC error (``-32001``/``-32002``/``-32003``).
+        Verifies the signed Challenge (spec §7.5, §10), then returns the full proof
+        record or a JSON-RPC error (``-32001`` … ``-32006``).
         """
         return await self.challenge_handler.handle(request)
 

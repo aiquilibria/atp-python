@@ -1,5 +1,5 @@
 """
-ATP Challenge Handler (target side) — spec v0.2 §8.3, §10, §12.2
+ATP Challenge Handler (target side) — spec v0.3 §8.3, §10, §12.2
 
 A framework-agnostic JSON-RPC 2.0 handler for ``atp.challenge``. Mount it on the
 endpoint registered as the system's ``url``::
@@ -10,17 +10,23 @@ endpoint registered as the system's ``url``::
     async def challenge(request: Request):
         return await handler.handle(await request.body())
 
-The handler validates the challenger identity against the Exchange (the challenger
-must be a registered system) before it looks up the proof, so an unauthorized
-caller learns nothing about which task identifiers exist. Denials and failures are
-JSON-RPC error objects:
+A Challenge is a signed request (§7.5, §10): ``params.atp_invocation`` carries a UCAN
+invocation with ``cmd: "/atp/challenge"``, ``sub`` this system, ``args:
+{"task_id": …}``, and no delegations. The handler accepts it when ``iss`` resolves to
+a registered system whose key, valid at ``iat``, verifies the signature, and the
+receiver checks of §7.5 pass — all before it looks up the proof, so an unauthorized
+caller learns nothing about which task identifiers exist. This replaces the v0.2
+lookup of a presented challenger identity. Denials and failures are JSON-RPC error
+objects:
 
 =========  ===============================================================
 ``-32001`` Proof not found for the requested ``task_id``
 ``-32002`` Proof retention window (TTL) has expired
-``-32003`` Challenge denied — identity missing, unregistered, or barred
-``-32004`` Challenge denied — challenger's Exchange not recognized
+``-32003`` Challenge denied — unsigned, sender unregistered, or barred by policy
+``-32004`` Challenge denied — the sender's Exchange is not recognized
 ``-32005`` Challenger validation unavailable — Exchange unreachable (transient)
+``-32006`` Invalid signed request — signature, key validity, audience, time
+           window, nonce, or args check failed
 =========  ===============================================================
 
 plus the standard ``-32700``, ``-32600``, ``-32601``, ``-32602``, and ``-32603``.
@@ -45,7 +51,14 @@ from atp.core.exceptions import (
     ATPProofExpiredError,
     ATPStorageError,
 )
+from atp.core.identity import ExchangeResolver, split_did_url
 from atp.core.models import Proof, System
+from atp.core.signed_requests import (
+    INVALID_SIGNED_REQUEST,
+    RequestVerifier,
+    SignedRequestError,
+    from_jsonrpc_params,
+)
 from atp.core.storage import ProofStore
 
 logger = logging.getLogger(__name__)
@@ -58,6 +71,7 @@ PROOF_EXPIRED = -32002
 CHALLENGE_DENIED = -32003
 EXCHANGE_NOT_RECOGNIZED = -32004
 VALIDATION_UNAVAILABLE = -32005
+INVALID_SIGNATURE = INVALID_SIGNED_REQUEST  # -32006
 
 # JSON-RPC 2.0
 PARSE_ERROR = -32700
@@ -66,7 +80,9 @@ METHOD_NOT_FOUND = -32601
 INVALID_PARAMS = -32602
 INTERNAL_ERROR = -32603
 
-# A challenge policy may bar registered challengers (spec §12.2, -32003).
+# A challenge policy may bar registered challengers (spec §12.2, -32003). It is called
+# with the challenger's registration and ``{"did": <iss>}`` merged over any
+# ``params.challenger`` object the request presents.
 ChallengePolicy = Callable[[System, dict[str, Any]], bool | Awaitable[bool]]
 
 
@@ -87,10 +103,6 @@ def _error(request_id: Any, code: int, message: str, reason: str | None = None) 
     return {"jsonrpc": "2.0", "error": error, "id": request_id}
 
 
-def _same_exchange(a: str, b: str) -> bool:
-    return a.rstrip("/").lower() == b.rstrip("/").lower()
-
-
 class ChallengeHandler:
     """
     Serve ``atp.challenge`` requests from a local proof store (spec §12.2).
@@ -98,13 +110,16 @@ class ChallengeHandler:
     Args:
         proof_store: Where the full proofs are kept.
         exchange: An ``ATPClient`` for the Exchange this system is registered
-            with; used to resolve challenger identities (``GET /systems/{id}``).
+            with; used to resolve challengers' keys (``GET /systems/{id}/keys``).
         policy: Optional challenge policy. Called with the challenger's
-            registration and the presented identity; returning ``False``
-            denies the challenge with ``-32003``. May be async.
+            registration and identity; returning ``False`` denies the challenge
+            with ``-32003``. May be async.
         system_id: This system's id at the Exchange, used to look up its own
             commit when a Proof is absent locally. Defaults to the first
             system registered through ``exchange``.
+        verifier: The ``RequestVerifier`` for signed requests. Defaults to one
+            for this system's DID that resolves keys through ``exchange``, with
+            an in-memory replay cache.
     """
 
     def __init__(
@@ -114,11 +129,18 @@ class ChallengeHandler:
         *,
         policy: ChallengePolicy | None = None,
         system_id: str | None = None,
+        verifier: RequestVerifier | None = None,
     ):
         self.proof_store = proof_store
         self.exchange = exchange
         self.policy = policy
         self.system_id = system_id
+        self.verifier = verifier
+
+    def _verifier(self) -> RequestVerifier | None:
+        if self.verifier is None and self.exchange.did is not None:
+            self.verifier = RequestVerifier(ExchangeResolver(self.exchange), self.exchange.did)
+        return self.verifier
 
     async def handle(self, request: Any) -> dict[str, Any] | None:
         """
@@ -160,7 +182,7 @@ class ChallengeHandler:
             return _error(request_id, INVALID_PARAMS, "Invalid params", "task_id is required")
 
         # Authorize before touching the proof store (spec §8.3 step 3, §10).
-        denial = await self._authorize(request_id, params.get("challenger"))
+        denial = await self._authorize(request_id, params, task_id)
         if denial is not None:
             return denial
 
@@ -208,53 +230,59 @@ class ChallengeHandler:
         )
         return False
 
-    async def _authorize(self, request_id: Any, challenger: Any) -> dict[str, Any] | None:
-        """Return a ``-32003``/``-32004``/``-32005`` error response, or ``None`` if authorized."""
-        if not isinstance(challenger, dict):
-            return _error(
-                request_id, CHALLENGE_DENIED, "Challenge denied", "challenger identity missing"
-            )
-        system_id = challenger.get("system_id")
-        if not isinstance(system_id, str) or not system_id:
-            return _error(
-                request_id, CHALLENGE_DENIED, "Challenge denied", "challenger system_id missing"
-            )
-
-        presented_exchange = challenger.get("atp_exchange_url")
-        if not isinstance(presented_exchange, str) or not presented_exchange:
-            # A missing atp_exchange_url is a missing identity (§12.2).
-            return _error(
-                request_id,
-                CHALLENGE_DENIED,
-                "Challenge denied",
-                "challenger atp_exchange_url missing",
-            )
-        own_exchange = self.exchange.config.exchange_url or ""
-        if not _same_exchange(presented_exchange, own_exchange):
-            return _error(
-                request_id,
-                EXCHANGE_NOT_RECOGNIZED,
-                "Challenge denied",
-                "challenger's atp_exchange_url is not an Exchange this system recognizes",
-            )
-
+    async def _authorize(
+        self, request_id: Any, params: dict[str, Any], task_id: str
+    ) -> dict[str, Any] | None:
+        """Verify the signed Challenge (§7.5, §10); return an error response, or ``None``."""
         try:
-            system = await self.exchange.get_system(system_id)
-        except ATPNotFoundError:
+            signed = from_jsonrpc_params(params)
+        except SignedRequestError as e:
+            return _error(request_id, e.code, "Invalid signed request", str(e))
+        if signed is None:
             return _error(
-                request_id, CHALLENGE_DENIED, "Challenge denied", "challenger not registered"
+                request_id, CHALLENGE_DENIED, "Challenge denied", "unsigned challenge (§7.5)"
             )
-        except ATPError as e:
-            logger.error(f"Challenger lookup for {system_id} failed: {e}")
-            return _error(
-                request_id,
-                VALIDATION_UNAVAILABLE,
-                "Challenger validation unavailable",
-                "exchange unreachable; retry with backoff",
+        verifier = self._verifier()
+        if verifier is None:
+            logger.error("Cannot verify challenges: this system is not registered")
+            return _error(request_id, INTERNAL_ERROR, "Internal error")
+        try:
+            verified = await verifier.verify(signed, args={"task_id": task_id})
+        except SignedRequestError as e:
+            if e.code == VALIDATION_UNAVAILABLE:
+                logger.error(f"Challenger validation unavailable: {e}")
+                return _error(
+                    request_id,
+                    VALIDATION_UNAVAILABLE,
+                    "Challenger validation unavailable",
+                    "exchange unreachable; retry with backoff",
+                )
+            message = (
+                "Invalid signed request" if e.code == INVALID_SIGNATURE else "Challenge denied"
             )
+            return _error(request_id, e.code, message, str(e))
 
         if self.policy is not None:
-            allowed = self.policy(system, challenger)
+            iss = split_did_url(verified.invocation.iss)[0]
+            try:
+                system = await self.exchange.get_system(
+                    ExchangeResolver(self.exchange).system_id(iss)
+                )
+            except ATPNotFoundError:
+                return _error(
+                    request_id, CHALLENGE_DENIED, "Challenge denied", "challenger not registered"
+                )
+            except ATPError as e:
+                logger.error(f"Challenger lookup for {iss} failed: {e}")
+                return _error(
+                    request_id,
+                    VALIDATION_UNAVAILABLE,
+                    "Challenger validation unavailable",
+                    "exchange unreachable; retry with backoff",
+                )
+            presented = params.get("challenger")
+            identity = {**(presented if isinstance(presented, dict) else {}), "did": iss}
+            allowed = self.policy(system, identity)
             if inspect.isawaitable(allowed):
                 allowed = await allowed
             if not allowed:
@@ -267,6 +295,7 @@ class ChallengeHandler:
 __all__ = [
     "CHALLENGE_DENIED",
     "EXCHANGE_NOT_RECOGNIZED",
+    "INVALID_SIGNATURE",
     "VALIDATION_UNAVAILABLE",
     "CHALLENGE_METHOD",
     "ChallengeHandler",

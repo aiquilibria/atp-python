@@ -15,6 +15,7 @@ from typing import Any, TypeVar
 
 from atp.core.client import ATPClient
 from atp.core.config import ATPConfig
+from atp.core.identity import did_from_system_uri
 from atp.core.models import (
     DEFAULT_CLASSIFICATION,
     AssessmentDimension,
@@ -337,14 +338,16 @@ async def challenge_and_verify(
     task_id: str,
     expected_invocation: dict[str, Any] | None = None,
     expected_outcome: dict[str, Any] | None = None,
+    target_system_uri: str | None = None,
+    caller_task_id: str | None = None,
 ) -> tuple[dict, bool, str]:
     """
     Challenge an agent for proof and automatically verify against ATP Exchange.
 
     The *caller* (``client``) must be a registered ATP system — i.e.
     ``client.register_system()`` must have been called before invoking this
-    function.  The caller's registered system acts as the assessor: it provides
-    the challenger identity sent in the JSON-RPC challenge request and is the
+    function.  The caller's registered system acts as the assessor: it signs the
+    JSON-RPC challenge request with its registered key (spec §7.5, §10) and is the
     entity whose name appears on the integrity assessment committed to the
     Exchange on success or failure.
 
@@ -355,7 +358,7 @@ async def challenge_and_verify(
     this function.
 
     Steps:
-    1. Include challenger identity in JSON-RPC challenge request
+    1. Sign the JSON-RPC challenge for the target (its System URI names it)
     2. Verify the received Proof against its own hashes, as received (spec §5.1)
     3. Verify the hashes against the committed Proof Sketch (spec §9.2)
     4. Optionally verify invocation/outcome content
@@ -367,6 +370,9 @@ async def challenge_and_verify(
         task_id: Task ID to challenge for
         expected_invocation: Optional invocation dict to verify content
         expected_outcome: Optional outcome dict to verify content
+        target_system_uri: The challenged system's System URI (the Challenge's
+            ``sub``, spec §10)
+        caller_task_id: The caller's Task within which the Challenge is made
 
     Returns:
         tuple: (proof_dict, verified, message) — ``proof_dict`` is the full
@@ -380,35 +386,15 @@ async def challenge_and_verify(
 
     if not system_id:
         return {}, False, "No registered system found. Call client.register_system() first."
+    if not target_system_uri:
+        return {}, False, "The target's System URI is needed to sign the Challenge (spec §10)"
 
     try:
-        system = await client.get_system(system_id)
-        challenger_identity: dict[str, Any] = {
-            "atp_exchange_url": client.config.exchange_url or "http://localhost:80",
-            "system_id": system_id,
-            "system_type": system.type,
-            "system_name": system.name,
-            "extensions": {},
-        }
-    except Exception:
-        challenger_identity = {
-            "atp_exchange_url": client.config.exchange_url or "http://localhost:80",
-            "system_id": system_id,
-            "system_type": "agent",
-            "system_name": "ATPClient",
-            "extensions": {},
-        }
-
-    # ATP v0.2.0 flat challenge params
-    request_payload = {
-        "jsonrpc": "2.0",
-        "method": "atp.challenge",
-        "params": {
-            "task_id": task_id,
-            "challenger": challenger_identity,
-        },
-        "id": 1,
-    }
+        request_payload = client.challenge_request(
+            task_id, did_from_system_uri(target_system_uri), caller_task_id=caller_task_id
+        )
+    except (RuntimeError, ValueError) as e:
+        return {}, False, f"Cannot sign the Challenge: {e}"
 
     try:
         async with httpx.AsyncClient() as http_client:
@@ -526,6 +512,7 @@ async def pre_challenge_dependencies(
     client: ATPClient,
     agent_dependencies: list,
     dependencies: list[Dependency | dict],
+    caller_task_id: str | None = None,
 ) -> None:
     """
     Challenge upstream ATP proofs declared in ``ATPRequestMeta.dependencies``.
@@ -552,6 +539,10 @@ async def pre_challenge_dependencies(
         agent_dependencies: The agent's live dependency list (``self._atp_dependencies``).
         dependencies:       List of ``Dependency`` objects or raw dicts from
                             ``atp_metadata.dependencies`` in the inbound request.
+        caller_task_id:     The agent's Task within which the Challenges are made.
+
+    A Challenge is signed for its target, so an entry needs ``system_uri`` as well
+    as ``challenge_url``; entries without it are skipped with a warning.
     """
     for raw in dependencies:
         dep = Dependency(**raw) if isinstance(raw, dict) else raw
@@ -561,12 +552,17 @@ async def pre_challenge_dependencies(
         if not dep.task_id:
             logger.warning("atp_request_meta_dep_missing_task_id dep=%s", str(raw))
             continue
+        if not dep.system_uri:
+            logger.warning("atp_request_meta_dep_missing_system_uri dep=%s", str(raw))
+            continue
 
         try:
             proof_dict, verified, msg = await challenge_and_verify(
                 client=client,
                 agent_url=dep.challenge_url,
                 task_id=dep.task_id,
+                target_system_uri=dep.system_uri,
+                caller_task_id=caller_task_id,
             )
             if verified and proof_dict:
                 agent_dependencies.append(

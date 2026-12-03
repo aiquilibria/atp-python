@@ -1,6 +1,7 @@
 """Challenger side of atp.challenge (spec v0.2.1 §12.2): one Proof shape, error codes,
 and the "cannot produce a committed Proof" condition."""
 
+import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -10,16 +11,22 @@ import pytest
 
 from atp.core import ATPClient, ATPConfig
 from atp.core.exceptions import ATPChallengeError, ATPNetworkError, ATPNotFoundError
+from atp.core.identity import RegisteredKey, StaticResolver
 from atp.core.models import Proof, System
+from atp.core.signed_requests import RequestVerifier, from_jsonrpc_params
+from tests.conftest import TEST_SIGNING_KEY
 from tests.core._factory import make_proof
 
 TASK_ID = "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a"
 TARGET = "a1b2b3"
+CALLER_TASK = "7c3b2a10-5e4d-4f6a-b8c9-1d2e3f4a5b6c"
+X = "did:web:exchange.example.com:systems:"
 
 
 def _client() -> ATPClient:
     client = ATPClient(ATPConfig(api_key="k", exchange_url="https://exchange.example.com"))
     client._registered_systems = {"me": "c9d8e7"}
+    client._system_uris = {"c9d8e7": "https://exchange.example.com/systems/c9d8e7"}
     client.get_system = AsyncMock(side_effect=_system)
     client.report_assessment = AsyncMock()
     return client
@@ -113,7 +120,7 @@ async def test_error_without_target_system_leaves_condition_undetermined():
     client.get_commit_by_system_and_task = AsyncMock()
     body = {"jsonrpc": "2.0", "error": {"code": -32001, "message": "nf"}, "id": 1}
     with _agent_answers(body), pytest.raises(ATPChallengeError) as info:
-        await client.challenge("https://agent.example.com", TASK_ID)
+        await client.challenge("https://agent.example.com", TASK_ID, target_did=f"{X}{TARGET}")
     assert info.value.unproducible is None
     client.get_commit_by_system_and_task.assert_not_awaited()
 
@@ -136,7 +143,9 @@ async def test_challenge_returns_full_proof_and_reports_verdict():
     client = _client()
     client.get_commit_by_system_and_task = AsyncMock(return_value=_commit(raw))
     with _agent_answers({"jsonrpc": "2.0", "result": raw, "id": 1}):
-        received, verified, _ = await client.challenge("https://agent.example.com", TASK_ID)
+        received, verified, _ = await client.challenge(
+            "https://agent.example.com", TASK_ID, target_system_id=TARGET
+        )
     assert isinstance(received, Proof)
     assert verified
     assert received.model_dump(mode="json") == raw
@@ -148,6 +157,95 @@ async def test_exchange_unreachable_during_verification_reports_nothing():
     client = _client()
     client.get_commit_by_system_and_task = AsyncMock(side_effect=ATPNetworkError("down"))
     with _agent_answers({"jsonrpc": "2.0", "result": raw, "id": 1}):
-        _, verified, _ = await client.challenge("https://agent.example.com", TASK_ID)
+        _, verified, _ = await client.challenge(
+            "https://agent.example.com", TASK_ID, target_system_id=TARGET
+        )
     assert not verified
     client.report_assessment.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# The Challenge is a signed request (§7.5, §10, §12.2)
+# ---------------------------------------------------------------------------
+
+
+async def test_challenge_is_signed_for_its_target():
+    sent = []
+    real = httpx.AsyncClient
+
+    def answer(request):
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={"jsonrpc": "2.0", "error": {"code": -32001}, "id": 1})
+
+    transport = httpx.MockTransport(answer)
+    client = _client()
+    with patch("atp.core.client.httpx.AsyncClient", lambda **kw: real(transport=transport, **kw)):
+        with pytest.raises(ATPChallengeError):
+            await client.challenge(
+                "https://agent.example.com",
+                TASK_ID,
+                assessor_task_id=CALLER_TASK,
+                target_did=X + TARGET,
+            )
+    params = sent[0]["params"]
+    assert sent[0]["method"] == "atp.challenge" and params["task_id"] == TASK_ID
+    assert params["challenger"]["system_id"] == "c9d8e7"
+    resolver = StaticResolver({X + "c9d8e7": [RegisteredKey("k1", TEST_SIGNING_KEY.public_key)]})
+    verified = await RequestVerifier(resolver, X + TARGET).verify(
+        from_jsonrpc_params(params), args={"task_id": TASK_ID}
+    )
+    inv = verified.invocation
+    assert inv.iss == X + "c9d8e7" and inv.sub == X + TARGET and inv.cmd == "/atp/challenge"
+    assert inv.prf == [] and inv.exp - inv.iat == 300
+    assert verified.caller_task_id == CALLER_TASK
+
+
+async def test_challenge_needs_its_target():
+    with pytest.raises(ValueError, match="target"):
+        await _client().challenge("https://agent.example.com", TASK_ID)
+
+
+async def test_challenge_needs_a_registered_system():
+    client = ATPClient(ATPConfig(api_key="k", exchange_url="https://exchange.example.com"))
+    with pytest.raises(RuntimeError, match="register_system"):
+        await client.challenge("https://agent.example.com", TASK_ID, target_system_id=TARGET)
+
+
+async def test_challenge_and_verify_signs_for_the_dependency():
+    from atp.core.utils import challenge_and_verify, pre_challenge_dependencies
+
+    sent = []
+    real = httpx.AsyncClient
+
+    def answer(request):
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={"jsonrpc": "2.0", "error": {"code": -32001}, "id": 1})
+
+    transport = httpx.MockTransport(answer)
+    client = _client()
+    with patch("httpx.AsyncClient", lambda **kw: real(transport=transport, **kw)):
+        _, verified, message = await challenge_and_verify(
+            client,
+            "https://agent.example.com",
+            TASK_ID,
+            target_system_uri=f"https://exchange.example.com/systems/{TARGET}",
+            caller_task_id=CALLER_TASK,
+        )
+        assert not verified and "Challenge failed" in message
+        _, verified, message = await challenge_and_verify(
+            client, "https://agent.example.com", TASK_ID
+        )
+        assert not verified and "System URI" in message
+        found: list = []
+        await pre_challenge_dependencies(
+            client,
+            found,
+            [{"task_id": TASK_ID, "challenge_url": "https://agent.example.com"}],
+        )
+    assert len(sent) == 1 and found == []
+    signed = from_jsonrpc_params(sent[0]["params"])
+    resolver = StaticResolver({X + "c9d8e7": [RegisteredKey("k1", TEST_SIGNING_KEY.public_key)]})
+    verified_request = await RequestVerifier(resolver, X + TARGET).verify(
+        signed, args={"task_id": TASK_ID}
+    )
+    assert verified_request.caller_task_id == CALLER_TASK
