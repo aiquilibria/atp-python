@@ -1,7 +1,7 @@
 """Commit countersignature verification against the spec v0.2.1 vectors (§5.5, §11.4).
 
-Signatures are reproduced from the vectors' Ed25519 seed with ``cryptography`` and
-verified with the SDK (PyNaCl), so the check is real end to end — no mocks.
+Signatures are reproduced from the vectors' Ed25519 seed with PyNaCl's signing key
+and verified with the SDK, so the check is real end to end — no mocks.
 """
 
 import json
@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 
 import base58
 import pytest
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from nacl.signing import SigningKey
 
 from atp.core import ATPClient, ATPConfig
 from atp.core.countersignature import countersignature_message, verify_countersignature
@@ -34,9 +34,11 @@ PUBLIC_KEY = CS["public_key_hex"]
 PROOF_HASH_CASES = {c["proof_hash"]: c for c in VECTORS["proof_hash"]}
 
 # A different, valid Ed25519 key for the wrong-key negative case.
-OTHER_PUBLIC_KEY = (
-    Ed25519PrivateKey.from_private_bytes(bytes(range(1, 33))).public_key().public_bytes_raw().hex()
-)
+OTHER_PUBLIC_KEY = SigningKey(bytes(range(1, 33))).verify_key.encode().hex()
+
+
+def _vector_key() -> SigningKey:
+    return SigningKey(bytes.fromhex(CS["private_key_seed_hex"]))
 
 
 def _flip_hex(s: str) -> str:
@@ -63,8 +65,7 @@ def _verify(case: dict, **overrides) -> bool:
 
 
 def test_public_key_from_seed():
-    key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(CS["private_key_seed_hex"]))
-    assert key.public_key().public_bytes_raw().hex() == PUBLIC_KEY
+    assert _vector_key().verify_key.encode().hex() == PUBLIC_KEY
     assert CS["algorithm"] == "Ed25519"
 
 
@@ -78,8 +79,8 @@ def test_message_and_signature_reproduce(case):
         case["cataloged_at"],
     )
     assert message == case["message"]
-    key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(CS["private_key_seed_hex"]))
-    assert base58.b58encode(key.sign(message.encode("utf-8"))).decode() == case["signature"]
+    signature = _vector_key().sign(message.encode("utf-8")).signature
+    assert base58.b58encode(signature).decode() == case["signature"]
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda c: c["cataloged_at"])
