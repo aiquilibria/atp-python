@@ -280,6 +280,7 @@ class MinimalAdapter(FrameworkAdapter):
                         classification=Capability(
                             description="Patient diagnosis",
                             ontology=Ontology(
+                                ontology_version="0.2.0",
                                 ontology_uri="https://agenttrustprotocol.org/ontology/v0.2.0",
                                 occupation="29-1141.00",
                                 capabilities=["document-question-answering"],

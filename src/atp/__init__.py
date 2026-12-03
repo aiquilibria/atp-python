@@ -1,11 +1,8 @@
 """
 Agent Trust Protocol (ATP) Python SDK
 
-Framework-agnostic core with optional framework adapters.
-
-Optional adapters are imported lazily so that installing only the base
-package (without `a2a`, `langchain`, `mcp`, etc. extras) does not raise
-``ImportError`` at import time.
+Framework-agnostic core implementing ATP spec v0.2 (v0.2.1), with the
+``FrameworkAdapter`` extension point for framework integrations.
 """
 
 # ---------------------------------------------------------------------------
@@ -28,6 +25,7 @@ from atp.core import (
     ATPTrustLevel,
     ATPVerificationError,
     Capability,
+    ChallengeHandler,
     Commit,
     CommitResponse,
     CommitStatus,
@@ -45,24 +43,18 @@ from atp.core import (
     SystemRegistration,
     atp_response,
     atp_task,
+    build_invocation,
+    build_outcome,
+    canonical_json,
+    canonical_timestamp,
     compute_data_hash,
     compute_proof_hash,
     hash_with_prefix,
+    new_task_id,
 )
+from atp.core.models import SPEC_VERSION
 
-__version__ = "0.2.0"
-
-# ---------------------------------------------------------------------------
-# Optional adapters — imported only when the relevant extra is installed.
-# Accessing e.g. ``atp.atp_agent`` without the a2a extra raises a clear
-# AttributeError rather than an ImportError at package import time.
-# ---------------------------------------------------------------------------
-try:
-    from atp.adapters.a2a import ATPRequestHandler, atp_agent  # noqa: F401
-
-    _has_a2a = True
-except ImportError:
-    _has_a2a = False
+__version__ = "0.2.1"
 
 __all__ = [
     # Core Client
@@ -99,7 +91,15 @@ __all__ = [
     "ProofStore",
     "InMemoryProofStore",
     "SQLiteProofStore",
+    # Protocol
+    "SPEC_VERSION",
+    # Proof content
+    "build_invocation",
+    "build_outcome",
+    "new_task_id",
     # Hashing
+    "canonical_json",
+    "canonical_timestamp",
     "compute_data_hash",
     "hash_with_prefix",
     "compute_proof_hash",
@@ -108,11 +108,9 @@ __all__ = [
     "atp_response",
     "ATPTaskContext",
     "ATPResponseWrapper",
+    # Challenge (target side)
+    "ChallengeHandler",
     # Adapter Base
     "FrameworkAdapter",
     "MinimalAdapter",
 ]
-
-# A2A adapter symbols are only added to __all__ when the extra is installed.
-if _has_a2a:
-    __all__ += ["atp_agent", "ATPRequestHandler"]

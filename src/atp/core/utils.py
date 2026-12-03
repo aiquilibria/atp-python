@@ -248,6 +248,7 @@ async def atp_task(
                     classification=Capability(
                         description="Customer support triage",
                         ontology=Ontology(
+                            ontology_version="0.2.0",
                             ontology_uri="https://agenttrustprotocol.org/ontology/v0.2.0",
                             occupation="43-4051.00",
                             capabilities=["text-classification"],

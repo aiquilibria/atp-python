@@ -194,9 +194,10 @@ class ATPClient:
                     Capability(
                         description="Patient diagnosis from symptoms and lab results",
                         ontology=Ontology(
+                            ontology_version="0.2.0",
                             ontology_uri="https://agenttrustprotocol.org/ontology/v0.2.0",
                             occupation="29-1141.00",
-                            work_activities=["assisting-caring-for-others"],
+                            work_activities=["4.A.4.a.5"],
                             capabilities=["document-question-answering"],
                         ),
                     ).model_dump(mode="json")
