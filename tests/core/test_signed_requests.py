@@ -654,3 +654,62 @@ async def test_delegated_call_requires_caller_task_id():
     await _fails(
         SignedEnvelopes.of(unbound, chain), error=InvalidSignedRequestError, check="caller_task_id"
     )
+
+
+async def test_chain_rooted_in_a_construct_at_another_recognized_exchange():
+    """§9.4 step 2 on another Exchange: key history and system record are public."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from atp.core import ATPClient, ATPConfig
+    from atp.core.identity import ExchangeResolver
+
+    other = "did:web:other.example.org:systems:c0ffee"
+    construct_key = KEYS[CONSTRUCT]
+    root = delegate(construct_key, iss=other, aud=AGENT, cmd=CMD, exp=1796400000, root_task_id=R)
+    inv = invoke(
+        KEYS[AGENT],
+        iss=AGENT,
+        aud=other,
+        cmd=CMD,
+        args={"q": 1},
+        chain=[root],
+        caller_task_id=A_TASK,
+        now=NOW,
+    )
+    client = ATPClient(ATPConfig(api_key="k", exchange_url="https://exchange.example.com"))
+    client._system_uris = {"a1b2b3": "https://exchange.example.com/systems/a1b2b3"}
+    client.get_key_history = AsyncMock(return_value=[RegisteredKey("k1", KEYS[AGENT].public_key)])
+    client.get_system = AsyncMock()
+    client.get_public_key_history = AsyncMock(
+        return_value=[RegisteredKey("k1", construct_key.public_key)]
+    )
+    records = {
+        "construct": SimpleNamespace(type="construct"),
+        "agent": SimpleNamespace(type="agent"),
+    }
+    client.get_public_system = AsyncMock(return_value=records["construct"])
+    resolver = ExchangeResolver(client, recognized_exchanges=["https://other.example.org"])
+    verifier = RequestVerifier(resolver, other, clock=lambda: NOW)
+    verified = await verifier.verify(SignedEnvelopes.of(inv, [root]), args={"q": 1})
+    assert verified.chain == [root]
+    client.get_public_system.assert_awaited_once_with("https://other.example.org/systems/c0ffee")
+    client.get_system.assert_not_awaited()
+    # The same Construct registered as an agent there: step 2 fails.
+    client.get_public_system = AsyncMock(return_value=records["agent"])
+    fresh = ExchangeResolver(client, recognized_exchanges=["https://other.example.org"])
+    inv2 = invoke(
+        KEYS[AGENT],
+        iss=AGENT,
+        aud=other,
+        cmd=CMD,
+        args={"q": 1},
+        chain=[root],
+        caller_task_id=A_TASK,
+        now=NOW,
+    )
+    with pytest.raises(DelegationChainError) as e:
+        await RequestVerifier(fresh, other, clock=lambda: NOW).verify(
+            SignedEnvelopes.of(inv2, [root]), args={"q": 1}
+        )
+    assert e.value.step == 2

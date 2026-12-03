@@ -413,10 +413,11 @@ async def test_challenger_at_a_recognized_exchange_resolves_publicly(store, exch
     exchange.get_key_history.assert_not_awaited()
 
 
-async def test_policy_sees_no_registration_for_another_exchange(store, exchange):
+async def test_policy_sees_the_public_registration_at_another_exchange(store, exchange):
     exchange.get_public_key_history = AsyncMock(
         return_value=[RegisteredKey("k1", CHALLENGER_KEY.public_key)]
     )
+    exchange.get_public_system = AsyncMock(return_value=REGISTERED)
     seen = []
     handler = ChallengeHandler(
         store,
@@ -427,5 +428,6 @@ async def test_policy_sees_no_registration_for_another_exchange(store, exchange)
     assert "result" in await handler.handle(
         _request(iss="did:web:other.example.org:systems:c9d8e7")
     )
-    assert seen == [(None, "did:web:other.example.org:systems:c9d8e7")]
+    assert seen == [(REGISTERED, "did:web:other.example.org:systems:c9d8e7")]
+    exchange.get_public_system.assert_awaited_once_with("https://other.example.org/systems/c9d8e7")
     exchange.get_system.assert_not_awaited()

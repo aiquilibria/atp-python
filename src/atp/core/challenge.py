@@ -83,10 +83,9 @@ INVALID_PARAMS = -32602
 INTERNAL_ERROR = -32603
 
 # A challenge policy may bar registered challengers (spec §12.2, -32003). It is called
-# with the challenger's registration (``None`` for a system of another recognized
-# Exchange, whose record is not served to this system) and ``{"did": <iss>}`` merged
-# over any informational ``params.challenger`` object the request presents.
-ChallengePolicy = Callable[[System | None, dict[str, Any]], bool | Awaitable[bool]]
+# with the challenger's registration and ``{"did": <iss>}`` merged over any
+# informational ``params.challenger`` object the request presents.
+ChallengePolicy = Callable[[System, dict[str, Any]], bool | Awaitable[bool]]
 
 
 def challenge_result(proof: Proof) -> dict[str, Any]:
@@ -273,8 +272,7 @@ class ChallengeHandler:
         if self.policy is not None:
             iss = split_did_url(verified.invocation.iss)[0]
             try:
-                system_id, own = self.resolver.locate(iss)
-                system = await self.exchange.get_system(system_id) if own else None
+                system = await self.resolver.system(iss)
             except ATPNotFoundError:
                 return _error(
                     request_id, CHALLENGE_DENIED, "Challenge denied", "challenger not registered"

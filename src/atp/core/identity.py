@@ -330,8 +330,9 @@ class ExchangeResolver:
     resolved through the client (``GET /systems/{id}/keys``), and a system of another
     recognized Exchange through its public key history at ``{System URI}/keys``,
     without an API key. A DID whose host is not a recognized Exchange raises
-    ``ATPUnrecognizedExchangeError`` (-32004). System types (``GET /systems/{id}``)
-    are resolved at this client's Exchange only. Entries are cached for
+    ``ATPUnrecognizedExchangeError`` (-32004). System records, which carry the
+    ``type`` (``GET /systems/{id}``), are likewise read through the client or publicly
+    at the System URI. Entries are cached for
     ``ttl_seconds``; a lookup that finds no key valid for a signature bypasses the
     cache once.
 
@@ -418,17 +419,19 @@ class ExchangeResolver:
         )
         return result
 
-    async def system_type(self, did: str) -> str:
-        async def fetch(did: str) -> str:
-            system_id, own = self.locate(did)
-            if not own:
-                raise ATPNotFoundError(
-                    f"the type of {did} is served only to that Exchange's systems"
-                )
-            return str((await self.client.get_system(system_id)).type)
+    async def system(self, did: str) -> Any:
+        """The registration record of ``did`` (cached), from any recognized Exchange."""
 
-        result: str = await self._cached(self._types, did, fetch, False)
-        return result
+        async def fetch(did: str) -> Any:
+            system_id, own = self.locate(did)
+            if own:
+                return await self.client.get_system(system_id)
+            return await self.client.get_public_system(system_uri_from_did(did))
+
+        return await self._cached(self._types, did, fetch, False)
+
+    async def system_type(self, did: str) -> str:
+        return str((await self.system(did)).type)
 
     async def keys_valid_at(
         self, did: str, at: datetime, kid: str | None = None

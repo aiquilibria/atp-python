@@ -1316,6 +1316,34 @@ class ATPClient:
         except ValueError as e:
             raise ATPQueryError(f"Invalid key history from backend: {e}")
 
+    async def get_public_system(self, system_uri: str) -> System:
+        """
+        Get a system's metadata, including its ``type``, at any Exchange from
+        ``GET {system_uri}`` (spec §12.1), served without authentication so that a
+        receiver can confirm a delegation chain is rooted in a Construct (§9.4).
+
+        Raises:
+            ATPNotFoundError: If the system is not registered there
+            ATPQueryError: If the query fails or the record is malformed
+            ATPNetworkError: If network communication fails
+        """
+        url = system_uri.rstrip("/")
+        try:
+            async with httpx.AsyncClient(
+                timeout=self.config.commit_timeout, verify=self.tls_verify(url)
+            ) as public:
+                response = await public.get(url)
+        except httpx.RequestError as e:
+            raise ATPNetworkError(f"Network error querying {url}: {e}")
+        if response.status_code == 404:
+            raise ATPNotFoundError(f"{system_uri} not found")
+        if response.status_code != 200:
+            raise ATPQueryError(f"Query {url} failed with status {response.status_code}")
+        try:
+            return System.from_api_response(response.json())
+        except (KeyError, ValueError) as e:
+            raise ATPQueryError(f"Invalid system record from {url}: {e}")
+
     async def get_public_key_history(self, system_uri: str) -> list[RegisteredKey]:
         """
         Get the key history of a system at any Exchange from its public JWK Set at

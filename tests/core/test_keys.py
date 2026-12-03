@@ -240,6 +240,13 @@ class _Exchange:
         self.keys = keys
         self.calls = 0
         self.public: list[str] = []
+        self.records: list[str] = []
+
+    async def get_public_system(self, system_uri: str):
+        from types import SimpleNamespace
+
+        self.records.append(system_uri)
+        return SimpleNamespace(type="construct")
 
     async def get_public_key_history(self, system_uri: str):
         self.public.append(system_uri)
@@ -290,7 +297,14 @@ async def test_exchange_resolver_reads_public_history_at_recognized_exchanges():
     assert exchange.public == ["https://other.example.org/api/systems/x1"]
     assert exchange.calls == 0  # no API key needed
     assert resolver.locate(other) == ("x1", False)
-    with pytest.raises(ATPNotFoundError):
-        await resolver.system_type(other)
     with pytest.raises(ATPUnrecognizedExchangeError):
         await resolver.key_history("did:web:unknown.example.net:systems:x1")
+
+
+async def test_exchange_resolver_reads_public_system_records_with_caching():
+    exchange = _Exchange([])
+    resolver = ExchangeResolver(exchange, recognized_exchanges=["https://other.example.org"])
+    other = "did:web:other.example.org:systems:c0ffee"
+    assert await resolver.system_type(other) == "construct"
+    assert await resolver.system_type(other + "#k1") == "construct"
+    assert exchange.records == ["https://other.example.org/systems/c0ffee"]
