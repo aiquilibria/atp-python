@@ -5,7 +5,7 @@
 > Enable AI agents to create cryptographically verifiable proofs of their work.
 
 [![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/downloads/)
-[![ATP Spec](https://img.shields.io/badge/ATP%20spec-v0.2-teal.svg)](https://agenttrustprotocol.org/spec/v0.2)
+[![ATP Spec](https://img.shields.io/badge/ATP%20spec-v0.3%20draft-teal.svg)](https://agenttrustprotocol.org/spec/v0.3)
 [![Tests](https://img.shields.io/badge/tests-107%20passing-brightgreen.svg)](./tests)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](./LICENSE)
 
@@ -23,8 +23,10 @@ standardized way for agents to:
 - 🌐 **Remain interoperable** — transport-agnostic protocol works with any agent framework
 - 📜 **Build reputation** — committed, countersigned records establish trust over time
 
-This SDK implements the **participant side of ATP v0.2** (spec version 0.2.1,
-[specification](https://agenttrustprotocol.org/spec/v0.2)):
+This branch implements the **participant side of ATP v0.3** (spec version 0.3.0, draft,
+[specification](https://agenttrustprotocol.org/spec/v0.3)) — registered ML-DSA keys published as
+did:web DID documents, system commit signatures, UCAN 1.0 delegation chains, signed Challenges
+and delegated calls, content parts, and TLS 1.3 with X25519MLKEM768 — on top of the v0.2 core:
 proof construction over SHA-256 commitments to RFC 8785 canonical JSON, local proof persistence with
 TTL-based retention, system registration, Proof Sketch commitment, both sides of the JSON-RPC
 `atp.challenge` flow, integrity verification against Exchange-committed sketches, and assessment
@@ -48,10 +50,18 @@ uv pip install -e .
 import asyncio
 from atp import ATPClient, ATPConfig, SQLiteProofStore, atp_task
 
+from atp import SigningKey
+
+# The system's registered ML-DSA-65 key (spec §4.6). Generate it once and keep it;
+# SigningKey.from_jwk(...) or the ATP_SIGNING_KEY env var (a private AKP JWK) restores it.
+key = SigningKey.generate(kid="k1")
+
 config = ATPConfig(
     api_key="your-exchange-api-key",
     exchange_url="https://exchange.example.com",
+    signing_key=key,
 )
+
 
 async def main():
     async with ATPClient(config) as client:
@@ -59,7 +69,7 @@ async def main():
         await client.register_system(
             name="my-first-agent",
             system_type="agent",
-            url="https://my-agent.example.com",   # your challenge endpoint
+            url="https://my-agent.example.com",  # your challenge endpoint
         )
 
         # 2. Execute a task under an atp_task context —
@@ -71,6 +81,7 @@ async def main():
 
         print(f"Committed: {task.atp_task_id}")
 
+
 asyncio.run(main())
 ```
 
@@ -80,22 +91,25 @@ asyncio.run(main())
 proof, verified, message = await client.challenge(
     agent_url="https://other-agent.example.com",
     task_id="1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+    target_system_id="a1b2b3",  # the Challenge is signed for its target (spec §10)
 )
 # verified is True only when every hash in the disclosed proof
 # matches the Proof Sketch committed to the Exchange.
 ```
 
 Serving the challenge side is one route: mount `ChallengeHandler` at your registered `url`. It
-validates the challenger against the Exchange, returns the stored proof, and answers denials with
-the spec's JSON-RPC error codes (`-32001` not found, `-32002` expired — also after the Proof is
-deleted, `-32003` denied, `-32004` unrecognized Exchange, `-32005` Exchange unreachable):
+verifies the signed Challenge (a UCAN invocation signed with the challenger's registered key),
+returns the stored proof, and answers denials with the spec's JSON-RPC error codes (`-32001` not
+found, `-32002` expired — also after the Proof is deleted, `-32003` denied, `-32004` unrecognized
+Exchange, `-32005` Exchange unreachable, `-32006` invalid signed request):
 
 ```python
 from atp import ChallengeHandler
 
 handler = ChallengeHandler(store, client)
 
-@app.post("/")                      # any HTTP framework
+
+@app.post("/")  # any HTTP framework
 async def atp_challenge(request):
     return await handler.handle(await request.body())
 ```
@@ -114,7 +128,13 @@ See [`examples`](https://github.com/aiquilibria/atp-examples) for a complete Fas
 | `atp.core.proof` | `build_proof`, invocation / outcome builders, version 4 task ids (spec §5.1, §10) |
 | `atp.core.verification` | Integrity checks that hash received objects as received (spec §5.1, §9.2) |
 | `atp.core.challenge` | `ChallengeHandler` — target side of `atp.challenge` (spec §12.2) |
-| `atp.core.countersignature` | Exchange commit countersignature verification (spec §11.4) |
+| `atp.core.countersignature` | System commit signature and ML-DSA-65 countersignature (spec §11.4, §11.6) |
+| `atp.core.keys` | ML-DSA-65/87 signing keys, JOSE AKP JWKs (spec §4.6, §13.3) |
+| `atp.core.identity` | did:web identities, key history, DID documents, caching key resolver (spec §4.5, §4.6) |
+| `atp.core.dagcbor`, `atp.core.ucan`, `atp.core.policy` | UCAN 1.0 envelopes, delegations, invocations, policy language |
+| `atp.core.signed_requests` | Signed requests, receiver checks, chain verification, transport bindings (spec §7.5, §9.4) |
+| `atp.core.parts` | Content parts (spec §5.6) |
+| `atp.core.transport` | TLS 1.3 with X25519MLKEM768 (spec §7.7) |
 | `atp.core.storage` | `SQLiteProofStore` / `InMemoryProofStore` with TTL retention |
 | `atp.core.utils` | `atp_task` context manager — proof lifecycle without boilerplate |
 | `atp.adapters.base` | `FrameworkAdapter` — the extension point for framework integrations |
@@ -132,6 +152,14 @@ Building your own on `FrameworkAdapter` is deliberately straightforward — the 
 reference pipeline wires five systems across three frameworks with a few dozen lines of glue.
 
 ---
+
+## 🔐 Transport security
+
+ATP v0.3 requires TLS 1.3 with the post-quantum key exchange X25519MLKEM768 (spec §7.7). The
+client restricts key exchange to ML-KEM groups, which needs a Python whose `ssl` module links
+OpenSSL 3.5 or later (`python -c "import ssl; print(ssl.OPENSSL_VERSION)"`); otherwise https
+requests raise `TransportSecurityError`. Pass `ATPConfig(tls_context=...)` to supply a context
+configured another way.
 
 ## 🧪 Tests
 
