@@ -24,7 +24,7 @@ def _make_proof_sketch(
     """Build a v0.2.0 ProofSketch for tests."""
     return ProofSketch(
         atp_metadata=ATPMetadata(
-            spec_version="0.2.0",
+            spec_version="0.2.1",
             spec_uri="https://agenttrustprotocol.org/spec/v0.2",
             system_uri=f"http://localhost:8080/systems/{system_id}",
             system_type="agent",
@@ -153,7 +153,7 @@ def test_commit_from_api_response():
         "proof_sketch": json.dumps(
             {
                 "atp_metadata": {
-                    "spec_version": "0.2.0",
+                    "spec_version": "0.2.1",
                     "spec_uri": "https://agenttrustprotocol.org/spec/v0.2",
                     "system_uri": "http://localhost:8080/systems/sys_test",
                     "system_type": "agent",

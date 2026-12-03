@@ -371,7 +371,7 @@ class TestComputeProofHash:
         deps_hash = compute_dependencies_hash([])
         sketch = ProofSketch(
             atp_metadata=ATPMetadata(
-                spec_version="0.2.0",
+                spec_version="0.2.1",
                 system_uri="https://exchange.example.com/systems/sys_abc",
                 system_type="agent",
                 task_id="task-123",

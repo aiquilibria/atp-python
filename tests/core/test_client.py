@@ -16,7 +16,7 @@ from atp.core.exceptions import (
     ATPNetworkError,
     ATPRegistrationError,
 )
-from atp.core.hashing import hash_with_prefix
+from atp.core.hashing import compute_proof_hash, hash_with_prefix
 from atp.core.models import (
     DEFAULT_CLASSIFICATION,
     ATPMetadata,
@@ -25,6 +25,8 @@ from atp.core.models import (
     Ontology,
     ProofSketch,
 )
+
+TASK_ID = "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a"
 
 # ---------------------------------------------------------------------------
 # Shared fixtures
@@ -55,11 +57,11 @@ def proof_sketch():
     outcome = {"result": {"response": "4", "actions": []}, "status": "success", "error": None}
     return ProofSketch(
         atp_metadata=ATPMetadata(
-            spec_version="0.2.0",
+            spec_version="0.2.1",
             spec_uri="https://agenttrustprotocol.org/spec/v0.2",
             system_uri="http://test.example.com/systems/test-system-id",
             system_type="agent",
-            task_id="test-task-id",
+            task_id=TASK_ID,
         ),
         cryptography=Cryptography(
             algorithm="SHA-256",
@@ -253,7 +255,7 @@ class TestATPClientCommit:
         mock_response.json.return_value = {
             "commit_id": "commit-123",
             "system_id": "test-system-id",
-            "task_id": "test-task-id",
+            "task_id": TASK_ID,
             "status": "confirmed",
             "signature": "5g7...",
             "cataloged_at": "2026-02-07T10:30:00Z",
@@ -268,14 +270,14 @@ class TestATPClientCommit:
 
             commit = await atp_client.create_commit(
                 system_id="test-system-id",
-                task_id="test-task-id",
+                task_id=TASK_ID,
                 proof_sketch=proof_sketch,
             )
 
             assert commit.commit_id == "commit-123"
             assert commit.status == "confirmed"
             assert commit.system_id == "test-system-id"
-            assert commit.task_id == "test-task-id"
+            assert commit.task_id == TASK_ID
 
     @pytest.mark.asyncio
     async def test_commit_sets_authoritative_system_uri(self, atp_client, proof_sketch):
@@ -285,7 +287,7 @@ class TestATPClientCommit:
         mock_response.json.return_value = {
             "commit_id": "c1",
             "system_id": "test-system-id",
-            "task_id": "test-task-id",
+            "task_id": TASK_ID,
             "status": "confirmed",
             "signature": None,
             "cataloged_at": None,
@@ -300,7 +302,7 @@ class TestATPClientCommit:
 
             await atp_client.create_commit(
                 system_id="test-system-id",
-                task_id="test-task-id",
+                task_id=TASK_ID,
                 proof_sketch=proof_sketch,
             )
 
@@ -322,7 +324,7 @@ class TestATPClientCommit:
         mock_response.json.return_value = {
             "commit_id": "c2",
             "system_id": "sys",
-            "task_id": "task",
+            "task_id": TASK_ID,
             "status": "pending",
             "signature": None,
             "cataloged_at": None,
@@ -336,17 +338,45 @@ class TestATPClientCommit:
             mock_get_client.return_value = mock_http_client
 
             await atp_client.create_commit(
-                system_id="sys", task_id="task", proof_sketch=proof_sketch
+                system_id="sys", task_id=TASK_ID, proof_sketch=proof_sketch
             )
 
             payload = mock_http_client.post.call_args[1]["json"]
             assert payload["system_id"] == "sys"
-            assert payload["task_id"] == "task"
+            assert payload["task_id"] == TASK_ID
             assert "proof" in payload        # the serialized ProofSketch
             assert "proof_hash" in payload   # the ephemeral proof hash
             assert "atp_metadata" in payload["proof"]
             assert "cryptography" in payload["proof"]
             assert "timestamp" in payload["proof"]
+            # Spec v0.2.1 §5.3/§5.5: canonical timestamp in the sketch and in proof_hash
+            assert payload["proof"]["timestamp"] == "2026-02-07T10:30:00Z"
+            assert payload["proof"]["atp_metadata"]["spec_version"] == "0.2.1"
+            assert payload["proof_hash"] == compute_proof_hash(
+                "http://test.example.com/systems/sys",
+                TASK_ID,
+                proof_sketch.cryptography.invocation_hash,
+                proof_sketch.cryptography.outcome_hash,
+                proof_sketch.cryptography.dependencies_hash,
+                "2026-02-07T10:30:00Z",
+            )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad_task_id", ["test-task-id", TASK_ID.upper()])
+    async def test_commit_rejects_non_uuid4_task_id(self, atp_client, proof_sketch, bad_task_id):
+        proof_sketch.atp_metadata.task_id = bad_task_id
+        with patch.object(atp_client, "_get_client") as mock_get_client:
+            with pytest.raises(ATPCommitError, match="version 4 UUID"):
+                await atp_client.create_commit(
+                    system_id="sys", task_id=bad_task_id, proof_sketch=proof_sketch
+                )
+            mock_get_client.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_commit_rejects_task_id_mismatch(self, atp_client, proof_sketch):
+        other = "0b6d2e91-4c8f-4c1a-9e57-3f2a8d1b7c44"
+        with pytest.raises(ATPCommitError, match="does not equal"):
+            await atp_client.create_commit(system_id="sys", task_id=other, proof_sketch=proof_sketch)
 
     @pytest.mark.asyncio
     async def test_commit_auth_error(self, atp_client, proof_sketch):
@@ -361,7 +391,7 @@ class TestATPClientCommit:
             with pytest.raises(ATPAuthError, match="Invalid API key"):
                 await atp_client.create_commit(
                     system_id="test-system-id",
-                    task_id="test-task-id",
+                    task_id=TASK_ID,
                     proof_sketch=proof_sketch,
                 )
 
@@ -380,7 +410,7 @@ class TestATPClientCommit:
             with pytest.raises(ATPCommitError, match="status 500"):
                 await atp_client.create_commit(
                     system_id="test-system-id",
-                    task_id="test-task-id",
+                    task_id=TASK_ID,
                     proof_sketch=proof_sketch,
                 )
 
@@ -396,7 +426,7 @@ class TestATPClientCommit:
             with pytest.raises(ATPNetworkError, match="Network error"):
                 await atp_client.create_commit(
                     system_id="test-system-id",
-                    task_id="test-task-id",
+                    task_id=TASK_ID,
                     proof_sketch=proof_sketch,
                 )
 
@@ -429,7 +459,7 @@ class TestATPClientClassification:
         mock.json.return_value = {
             "commit_id": "c-cls",
             "system_id": "sys-id",
-            "task_id": "task-id",
+            "task_id": TASK_ID,
             "status": "confirmed",
             "signature": "sig",
             "cataloged_at": "2026-02-07T10:30:00Z",
@@ -444,10 +474,10 @@ class TestATPClientClassification:
         out = {"result": {"response": "hello", "actions": []}, "status": "success", "error": None}
         return ProofSketch(
             atp_metadata=ATPMetadata(
-                spec_version="0.2.0",
+                spec_version="0.2.1",
                 system_uri="http://test.example.com/systems/sys-id",
                 system_type="agent",
-                task_id="task-id",
+                task_id=TASK_ID,
                 classification=classification,
             ),
             cryptography=Cryptography(
@@ -469,7 +499,7 @@ class TestATPClientClassification:
             mock_get_client.return_value = mock_http
 
             await atp_client.create_commit(
-                system_id="sys-id", task_id="task-id", proof_sketch=sketch
+                system_id="sys-id", task_id=TASK_ID, proof_sketch=sketch
             )
 
         # After create_commit(), classification should be DEFAULT_CLASSIFICATION
@@ -497,7 +527,7 @@ class TestATPClientClassification:
             mock_get_client.return_value = mock_http
 
             await atp_client.create_commit(
-                system_id="sys-id", task_id="task-id", proof_sketch=sketch
+                system_id="sys-id", task_id=TASK_ID, proof_sketch=sketch
             )
 
         assert sketch.atp_metadata.classification is not None
@@ -523,7 +553,7 @@ class TestATPClientClassification:
             mock_get_client.return_value = mock_http
 
             await atp_client.create_commit(
-                system_id="sys-id", task_id="task-id", proof_sketch=sketch
+                system_id="sys-id", task_id=TASK_ID, proof_sketch=sketch
             )
 
             payload = mock_http.post.call_args[1]["json"]
@@ -543,7 +573,7 @@ class TestATPClientClassification:
             mock_get_client.return_value = mock_http
 
             await atp_client.create_commit(
-                system_id="sys-id", task_id="task-id", proof_sketch=sketch
+                system_id="sys-id", task_id=TASK_ID, proof_sketch=sketch
             )
 
             payload = mock_http.post.call_args[1]["json"]

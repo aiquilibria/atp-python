@@ -36,7 +36,7 @@ from atp.core.models import (
     System,
     SystemRegistration,
 )
-from atp.core.proof import build_outcome
+from atp.core.proof import build_outcome, is_valid_task_id
 
 logger = logging.getLogger(__name__)
 
@@ -309,17 +309,29 @@ class ATPClient:
 
         Args:
             system_id: System identifier (must match a registered system)
-            task_id: Task identifier (UUID string)
+            task_id: Task identifier (lowercase version 4 UUID; must equal
+                ``proof_sketch.atp_metadata.task_id``)
             proof_sketch: Privacy-preserving proof sketch (no content)
 
         Returns:
             CommitResponse with commit details
 
         Raises:
-            ATPCommitError: If commit creation fails
+            ATPCommitError: If the task_id is invalid or commit creation fails
             ATPNetworkError: If network communication fails
             ATPAuthError: If API key authentication fails
         """
+        # Spec §10, §11.5: task_id is a version 4 UUID and equals the sketch's task_id.
+        if not is_valid_task_id(task_id):
+            raise ATPCommitError(
+                f"task_id must be a lowercase, hyphenated version 4 UUID (spec §10): {task_id!r}"
+            )
+        if proof_sketch.atp_metadata.task_id != task_id:
+            raise ATPCommitError(
+                f"task_id {task_id!r} does not equal proof.atp_metadata.task_id "
+                f"{proof_sketch.atp_metadata.task_id!r} (spec §5.5)"
+            )
+
         client = self._get_client()
 
         # Use the authoritative system_uri returned by the backend at registration time.
@@ -700,7 +712,7 @@ class ATPClient:
             async with atp_task(client, store, query=q) as vt:
                 proof, verified, msg = await client.challenge(
                     agent_url="http://other-agent:8100",
-                    task_id="abc-123",
+                    task_id="1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
                     assessor_task_id=vt.atp_task_id,
                 )
             if verified:

@@ -30,7 +30,7 @@ from atp.core import (
 from atp.core.exceptions import ATPProofNotFoundError
 from atp.core.hashing import compute_dependencies_hash
 from atp.core.models import DEFAULT_CLASSIFICATION, SPEC_URI, SPEC_VERSION
-from atp.core.proof import build_invocation, build_outcome
+from atp.core.proof import build_invocation, build_outcome, require_valid_task_id
 
 
 class FrameworkAdapter(ABC):
@@ -167,14 +167,15 @@ class MinimalAdapter(FrameworkAdapter):
         await adapter.register(name="my-agent")
 
         # On task completion
+        task_id = new_task_id()  # version 4 UUID, generated before execution
         await adapter.on_task_complete(
-            task_id="abc-123",
+            task_id=task_id,
             query="What is 2+2?",
             response="4"
         )
 
         # On challenge
-        proof = await adapter.on_challenge(task_id="abc-123")
+        proof = await adapter.on_challenge(task_id=task_id)
     """
 
     def __init__(self, config: "ATPConfig"):
@@ -250,7 +251,8 @@ class MinimalAdapter(FrameworkAdapter):
         cryptographic hashes are sent to the Exchange; the full content stays local.
 
         Args:
-            task_id: Unique task identifier.
+            task_id: Unique task identifier — a version 4 UUID generated before
+                execution (``atp.core.proof.new_task_id()``; spec §10).
             query: The user / caller query text.
             response: The agent response text.
             artifacts: Optional extra artifacts to include in the outcome.
@@ -276,6 +278,7 @@ class MinimalAdapter(FrameworkAdapter):
         """
         if not self.system_id:
             raise RuntimeError("Adapter not registered. Call register() first.")
+        require_valid_task_id(task_id)
 
         now = datetime.now(UTC)
         exchange_url = self.config.exchange_url or "http://localhost:8080"
