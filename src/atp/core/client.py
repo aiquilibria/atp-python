@@ -13,6 +13,7 @@ from uuid import UUID
 import httpx
 
 from atp.core.config import ATPConfig
+from atp.core.countersignature import COUNTERSIGNATURE_ALGORITHM, verify_countersignature
 from atp.core.exceptions import (
     ATPAuthError,
     ATPCommitError,
@@ -401,8 +402,10 @@ class ATPClient:
                 cataloged_at=datetime.fromisoformat(data["cataloged_at"])
                 if data.get("cataloged_at")
                 else None,
+                cataloged_at_raw=data.get("cataloged_at"),
                 created_at=datetime.fromisoformat(data["created_at"]),
                 message=data["message"],
+                proof_hash=proof_hash,
             )
 
             logger.info(f"Commit created: {commit.commit_id} (status: {commit.status})")
@@ -1079,7 +1082,7 @@ class ATPClient:
         Get the exchange's Ed25519 public key for signature verification.
 
         Returns:
-            Hex-encoded Ed25519 public key
+            Hex-encoded Ed25519 public key (32 bytes, lowercase hex; spec §11.4)
 
         Raises:
             ATPQueryError: If query fails
@@ -1102,7 +1105,13 @@ class ATPClient:
                 )
 
             data = response.json()
-            return str(data["public_key"])
+            algorithm = data.get("algorithm", COUNTERSIGNATURE_ALGORITHM)
+            if algorithm != COUNTERSIGNATURE_ALGORITHM:
+                raise ATPQueryError(f"Unsupported countersignature algorithm: {algorithm}")
+            public_key = str(data["public_key"])
+            if len(bytes.fromhex(public_key)) != 32:
+                raise ATPQueryError("Exchange public key is not 32 bytes of hex")
+            return public_key
 
         except httpx.RequestError as e:
             raise ATPNetworkError(f"Network error fetching public key: {e}")
@@ -1115,106 +1124,86 @@ class ATPClient:
         exchange_public_key: str | None = None,
     ) -> bool:
         """
-        Verify a commit signature against the exchange's public key.
+        Verify a commit's Exchange countersignature (spec §11.4).
 
-        This allows clients to cryptographically verify that a commit was signed
-        by the ATP exchange, providing proof of commitment without trusting
-        the API response alone.
+        The signed message is
+        ``commit_id|task_id|system_id|proof_hash|cataloged_at``, where
+        ``cataloged_at`` is the exact string the Exchange returned and
+        ``proof_hash`` is recomputed from the committed Proof Sketch (for a
+        ``Commit``) or taken from the receipt (for a ``CommitResponse`` returned
+        by ``create_commit``).
 
         Args:
-            commit: Commit or CommitResponse object with signature
-            exchange_public_key: Hex-encoded Ed25519 public key (fetched automatically if None)
+            commit: ``Commit`` (from ``get_commit``) or ``CommitResponse`` (from
+                ``create_commit``) carrying a signature
+            exchange_public_key: Hex-encoded Ed25519 public key, as returned by
+                ``get_exchange_public_key()``
 
         Returns:
-            True if signature is valid, False otherwise
+            True if the signature is valid, False otherwise
 
         Raises:
-            ATPVerificationError: If signature verification fails
-            ValueError: If commit has no signature or cataloged_at
+            ValueError: If the commit has no signature, cataloged_at, or proof_hash,
+                or no public key is given
 
         Example:
             ```python
             commit = await client.create_commit(system_id, task_id, proof)
-
-            # Verify signature
-            if client.verify_signature(commit):
-                print("✅ Commit authentically signed by exchange")
-            else:
-                print("❌ Invalid signature!")
+            public_key = await client.get_exchange_public_key()
+            if client.verify_signature(commit, public_key):
+                print("Commit countersigned by the Exchange")
             ```
         """
-        try:
-            from nacl.exceptions import BadSignatureError
-            from nacl.signing import VerifyKey
-        except ImportError:
-            raise ImportError(
-                "PyNaCl is required for signature verification. Install it with: pip install pynacl"
-            )
-
-        try:
-            import base58
-        except ImportError:
-            raise ImportError(
-                "base58 is required for signature verification. Install it with: pip install base58"
-            )
-
-        # Extract commit data
         if not commit.signature:
-            raise ValueError("Commit has no signature (may be pending)")
+            raise ValueError("Commit has no signature")
+        if not commit.cataloged_at_raw and not commit.cataloged_at:
+            raise ValueError("Commit has no cataloged_at time")
+        if not exchange_public_key:
+            raise ValueError("Exchange public key required for signature verification")
 
-        if not commit.cataloged_at:
-            raise ValueError("Commit has no cataloged_at time (may be pending)")
-
-        # get_commit() must be used (CommitResponse has no proof_sketch)
-        if not isinstance(commit, Commit):
-            raise ValueError(
-                "Cannot verify signature from CommitResponse (proof_sketch not available). "
-                "Use get_commit() to fetch full Commit object first."
+        if isinstance(commit, Commit):
+            commit_id = str(commit.id)
+            task_id = str(commit.task_id)
+            # Recompute the ephemeral proof_hash from the stored proof sketch.
+            # dependencies_hash is None for legacy commits → falls back to old 4-field formula.
+            proof_hash = compute_proof_hash(
+                commit.proof_sketch.atp_metadata.system_uri,
+                commit.proof_sketch.atp_metadata.task_id,
+                commit.proof_sketch.cryptography.invocation_hash,
+                commit.proof_sketch.cryptography.outcome_hash,
+                commit.proof_sketch.cryptography.dependencies_hash,
+                commit.proof_sketch.timestamp,
             )
+        else:
+            if not commit.proof_hash:
+                raise ValueError(
+                    "CommitResponse carries no proof_hash; use the receipt returned by "
+                    "create_commit() or fetch the full Commit with get_commit()"
+                )
+            commit_id = commit.commit_id
+            task_id = commit.task_id
+            proof_hash = commit.proof_hash
 
-        commit_id = str(commit.id)
-        task_id = str(commit.task_id)
-        system_id = commit.system_id
-
-        # Recompute the ephemeral proof_hash from the stored proof sketch.
-        # dependencies_hash is None for legacy commits → falls back to old 4-field formula,
-        # ensuring verify_signature works correctly for both old and new commits.
-        proof_hash = compute_proof_hash(
-            commit.proof_sketch.atp_metadata.system_uri,
-            commit.proof_sketch.atp_metadata.task_id,
-            commit.proof_sketch.cryptography.invocation_hash,
-            commit.proof_sketch.cryptography.outcome_hash,
-            commit.proof_sketch.cryptography.dependencies_hash,
-            commit.proof_sketch.timestamp,
+        # The countersignature covers cataloged_at exactly as the Exchange returned it.
+        # Fall back to the canonical form only when the raw string was not retained.
+        cataloged_at = commit.cataloged_at_raw or canonical_timestamp(
+            commit.cataloged_at  # type: ignore[arg-type]
         )
 
-        # Reconstruct signature message — must match signCommit() in Go backend
-        # Format: commitID|taskID|systemID|proofHash|catalogedAt (RFC3339Nano)
-        cataloged_at_iso = commit.cataloged_at.isoformat()
-        message = f"{commit_id}|{task_id}|{system_id}|{proof_hash}|{cataloged_at_iso}"
-
-        try:
-            # Decode base58 signature
-            sig_bytes = base58.b58decode(commit.signature)
-
-            # Decode hex public key and create VerifyKey
-            pubkey_bytes = bytes.fromhex(exchange_public_key) if exchange_public_key else None
-            if not pubkey_bytes:
-                raise ValueError("Exchange public key required for signature verification")
-
-            verify_key = VerifyKey(pubkey_bytes)
-
-            # Verify signature
-            verify_key.verify(message.encode(), sig_bytes)
-            logger.info(f"✅ Signature verified for commit {commit_id}")
-            return True
-
-        except (BadSignatureError, ValueError) as e:
-            logger.warning(f"❌ Signature verification failed for commit {commit_id}: {e}")
-            return False
-        except Exception as e:
-            logger.error(f"Signature verification error: {e}", exc_info=True)
-            raise ATPVerificationError(f"Signature verification failed: {e}")
+        valid = verify_countersignature(
+            commit_id=commit_id,
+            task_id=task_id,
+            system_id=commit.system_id,
+            proof_hash=proof_hash,
+            cataloged_at=cataloged_at,
+            signature=commit.signature,
+            public_key=exchange_public_key,
+        )
+        if valid:
+            logger.info(f"Countersignature verified for commit {commit_id}")
+        else:
+            logger.warning(f"Countersignature verification failed for commit {commit_id}")
+        return valid
 
     async def close(self):
         """Close the HTTP client."""

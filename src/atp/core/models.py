@@ -286,8 +286,12 @@ class CommitResponse(BaseModel):
         status: Always "confirmed" on success
         signature: Ed25519 exchange signature (always present on confirmed commits)
         cataloged_at: Exchange signature timestamp
+        cataloged_at_raw: ``cataloged_at`` exactly as the Exchange returned it; the
+            countersignature covers this string (spec §11.4)
         created_at: Commit creation timestamp
         message: Status message
+        proof_hash: The ``proof_hash`` sent with the commit (spec §5.5), kept so
+            the countersignature can be verified from this receipt alone
         extensions: Reserved for future use (catalog field removed)
     """
 
@@ -297,6 +301,8 @@ class CommitResponse(BaseModel):
     status: str
     signature: str | None = None
     cataloged_at: CanonicalDatetime | None = None
+    cataloged_at_raw: str | None = None
+    proof_hash: str | None = None
     created_at: CanonicalDatetime
     message: str
     extensions: dict[str, Any] = Field(default_factory=dict)  # catalog field removed
@@ -319,6 +325,8 @@ class Commit(BaseModel):
         status: "confirmed" or "failed" (never "pending" — exchange sig is synchronous)
         signature: Ed25519 exchange signature (always present on confirmed commits)
         cataloged_at: Exchange signature timestamp
+        cataloged_at_raw: ``cataloged_at`` exactly as the Exchange returned it; the
+            countersignature covers this string (spec §11.4)
         created_at: Commit creation timestamp
         blockchain_signature: Solana tx signature; ``None`` until batch anchored (~1-2 min)
         blockchain_confirmed_at: Block time of the Solana anchor; ``None`` until anchored
@@ -334,6 +342,7 @@ class Commit(BaseModel):
     status: CommitStatus
     signature: str | None = None
     cataloged_at: CanonicalDatetime | None = None
+    cataloged_at_raw: str | None = None
     created_at: CanonicalDatetime
 
     # Flat blockchain anchor fields — null until the batch worker runs (~1-2 min after creation)
@@ -384,6 +393,7 @@ class Commit(BaseModel):
             cataloged_at=(
                 datetime.fromisoformat(data["cataloged_at"]) if data.get("cataloged_at") else None
             ),
+            cataloged_at_raw=data.get("cataloged_at"),
             created_at=datetime.fromisoformat(data["created_at"]),
             # Flat blockchain anchor fields (null until the batch worker anchors the commit)
             blockchain_signature=data.get("blockchain_signature"),

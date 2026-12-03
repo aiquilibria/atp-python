@@ -278,6 +278,10 @@ class TestATPClientCommit:
             assert commit.status == "confirmed"
             assert commit.system_id == "test-system-id"
             assert commit.task_id == TASK_ID
+            # Receipt keeps what the countersignature covers (spec §11.4)
+            assert commit.cataloged_at_raw == "2026-02-07T10:30:00Z"
+            payload = mock_http_client.post.call_args[1]["json"]
+            assert commit.proof_hash == payload["proof_hash"]
 
     @pytest.mark.asyncio
     async def test_commit_sets_authoritative_system_uri(self, atp_client, proof_sketch):
