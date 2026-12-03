@@ -9,7 +9,7 @@ from enum import StrEnum
 from typing import Annotated, Any
 from uuid import UUID
 
-from pydantic import BaseModel, Field, PlainSerializer, field_serializer
+from pydantic import BaseModel, Field, PlainSerializer, field_serializer, model_validator
 
 from atp.core.hashing import canonical_timestamp, dependency_to_proof_entry
 
@@ -19,8 +19,11 @@ from atp.core.hashing import canonical_timestamp, dependency_to_proof_entry
 
 SPEC_VERSION = "0.2.1"
 SPEC_URI = "https://agenttrustprotocol.org/spec/v0.2"
-ONTOLOGY_VERSION = "0.2.0"
-ONTOLOGY_URI = "https://agenttrustprotocol.org/ontology/v0.2.0"
+ONTOLOGY_VERSION = "0.2.1"
+ONTOLOGY_URI = "https://agenttrustprotocol.org/ontology/v0.2.1"
+
+# Capability identifier recording that a Task was not classified (ontology v0.2.1).
+UNCLASSIFIED = "unclassified"
 
 # A datetime that serializes to JSON in the canonical timestamp form (spec §5.3):
 # UTC, ``Z`` suffix, at most microseconds, trailing fractional zeros stripped.
@@ -64,6 +67,18 @@ class Ontology(BaseModel):
     work_activities: list[str] = Field(default_factory=list)
     capabilities: list[str] = Field(default_factory=list)
 
+    @model_validator(mode="after")
+    def _unclassified_stands_alone(self) -> "Ontology":
+        """``unclassified`` is the only capability, with no occupation or work activities."""
+        if UNCLASSIFIED in self.capabilities and (
+            len(self.capabilities) > 1 or self.occupation or self.work_activities
+        ):
+            raise ValueError(
+                f"'{UNCLASSIFIED}' must be the only capability, with no occupation "
+                "or work_activities (ontology v0.2.1)"
+            )
+        return self
+
 
 class Capability(BaseModel):
     """
@@ -84,17 +99,17 @@ class Capability(BaseModel):
 # ---------------------------------------------------------------------------
 # Default classification — used when callers do not supply one.
 #
-# ATP v0.2.0 Exchange enforcement requires classification on every commit.
-# Rather than raising an error for existing agents that haven't been updated,
-# the SDK silently substitutes this default so they remain Exchange-compatible.
-# Agents should override this with their real classification for accurate tracking.
+# Every commit carries a classification (spec §6.1). When the caller supplies
+# none, the SDK records the honest absence: ``unclassified`` (ontology v0.2.1),
+# which the Exchange keeps in a class of its own and never matches in discovery.
+# Agents should supply their real classification to build per-class reputation.
 # ---------------------------------------------------------------------------
 DEFAULT_CLASSIFICATION = Capability(
-    description="General question-answering task (SDK default)",
+    description="Task not classified (SDK default)",
     ontology=Ontology(
         ontology_version=ONTOLOGY_VERSION,
         ontology_uri=ONTOLOGY_URI,
-        capabilities=["question-answering"],
+        capabilities=[UNCLASSIFIED],
     ),
 )
 
@@ -111,7 +126,7 @@ class ATPMetadata(BaseModel):
         task_id: Unique task identifier
         classification: Task classification (REQUIRED by Exchange v0.2.0+).
             When ``None``, ``ATPClient.create_commit()`` substitutes
-            ``DEFAULT_CLASSIFICATION`` (``question-answering``) automatically.
+            ``DEFAULT_CLASSIFICATION`` (``unclassified``) automatically.
     """
 
     spec_version: str = SPEC_VERSION
@@ -339,8 +354,6 @@ class Commit(BaseModel):
 
     # Denormalized classification fields — extracted from proof_sketch at query time.
     # Null for legacy commits created before classification was required.
-    # classification_capabilities defaults to ["question-answering"] in the backend
-    # for legacy commits that have no classification in their proof_sketch.
     classification_occupation: str | None = None
     classification_capabilities: list[str] | None = None
     classification_work_activities: list[str] | None = None

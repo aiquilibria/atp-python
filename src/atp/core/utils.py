@@ -82,7 +82,7 @@ class ATPTaskContext:
         self.outcome: dict[str, Any] | None = None
         self.proof: Proof | None = None
         self._committed = False
-        # ATP v0.2.0: task classification — defaults to question-answering when not set.
+        # Task classification — defaults to unclassified when not set (ontology v0.2.1).
         self._classification: Capability = classification or DEFAULT_CLASSIFICATION
         # v0.2.0: dependencies are Dependency references, not nested sketches
         self._dependencies: list[Dependency] = []

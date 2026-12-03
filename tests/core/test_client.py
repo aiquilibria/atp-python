@@ -561,7 +561,9 @@ class TestATPClientClassification:
         # After create_commit(), classification should be DEFAULT_CLASSIFICATION
         assert sketch.atp_metadata.classification is not None
         assert sketch.atp_metadata.classification == DEFAULT_CLASSIFICATION
-        assert sketch.atp_metadata.classification.ontology.capabilities == ["question-answering"]
+        assert sketch.atp_metadata.classification.ontology.capabilities == ["unclassified"]
+        assert sketch.atp_metadata.classification.ontology.occupation is None
+        assert sketch.atp_metadata.classification.ontology.work_activities == []
 
     @pytest.mark.asyncio
     async def test_explicit_classification_preserved(self, atp_client):
@@ -635,4 +637,7 @@ class TestATPClientClassification:
             payload = mock_http.post.call_args[1]["json"]
             classification_data = payload["proof"]["atp_metadata"]["classification"]
             assert classification_data is not None
-            assert "question-answering" in classification_data["ontology"]["capabilities"]
+            assert classification_data["ontology"]["capabilities"] == ["unclassified"]
+            assert classification_data["ontology"]["ontology_uri"] == (
+                "https://agenttrustprotocol.org/ontology/v0.2.1"
+            )

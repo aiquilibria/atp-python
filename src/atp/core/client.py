@@ -202,8 +202,8 @@ class ATPClient:
                     Capability(
                         description="Patient diagnosis from symptoms and lab results",
                         ontology=Ontology(
-                            ontology_version="0.2.0",
-                            ontology_uri="https://agenttrustprotocol.org/ontology/v0.2.0",
+                            ontology_version="0.2.1",
+                            ontology_uri="https://agenttrustprotocol.org/ontology/v0.2.1",
                             occupation="29-1141.00",
                             work_activities=["4.A.4.a.5"],
                             capabilities=["document-question-answering"],
@@ -373,15 +373,14 @@ class ATPClient:
         )
         proof_sketch.atp_metadata.system_uri = system_uri
 
-        # Substitute DEFAULT_CLASSIFICATION (question-answering) when caller hasn't
-        # provided one. This keeps pre-classification agents Exchange-compatible after
-        # v0.2.0 enforcement is enabled, while still recording their activity.
+        # Substitute DEFAULT_CLASSIFICATION (unclassified) when the caller hasn't
+        # provided one: the commit records that the task was not classified.
         if proof_sketch.atp_metadata.classification is None:
             proof_sketch.atp_metadata.classification = DEFAULT_CLASSIFICATION
             logger.debug(
-                "No classification provided — substituting DEFAULT_CLASSIFICATION "
-                "(question-answering). Set atp_metadata.classification explicitly "
-                "for accurate task-type tracking."
+                "No classification provided — recording the task as unclassified. "
+                "Set atp_metadata.classification explicitly to build per-class "
+                "reputation."
             )
 
         # Compute ephemeral proof_hash — sent alongside the sketch so the Exchange

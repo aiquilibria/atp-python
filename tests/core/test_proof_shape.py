@@ -144,7 +144,7 @@ class TestProofSketchSerialization:
         assert meta["spec_version"] == SPEC_VERSION == "0.2.1"
         assert meta["spec_uri"] == "https://agenttrustprotocol.org/spec/v0.2"
         ontology = meta["classification"]["ontology"]
-        assert ontology["ontology_version"] == ONTOLOGY_VERSION == "0.2.0"
+        assert ontology["ontology_version"] == ONTOLOGY_VERSION == "0.2.1"
         assert ontology["ontology_uri"] == ONTOLOGY_URI
 
     def test_sketch_json_round_trips(self):

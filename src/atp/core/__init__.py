@@ -34,6 +34,7 @@ from atp.core.models import (
     ONTOLOGY_VERSION,
     SPEC_URI,
     SPEC_VERSION,
+    UNCLASSIFIED,
     AssessmentDimension,
     AssessmentRecord,
     AssessmentsResponse,
@@ -95,6 +96,7 @@ __all__ = [
     "SPEC_URI",
     "ONTOLOGY_VERSION",
     "ONTOLOGY_URI",
+    "UNCLASSIFIED",
     # Hashing
     "canonical_json",
     "canonical_timestamp",
