@@ -50,6 +50,7 @@ from atp.core.exceptions import ATPError, ATPNotFoundError, ATPUnrecognizedExcha
 from atp.core.identity import KeyResolver, resolve_keys_valid_at, same_principal, split_did_url
 from atp.core.keys import SigningKey
 from atp.core.policy import PolicyError, evaluate
+from atp.core.proof import is_valid_task_id
 from atp.core.ucan import (
     Delegation,
     Invocation,
@@ -230,6 +231,10 @@ def invoke(
     """
     chain = list(chain or [])
     if chain:
+        if not caller_task_id:
+            raise ValueError(
+                "a delegated call is made within a Task: caller_task_id is required (§7.2)"
+            )
         sub = chain[0].sub or ""
         root_task_id = root_task_id or chain[0].atp_meta.get("root_task_id")
     else:
@@ -693,6 +698,12 @@ class RequestVerifier:
                 raise DelegationChainError(1, f"delegation {e} was not presented") from e
             if not ordered:
                 raise DelegationChainError(2, "a delegated capability needs a delegation chain")
+            caller_task_id = invocation.atp_meta.get("caller_task_id")
+            if not isinstance(caller_task_id, str) or not is_valid_task_id(caller_task_id):
+                raise InvalidSignedRequestError(
+                    "a delegated call carries meta.atp.caller_task_id, a version 4 UUID (§7.2)",
+                    check="caller_task_id",
+                )
             await verify_chain(self.resolver, ordered, at=iat, invocation=invocation)
             chain = ordered
 

@@ -191,6 +191,34 @@ def build_response_context(
     return {"atp_metadata": meta, "outcome": proof.outcome}
 
 
+def build_request_context(
+    caller_task_id: str,
+    *,
+    requester_system_uri: str | None = None,
+    dependencies: list[dict[str, Any]] | None = None,
+    requirements: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Build the ATP request context of a request made within a Task (spec §7.2)::
+
+        {"atp_metadata": {"requester_system_uri": ..., "caller_task_id": ...,
+                          "context": {"dependencies": [...]}, "requirements": {...}}}
+
+    ``caller_task_id`` — the version 4 UUID of the caller's in-flight Task — is
+    REQUIRED on every request made within a Task. On a signed request it also
+    travels in ``meta.atp.caller_task_id`` (§7.5), which binds it to the caller.
+    """
+    meta: dict[str, Any] = {}
+    if requester_system_uri is not None:
+        meta["requester_system_uri"] = requester_system_uri
+    meta["caller_task_id"] = require_valid_task_id(caller_task_id)
+    if dependencies:
+        meta["context"] = {"dependencies": dependencies}
+    if requirements:
+        meta["requirements"] = requirements
+    return {"atp_metadata": meta}
+
+
 def new_task_id() -> str:
     """Return a fresh task identifier: a random (version 4) UUID, lowercase (spec §10)."""
     return str(uuid.uuid4())

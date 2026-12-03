@@ -30,10 +30,13 @@ from atp.core.proof import (
     build_invocation,
     build_outcome,
     build_proof,
+    build_request_context,
     build_response_context,
     new_task_id,
 )
+from atp.core.signed_requests import SignedEnvelopes, invoke
 from atp.core.storage import ProofStore
+from atp.core.ucan import Delegation
 from atp.core.verification import check_proof_hashes, compare_with_sketch
 
 logger = logging.getLogger(__name__)
@@ -194,6 +197,51 @@ class ATPTaskContext:
         self.proof = proof
         self.outcome = proof.outcome
         self._committed = True
+
+    def request_context(
+        self,
+        dependencies: list[dict[str, Any]] | None = None,
+        requirements: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """
+        The ATP request context for a request this Task makes (spec §7.2), with
+        ``caller_task_id`` set to this Task — REQUIRED on every request made
+        within a Task.
+        """
+        return build_request_context(
+            self.atp_task_id,
+            requester_system_uri=self.client.system_uri,
+            dependencies=dependencies,
+            requirements=requirements,
+        )
+
+    def sign_request(
+        self,
+        *,
+        aud: str,
+        cmd: str,
+        args: dict[str, Any],
+        chain: list[Delegation] | None = None,
+    ) -> SignedEnvelopes:
+        """
+        Sign a request this Task makes (spec §7.5) with the client's registered key:
+        ``meta.atp.caller_task_id`` is this Task, and for a delegated capability
+        ``chain`` is the delegation chain held (root first). Carry the result with
+        a transport binding (``http_headers``, ``with_jsonrpc_params``, ``with_meta``).
+        """
+        key, did = self.client.signing_key, self.client.did
+        if key is None or did is None:
+            raise RuntimeError("Signing a request needs a registered system and its signing key")
+        invocation = invoke(
+            key,
+            iss=did,
+            aud=aud,
+            cmd=cmd,
+            args=args,
+            chain=chain,
+            caller_task_id=self.atp_task_id,
+        )
+        return SignedEnvelopes.of(invocation, chain or [])
 
     def response_context(self) -> dict[str, Any]:
         """

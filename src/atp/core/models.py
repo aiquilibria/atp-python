@@ -696,5 +696,7 @@ class ATPRequestMeta(BaseModel):
         #   4. Calls execute()/ainvoke() — domain logic sees no ATP calls
     """
 
-    caller_task_id: str | None = None  # caller's current ATP task id (audit trail)
+    # The caller's in-flight Task (version 4 UUID); REQUIRED on every request made
+    # within a Task (spec v0.3 §7.2). ``build_request_context`` sets it.
+    caller_task_id: str | None = None
     dependencies: list[Dependency] = []

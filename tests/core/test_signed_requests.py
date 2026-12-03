@@ -260,7 +260,16 @@ async def test_step_3_links_do_not_connect():
 
 async def test_step_3_last_audience_is_not_the_caller():
     chain = _chain()
-    inv = invoke(KEYS[AGENT], iss=AGENT, aud=CONSTRUCT, cmd=CMD, args=ARGS, chain=chain, now=NOW)
+    inv = invoke(
+        KEYS[AGENT],
+        iss=AGENT,
+        aud=CONSTRUCT,
+        cmd=CMD,
+        args=ARGS,
+        chain=chain,
+        now=NOW,
+        caller_task_id=A_TASK,
+    )
     await _fails(SignedEnvelopes.of(inv, chain), step=3)
 
 
@@ -534,7 +543,14 @@ async def test_check_5_body_digest():
     root = _root(pol=[])
     chain = [root]
     inv = invoke(
-        KEYS[AGENT], iss=AGENT, aud=CONSTRUCT, cmd=CMD, args=body_digest(body), chain=chain, now=NOW
+        KEYS[AGENT],
+        iss=AGENT,
+        aud=CONSTRUCT,
+        cmd=CMD,
+        args=body_digest(body),
+        chain=chain,
+        now=NOW,
+        caller_task_id=A_TASK,
     )
     assert inv.args == {"digest": "sha256:" + __import__("hashlib").sha256(body).hexdigest()}
     await _verifier().verify(SignedEnvelopes.of(inv, chain), body=body)
@@ -571,6 +587,7 @@ async def test_challenge_with_delegations_or_other_subject_is_refused():
         args={"task_id": R},
         chain=chain,
         now=NOW,
+        caller_task_id=A_TASK,
     )
     await _fails(
         SignedEnvelopes.of(inv, chain),
@@ -617,3 +634,23 @@ def test_transport_bindings_round_trip():
     assert "atp_proofs" not in with_jsonrpc_params({}, challenge)
     with pytest.raises(InvalidSignedRequestError):
         from_jsonrpc_params({"atp_invocation": 5})
+
+
+async def test_delegated_call_requires_caller_task_id():
+    chain = _chain()
+    with pytest.raises(ValueError, match="caller_task_id"):
+        invoke(KEYS[SUBAGENT], iss=SUBAGENT, aud=CONSTRUCT, cmd=CMD, args=ARGS, chain=chain)
+    unbound = sign_invocation(
+        KEYS[SUBAGENT],
+        iss=SUBAGENT,
+        sub=CONSTRUCT,
+        cmd=CMD,
+        args=ARGS,
+        prf=[d.cid for d in chain],
+        iat=NOW,
+        exp=NOW + 60,
+        meta={"atp": {"root_task_id": R, "caller_task_id": "task-1"}},
+    )
+    await _fails(
+        SignedEnvelopes.of(unbound, chain), error=InvalidSignedRequestError, check="caller_task_id"
+    )
