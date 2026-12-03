@@ -35,6 +35,8 @@ from atp.core import (
     Proof,
     ProofSketch,
     ProofStore,
+    RequestVerifier,
+    SigningKey,
     SQLiteProofStore,
     System,
     SystemRegistration,
@@ -106,6 +108,9 @@ __all__ = [
     "ATPResponseWrapper",
     # Challenge (target side)
     "ChallengeHandler",
+    # Keys and signed requests (v0.3)
+    "SigningKey",
+    "RequestVerifier",
     # Adapter Base
     "FrameworkAdapter",
     "MinimalAdapter",

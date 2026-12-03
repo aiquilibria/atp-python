@@ -27,6 +27,14 @@ from atp.core.hashing import (
     dependency_to_proof_entry,
     hash_with_prefix,
 )
+from atp.core.identity import (
+    ExchangeResolver,
+    KeyResolver,
+    RegisteredKey,
+    StaticResolver,
+    did_from_system_uri,
+)
+from atp.core.keys import ML_DSA_65, ML_DSA_87, SigningKey, VerifyingKey
 from atp.core.models import (
     DEFAULT_CLASSIFICATION,
     NEUTRAL_BY_DIMENSION,
@@ -64,11 +72,25 @@ from atp.core.proof import (
     build_invocation,
     build_outcome,
     build_proof,
+    build_request_context,
     build_response_context,
     is_valid_task_id,
     new_task_id,
 )
+from atp.core.signed_requests import (
+    DelegationChainError,
+    RequestVerifier,
+    SignedEnvelopes,
+    SignedRequestError,
+    VerifiedRequest,
+    challenge_invocation,
+    delegate,
+    invoke,
+    verify_chain,
+)
 from atp.core.storage import InMemoryProofStore, ProofStore, SQLiteProofStore
+from atp.core.transport import TransportSecurityError, pq_ssl_context
+from atp.core.ucan import Delegation, Invocation, decode_token
 from atp.core.utils import ATPResponseWrapper, ATPTaskContext, atp_response, atp_task
 from atp.core.verification import verify_outcome, verify_proof
 
@@ -143,12 +165,39 @@ __all__ = [
     "build_invocation",
     "build_outcome",
     "build_proof",
+    "build_request_context",
     "build_response_context",
     # Verification
     "verify_outcome",
     "verify_proof",
     "is_valid_task_id",
     "new_task_id",
+    # Keys and identity (v0.3 §4.6, §13.3)
+    "ML_DSA_65",
+    "ML_DSA_87",
+    "SigningKey",
+    "VerifyingKey",
+    "RegisteredKey",
+    "KeyResolver",
+    "ExchangeResolver",
+    "StaticResolver",
+    "did_from_system_uri",
+    # Delegation and signed requests (v0.3 §7.5, §7.6, §9.4)
+    "Delegation",
+    "Invocation",
+    "decode_token",
+    "delegate",
+    "invoke",
+    "challenge_invocation",
+    "verify_chain",
+    "RequestVerifier",
+    "SignedEnvelopes",
+    "SignedRequestError",
+    "DelegationChainError",
+    "VerifiedRequest",
+    # Transport (v0.3 §7.7)
+    "pq_ssl_context",
+    "TransportSecurityError",
     # Utilities
     "atp_task",
     "atp_response",
