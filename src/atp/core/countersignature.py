@@ -1,21 +1,29 @@
 """
-ATP Commit Countersignature — spec v0.2 §11.4
+ATP Commit Countersignature — spec v0.3 §11.4
 
 The Exchange countersigns every accepted commit. The signed message is the UTF-8
 encoding of::
 
     commit_id + "|" + task_id + "|" + system_id + "|" + proof_hash + "|" + cataloged_at
 
-where ``cataloged_at`` is the exact string the Exchange returned. With Ed25519 the
-signature is the 64-byte signature in base58 (Bitcoin alphabet) and the verification
-key, served at ``GET /exchange/public-key``, is 32 bytes in lowercase hex.
+where ``cataloged_at`` is the exact string the Exchange returned. The Exchange signs
+with ML-DSA-65 and returns the signature with its algorithm and key identifier::
+
+    "signature": {"alg": "ML-DSA-65", "kid": "exchange-2026-12", "sig": "<base64url>"}
+
+Its countersignature keys, with algorithms and validity periods, are published at
+``GET /exchange/keys`` in the JOSE form of §4.6. A v0.2 Ed25519 countersignature does
+not carry over to v0.3 (§13.3) and does not verify here.
 """
 
-import base58
-from nacl.exceptions import BadSignatureError
-from nacl.signing import VerifyKey
+from datetime import datetime
+from typing import Any
 
-COUNTERSIGNATURE_ALGORITHM = "Ed25519"
+from atp.core.exceptions import ATPKeyError
+from atp.core.identity import RegisteredKey
+from atp.core.keys import ML_DSA_65, b64url_decode
+
+COUNTERSIGNATURE_ALGORITHM = ML_DSA_65
 
 
 def countersignature_message(
@@ -36,8 +44,8 @@ def verify_countersignature(
     system_id: str,
     proof_hash: str,
     cataloged_at: str,
-    signature: str,
-    public_key: str,
+    signature: Any,
+    exchange_keys: list[RegisteredKey],
 ) -> bool:
     """
     Verify an Exchange commit countersignature (spec §11.4).
@@ -49,20 +57,29 @@ def verify_countersignature(
         proof_hash: The commit's ``proof_hash`` (64 lowercase hex digits, spec §5.5).
         cataloged_at: ``cataloged_at`` exactly as the Exchange returned it — pass the
             raw string, never a reformatted parsed datetime.
-        signature: Base58-encoded Ed25519 signature.
-        public_key: Exchange verification key, 32 bytes as lowercase hex.
+        signature: The ``{alg, kid, sig}`` object of the commit response.
+        exchange_keys: The Exchange's countersignature keys (``GET /exchange/keys``).
 
     Returns:
-        ``True`` if the signature is valid for the message and key; ``False`` if it
-        is invalid or any encoding is malformed.
+        ``True`` if ``sig`` is a valid ML-DSA-65 signature over the message by the key
+        ``kid``, and that key was valid at ``cataloged_at``; ``False`` otherwise,
+        including any malformed encoding.
     """
-    message = countersignature_message(commit_id, task_id, system_id, proof_hash, cataloged_at)
-    try:
-        key_bytes = bytes.fromhex(public_key)
-        sig_bytes = base58.b58decode(signature)
-        if len(key_bytes) != 32 or len(sig_bytes) != 64:
-            return False
-        VerifyKey(key_bytes).verify(message.encode("utf-8"), sig_bytes)
-    except (BadSignatureError, ValueError, TypeError):
+    if not isinstance(signature, dict):
         return False
-    return True
+    alg, kid, sig = signature.get("alg"), signature.get("kid"), signature.get("sig")
+    if alg != COUNTERSIGNATURE_ALGORITHM or not isinstance(kid, str) or not isinstance(sig, str):
+        return False
+    try:
+        signed_at = datetime.fromisoformat(cataloged_at.replace("Z", "+00:00"))
+        sig_bytes = b64url_decode(sig)
+    except (ATPKeyError, ValueError, AttributeError):
+        return False
+    message = countersignature_message(
+        commit_id, task_id, system_id, proof_hash, cataloged_at
+    ).encode("utf-8")
+    for key in exchange_keys:
+        if key.kid == kid and key.alg == alg and key.valid_at(signed_at):
+            if key.key.verify(sig_bytes, message):
+                return True
+    return False

@@ -6,8 +6,8 @@ requires-python = ">=3.12"
 dependencies = [
     "aiosqlite==0.22.1",
     "base58==2.1.1",
+    "cryptography==51.0.0",
     "httpx==0.28.1",
-    "pynacl==1.6.2",
     "python-dotenv==1.2.4",
     "pydantic==2.14.2",
     "structlog==26.1.0",

@@ -1,0 +1,243 @@
+"""ML-DSA keys, JOSE AKP JWKs, did:web identities, and key history (spec v0.3 §4.6, §13.3)."""
+
+from datetime import UTC, datetime
+
+import pytest
+
+from atp.core.exceptions import ATPKeyError, ATPNotFoundError, ATPUnrecognizedExchangeError
+from atp.core.identity import (
+    ExchangeResolver,
+    StaticResolver,
+    build_did_document,
+    did_document_url,
+    did_from_system_uri,
+    parse_did_document,
+    parse_key_entry,
+    parse_key_list,
+    resolve_keys_valid_at,
+    same_principal,
+    split_did_url,
+    system_uri_from_did,
+)
+from atp.core.keys import (
+    ML_DSA_65,
+    ML_DSA_87,
+    SigningKey,
+    VerifyingKey,
+    b64url_decode,
+    b64url_encode,
+    signature_object,
+)
+
+SEED = bytes(range(32))
+DID = "did:web:exchange.example.com:systems:a1b2b3"
+
+
+def test_key_from_seed_is_deterministic():
+    a, b = SigningKey(SEED), SigningKey(SEED)
+    assert a.public_key == b.public_key
+    assert a.alg == ML_DSA_65 and len(a.public_key.public_bytes) == 1952
+
+
+@pytest.mark.parametrize("alg,sig_len", [(ML_DSA_65, 3309), (ML_DSA_87, 4627)])
+def test_sign_and_verify(alg, sig_len):
+    key = SigningKey.generate(alg=alg)
+    sig = key.sign(b"message")
+    assert len(sig) == sig_len
+    assert key.public_key.verify(sig, b"message")
+    assert not key.public_key.verify(sig, b"messagE")
+    assert not SigningKey.generate(alg=alg).public_key.verify(sig, b"message")
+    assert not key.public_key.verify(sig[:-1], b"message")
+
+
+def test_jwk_round_trip():
+    key = SigningKey(SEED, kid="k7")
+    public = key.to_jwk()
+    assert set(public) == {"kty", "alg", "pub", "kid"}
+    assert public["kty"] == "AKP" and public["alg"] == "ML-DSA-65" and public["kid"] == "k7"
+    assert VerifyingKey.from_jwk(public) == key.public_key
+    private = key.to_jwk(private=True)
+    assert b64url_decode(private["priv"]) == SEED
+    again = SigningKey.from_jwk(private)
+    assert again.kid == "k7" and again.public_key == key.public_key
+
+
+@pytest.mark.parametrize(
+    "jwk",
+    [
+        {"kty": "OKP", "alg": "Ed25519", "pub": "AAAA"},
+        {"kty": "AKP", "alg": "ML-DSA-44", "pub": b64url_encode(bytes(1312))},
+        {"kty": "AKP", "alg": "ML-DSA-65", "pub": b64url_encode(bytes(10))},
+        {"kty": "AKP", "alg": "ML-DSA-65", "pub": "not base64url!"},
+        {"kty": "AKP", "alg": "ML-DSA-65", "pub": b64url_encode(bytes(1952)) + "="},
+    ],
+)
+def test_bad_public_jwks_are_rejected(jwk):
+    with pytest.raises(ATPKeyError):
+        VerifyingKey.from_jwk(jwk)
+
+
+def test_private_jwk_must_match_its_public_part():
+    private = SigningKey(SEED).to_jwk(private=True)
+    private["pub"] = SigningKey(bytes(32)).to_jwk()["pub"]
+    with pytest.raises(ATPKeyError, match="does not match"):
+        SigningKey.from_jwk(private)
+
+
+def test_signature_object():
+    key = SigningKey(SEED)
+    obj = signature_object(key, b"m", kid=f"{DID}#k1")
+    assert obj["alg"] == "ML-DSA-65" and obj["kid"] == f"{DID}#k1"
+    assert key.public_key.verify(b64url_decode(obj["sig"]), b"m")
+
+
+# ---------------------------------------------------------------------------
+# did:web
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "uri,did",
+    [
+        ("https://exchange.example.com/systems/a1b2b3", DID),
+        (
+            "https://exchange.example.com/api/v1/systems/a1b2b3",
+            "did:web:exchange.example.com:api:v1:systems:a1b2b3",
+        ),
+        ("http://localhost:8080/systems/x", "did:web:localhost%3A8080:systems:x"),
+    ],
+)
+def test_did_from_system_uri(uri, did):
+    assert did_from_system_uri(uri) == did
+    assert system_uri_from_did(did) == uri.replace("http://", "https://")
+
+
+def test_did_document_url_and_fragments():
+    assert did_document_url(DID) == "https://exchange.example.com/systems/a1b2b3/did.json"
+    assert did_document_url("did:web:example.com") == "https://example.com/.well-known/did.json"
+    assert split_did_url(f"{DID}#k1") == (DID, "k1")
+    assert same_principal(f"{DID}#k1", DID)
+    assert not same_principal(DID, DID + "x")
+
+
+def test_did_document_round_trip():
+    key = SigningKey(SEED)
+    doc = build_did_document(DID, {"k1": key.public_key}, "https://agent.example.com")
+    assert doc["verificationMethod"][0]["id"] == f"{DID}#k1"
+    assert doc["verificationMethod"][0]["publicKeyJwk"] == key.public_key.to_jwk()
+    for rel in (
+        "authentication",
+        "assertionMethod",
+        "capabilityDelegation",
+        "capabilityInvocation",
+    ):
+        assert doc[rel] == ["#k1"]
+    keys = parse_did_document(doc, DID)
+    assert [(k.kid, k.key) for k in keys] == [("k1", key.public_key)]
+    with pytest.raises(ATPKeyError):
+        parse_did_document(doc, DID + "x")
+
+
+# ---------------------------------------------------------------------------
+# Key history
+# ---------------------------------------------------------------------------
+
+
+def _at(day: int) -> datetime:
+    return datetime(2026, 3, day, tzinfo=UTC)
+
+
+def test_key_validity_window():
+    key = SigningKey(SEED)
+    entry = parse_key_entry(
+        {
+            **key.registration_entry(),
+            "valid_from": "2026-03-02T00:00:00Z",
+            "valid_until": "2026-03-10T00:00:00Z",
+        }
+    )
+    assert not entry.valid_at(_at(1))
+    assert entry.valid_at(_at(2)) and entry.valid_at(_at(9))
+    assert not entry.valid_at(_at(10))
+    assert entry.valid_at(datetime(2026, 3, 5))  # naive times are UTC
+
+
+def test_compromised_key_is_invalid_from_compromise():
+    key = SigningKey(SEED)
+    entry = parse_key_entry(
+        {
+            **key.public_key.to_jwk("k1"),
+            "valid_from": "2026-03-01T00:00:00Z",
+            "revoked_at": "2026-03-20T00:00:00Z",
+            "compromised_since": "2026-03-05T00:00:00Z",
+        }
+    )
+    assert entry.valid_at(_at(4))
+    assert not entry.valid_at(_at(5))
+    revoked_only = parse_key_entry(
+        {**key.public_key.to_jwk("k1"), "revoked_at": "2026-03-20T00:00:00Z"}
+    )
+    assert revoked_only.valid_at(_at(19)) and not revoked_only.valid_at(_at(20))
+
+
+def test_key_list_forms():
+    key = SigningKey(SEED)
+    did_form = {"id": f"{DID}#k2", "publicKeyJwk": key.public_key.to_jwk()}
+    keys = parse_key_list({"keys": [key.registration_entry(), did_form]})
+    assert [k.kid for k in keys] == ["k1", "k2"]
+    assert parse_key_list([key.public_key.to_jwk("k3")])[0].kid == "k3"
+    with pytest.raises(ATPKeyError):
+        parse_key_list({"keys": [{"kid": "k1"}]})
+    with pytest.raises(ATPKeyError):
+        parse_key_list("nope")
+
+
+async def test_static_resolver():
+    key = SigningKey(SEED)
+    entry = parse_key_entry({**key.registration_entry(), "valid_from": "2026-03-02T00:00:00Z"})
+    resolver = StaticResolver({DID: [entry]}, {DID: "agent"})
+    assert await resolve_keys_valid_at(resolver, f"{DID}#k1", _at(3)) == [entry]
+    assert await resolve_keys_valid_at(resolver, DID, _at(1)) == []
+    assert await resolver.system_type(DID) == "agent"
+    with pytest.raises(ATPNotFoundError):
+        await resolver.key_history(DID + "x")
+
+
+class _Exchange:
+    def __init__(self, keys):
+        self.keys = keys
+        self.calls = 0
+
+    def exchange_base_uri(self) -> str:
+        return "https://exchange.example.com"
+
+    async def get_key_history(self, system_id: str):
+        assert system_id == "a1b2b3"
+        self.calls += 1
+        return self.keys
+
+
+async def test_exchange_resolver_caches_and_refreshes():
+    key = SigningKey(SEED)
+    entry = parse_key_entry({**key.registration_entry(), "valid_from": "2026-03-02T00:00:00Z"})
+    exchange = _Exchange([entry])
+    now = [0.0]
+    resolver = ExchangeResolver(exchange, ttl_seconds=60, clock=lambda: now[0])
+    assert await resolver.keys_valid_at(DID, _at(3)) == [entry]
+    assert await resolver.keys_valid_at(DID, _at(3)) == [entry]
+    assert exchange.calls == 1
+    now[0] = 61
+    await resolver.key_history(DID)
+    assert exchange.calls == 2
+    # No key valid at the time: the history is fetched again once.
+    assert await resolver.keys_valid_at(DID, _at(1)) == []
+    assert exchange.calls == 3
+
+
+async def test_exchange_resolver_refuses_other_exchanges():
+    resolver = ExchangeResolver(_Exchange([]))
+    with pytest.raises(ATPUnrecognizedExchangeError):
+        resolver.system_id("did:web:other.example.com:systems:a1b2b3")
+    with pytest.raises(ATPUnrecognizedExchangeError):
+        resolver.system_id("did:web:exchange.example.com:users:a1b2b3")
+    assert resolver.system_id(DID) == "a1b2b3"

@@ -41,6 +41,12 @@ class ATPNotFoundError(ATPQueryError):
     pass
 
 
+class ATPUnrecognizedExchangeError(ATPNotFoundError):
+    """A DID names a system at an Exchange this system does not recognize."""
+
+    pass
+
+
 class ATPChallengeError(ATPQueryError):
     """
     The challenged system answered ``atp.challenge`` with a JSON-RPC error (spec §12.2).
@@ -101,5 +107,11 @@ class ATPProofNotFoundError(ATPStorageError):
 
 class ATPProofExpiredError(ATPStorageError):
     """Raised when proof has expired past its TTL."""
+
+    pass
+
+
+class ATPKeyError(ATPError, ValueError):
+    """A key, JWK, or signature encoding is malformed or uses an unsupported algorithm."""
 
     pass

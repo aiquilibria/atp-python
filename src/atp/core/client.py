@@ -13,7 +13,7 @@ from uuid import UUID
 import httpx
 
 from atp.core.config import ATPConfig
-from atp.core.countersignature import COUNTERSIGNATURE_ALGORITHM, verify_countersignature
+from atp.core.countersignature import verify_countersignature
 from atp.core.exceptions import (
     ATPAuthError,
     ATPChallengeError,
@@ -26,6 +26,7 @@ from atp.core.exceptions import (
     ATPVerificationError,
 )
 from atp.core.hashing import canonical_timestamp, compute_proof_hash
+from atp.core.identity import RegisteredKey, parse_key_list
 from atp.core.models import (
     DEFAULT_CLASSIFICATION,
     AssessmentDimension,
@@ -1175,22 +1176,22 @@ class ATPClient:
             return True, "✅ Verified and confirmed", True
         return False, f"Commit in unexpected state: {status}", False
 
-    async def get_exchange_public_key(self) -> str:
+    async def get_exchange_keys(self) -> list[RegisteredKey]:
         """
-        Get the exchange's Ed25519 public key for signature verification.
+        Get the Exchange's countersignature keys (spec §11.4, ``GET /exchange/keys``).
 
         Returns:
-            Hex-encoded Ed25519 public key (32 bytes, lowercase hex; spec §11.4)
+            The keys, each with its algorithm and validity period
 
         Raises:
-            ATPQueryError: If query fails
+            ATPQueryError: If the query fails or a key is malformed
             ATPNetworkError: If network communication fails
         """
         client = self._get_client()
 
         try:
-            logger.debug("Fetching exchange public key...")
-            response = await client.get("/api/v1/exchange/public-key")
+            logger.debug("Fetching exchange countersignature keys...")
+            response = await client.get("/api/v1/exchange/keys")
 
             if response.status_code != 200:
                 error_detail = (
@@ -1199,27 +1200,20 @@ class ATPClient:
                     else "Unknown error"
                 )
                 raise ATPQueryError(
-                    f"Failed to fetch public key with status {response.status_code}: {error_detail}"
+                    f"Failed to fetch exchange keys with status {response.status_code}: "
+                    f"{error_detail}"
                 )
-
-            data = response.json()
-            algorithm = data.get("algorithm", COUNTERSIGNATURE_ALGORITHM)
-            if algorithm != COUNTERSIGNATURE_ALGORITHM:
-                raise ATPQueryError(f"Unsupported countersignature algorithm: {algorithm}")
-            public_key = str(data["public_key"])
-            if len(bytes.fromhex(public_key)) != 32:
-                raise ATPQueryError("Exchange public key is not 32 bytes of hex")
-            return public_key
+            return parse_key_list(response.json())
 
         except httpx.RequestError as e:
-            raise ATPNetworkError(f"Network error fetching public key: {e}")
-        except (KeyError, ValueError) as e:
-            raise ATPQueryError(f"Invalid response from backend: {e}")
+            raise ATPNetworkError(f"Network error fetching exchange keys: {e}")
+        except ValueError as e:
+            raise ATPQueryError(f"Invalid exchange keys from backend: {e}")
 
     def verify_signature(
         self,
         commit: Commit | CommitResponse,
-        exchange_public_key: str | None = None,
+        exchange_keys: list[RegisteredKey],
     ) -> bool:
         """
         Verify a commit's Exchange countersignature (spec §11.4).
@@ -1229,26 +1223,26 @@ class ATPClient:
         ``cataloged_at`` is the exact string the Exchange returned and
         ``proof_hash`` is recomputed from the committed Proof Sketch (for a
         ``Commit``) or taken from the receipt (for a ``CommitResponse`` returned
-        by ``create_commit``).
+        by ``create_commit``). The signature is ML-DSA-65 by the key ``kid`` of
+        ``exchange_keys``, which must have been valid at ``cataloged_at``.
 
         Args:
             commit: ``Commit`` (from ``get_commit``) or ``CommitResponse`` (from
                 ``create_commit``) carrying a signature
-            exchange_public_key: Hex-encoded Ed25519 public key, as returned by
-                ``get_exchange_public_key()``
+            exchange_keys: The Exchange's countersignature keys, as returned by
+                ``get_exchange_keys()``
 
         Returns:
             True if the signature is valid, False otherwise
 
         Raises:
-            ValueError: If the commit has no signature, cataloged_at, or proof_hash,
-                or no public key is given
+            ValueError: If the commit has no signature, cataloged_at, or proof_hash
 
         Example:
             ```python
             commit = await client.create_commit(system_id, task_id, proof)
-            public_key = await client.get_exchange_public_key()
-            if client.verify_signature(commit, public_key):
+            keys = await client.get_exchange_keys()
+            if client.verify_signature(commit, keys):
                 print("Commit countersigned by the Exchange")
             ```
         """
@@ -1256,8 +1250,6 @@ class ATPClient:
             raise ValueError("Commit has no signature")
         if not commit.cataloged_at_raw and not commit.cataloged_at:
             raise ValueError("Commit has no cataloged_at time")
-        if not exchange_public_key:
-            raise ValueError("Exchange public key required for signature verification")
 
         if isinstance(commit, Commit):
             commit_id = str(commit.id)
@@ -1294,7 +1286,7 @@ class ATPClient:
             proof_hash=proof_hash,
             cataloged_at=cataloged_at,
             signature=commit.signature,
-            public_key=exchange_public_key,
+            exchange_keys=exchange_keys,
         )
         if valid:
             logger.info(f"Countersignature verified for commit {commit_id}")

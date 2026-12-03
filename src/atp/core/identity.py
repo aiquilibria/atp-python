@@ -1,0 +1,395 @@
+"""
+ATP system identity — spec v0.3 §4.5, §4.6, §11.4
+
+A registered system's DID is its System URI rewritten by the did:web method::
+
+    System URI:  https://exchange.example.com/systems/a1b2b3
+    DID:         did:web:exchange.example.com:systems:a1b2b3
+    Document:    https://exchange.example.com/systems/a1b2b3/did.json
+
+The Exchange keeps every key a system registered, with ``valid_from``,
+``valid_until``, and ``revoked_at`` times (and a ``compromised_since`` time for a
+key revoked on suspected compromise), and serves the history at
+``GET /systems/{id}/keys``. A signature is valid only if its key was valid at the
+signing time the signed object asserts (``iat``). The Exchange's own
+countersignature keys are published the same way at ``GET /exchange/keys``.
+
+``KeyResolver`` answers "which keys of DID D were valid at time t"; the
+``ExchangeResolver`` answers it from the Exchange a system is registered with,
+caching each history for a short time.
+"""
+
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any, Protocol
+from urllib.parse import quote, unquote, urlsplit
+
+from atp.core.exceptions import ATPKeyError, ATPNotFoundError, ATPUnrecognizedExchangeError
+from atp.core.keys import VerifyingKey, b64url_decode
+
+DID_WEB_PREFIX = "did:web:"
+
+# The verification relationships each registered key is referenced from (§4.6).
+VERIFICATION_RELATIONSHIPS = (
+    "authentication",
+    "assertionMethod",
+    "capabilityDelegation",
+    "capabilityInvocation",
+)
+
+
+# ---------------------------------------------------------------------------
+# did:web
+# ---------------------------------------------------------------------------
+
+
+def did_from_system_uri(system_uri: str) -> str:
+    """Rewrite a System URI as its did:web DID (spec §4.6); the scheme is dropped."""
+    parts = urlsplit(system_uri)
+    if not parts.hostname:
+        raise ValueError(f"Not a System URI: {system_uri!r}")
+    host = parts.hostname.lower()
+    if parts.port is not None:
+        host += "%3A" + str(parts.port)
+    segments = [quote(unquote(s), safe="") for s in parts.path.split("/") if s]
+    return ":".join([DID_WEB_PREFIX + host, *segments])
+
+
+def split_did_url(did_url: str) -> tuple[str, str | None]:
+    """Split a DID URL into its DID and fragment (``did:web:…#k1`` → ``did:web:…``, ``k1``)."""
+    did, _, fragment = did_url.partition("#")
+    return did.split("?", 1)[0], (fragment or None)
+
+
+def system_uri_from_did(did: str) -> str:
+    """The https URL a did:web DID names (its System URI for a registered system)."""
+    did, _ = split_did_url(did)
+    if not did.startswith(DID_WEB_PREFIX):
+        raise ValueError(f"Not a did:web DID: {did!r}")
+    host, *segments = did[len(DID_WEB_PREFIX) :].split(":")
+    if not host:
+        raise ValueError(f"Not a did:web DID: {did!r}")
+    path = "/".join(quote(unquote(s), safe="") for s in segments)
+    return f"https://{unquote(host)}" + (f"/{path}" if path else "")
+
+
+def did_document_url(did: str) -> str:
+    """The URL of a did:web DID document (``…/did.json``)."""
+    base = system_uri_from_did(did)
+    if urlsplit(base).path in ("", "/"):
+        return base.rstrip("/") + "/.well-known/did.json"
+    return base + "/did.json"
+
+
+def same_principal(a: str, b: str) -> bool:
+    """DIDs compare without fragments (UCAN principal alignment)."""
+    return split_did_url(a)[0] == split_did_url(b)[0]
+
+
+# ---------------------------------------------------------------------------
+# Registered keys and key history
+# ---------------------------------------------------------------------------
+
+
+def _utc(at: datetime) -> datetime:
+    return at if at.tzinfo is not None else at.replace(tzinfo=UTC)
+
+
+def _time(value: Any) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return _utc(value)
+    return _utc(datetime.fromisoformat(str(value).replace("Z", "+00:00")))
+
+
+@dataclass(frozen=True)
+class RegisteredKey:
+    """
+    A key a system (or the Exchange) registered, with its validity (spec §4.6, §11.4).
+
+    ``kid`` is the bare key identifier (the fragment of a DID URL). A key with no
+    ``valid_from`` (one read from a DID document, which lists only current keys) is
+    treated as valid from the start.
+    """
+
+    kid: str
+    key: VerifyingKey
+    valid_from: datetime | None = None
+    valid_until: datetime | None = None
+    revoked_at: datetime | None = None
+    compromised_since: datetime | None = None
+
+    @property
+    def alg(self) -> str:
+        return self.key.alg
+
+    def valid_at(self, at: datetime) -> bool:
+        """
+        True when a signature made at ``at`` with this key is valid: on or after
+        ``valid_from``, before ``valid_until``, and before the key was compromised
+        (``compromised_since``, else ``revoked_at``).
+        """
+        at = _utc(at)
+        if self.valid_from is not None and at < self.valid_from:
+            return False
+        if self.valid_until is not None and at >= self.valid_until:
+            return False
+        invalid_from = self.compromised_since or self.revoked_at
+        return invalid_from is None or at < invalid_from
+
+
+def parse_key_entry(entry: dict[str, Any]) -> RegisteredKey:
+    """
+    Parse one key of a key history or key set.
+
+    Accepted forms: a JOSE AKP JWK with ``kid`` (``/exchange/keys``); an entry with
+    ``publicKeyJwk`` (DID document form); or the registration form
+    ``{kid, alg, public_key}`` (§4.5). Validity members are read when present.
+    """
+    if not isinstance(entry, dict):
+        raise ATPKeyError("A key entry is an object")
+    jwk = entry.get("publicKeyJwk") or entry.get("jwk")
+    if isinstance(jwk, dict):
+        key = VerifyingKey.from_jwk(jwk)
+        kid = entry.get("kid") or entry.get("id") or jwk.get("kid")
+    elif entry.get("kty") == "AKP":
+        key = VerifyingKey.from_jwk(entry)
+        kid = entry.get("kid")
+    elif "public_key" in entry:
+        key = VerifyingKey(entry.get("alg", ""), b64url_decode(entry["public_key"]))
+        kid = entry.get("kid")
+    else:
+        raise ATPKeyError("A key entry carries a JWK or a public_key")
+    if not isinstance(kid, str) or not kid:
+        raise ATPKeyError("A key entry needs a kid")
+    try:
+        return RegisteredKey(
+            kid=kid.rsplit("#", 1)[-1],
+            key=key,
+            valid_from=_time(entry.get("valid_from")),
+            valid_until=_time(entry.get("valid_until")),
+            revoked_at=_time(entry.get("revoked_at")),
+            compromised_since=_time(entry.get("compromised_since")),
+        )
+    except ValueError as e:
+        raise ATPKeyError(f"Malformed key validity time: {e}") from e
+
+
+def parse_key_list(data: Any) -> list[RegisteredKey]:
+    """Parse a key history or key set: a list of entries, or ``{"keys": [...]}``."""
+    entries = data.get("keys") if isinstance(data, dict) else data
+    if not isinstance(entries, list):
+        raise ATPKeyError('A key list is an array or an object with "keys"')
+    return [parse_key_entry(e) for e in entries]
+
+
+def parse_did_document(document: dict[str, Any], did: str | None = None) -> list[RegisteredKey]:
+    """
+    The keys of a DID document (spec §4.6): each ``JsonWebKey`` verification method.
+    These are the keys currently valid; history is served at ``/systems/{id}/keys``.
+    """
+    if not isinstance(document, dict):
+        raise ATPKeyError("A DID document is an object")
+    if did is not None and document.get("id") != split_did_url(did)[0]:
+        raise ATPKeyError("DID document id does not match the DID")
+    methods = document.get("verificationMethod") or []
+    return [parse_key_entry(m) for m in methods if isinstance(m, dict)]
+
+
+def build_did_document(
+    did: str,
+    keys: dict[str, VerifyingKey],
+    challenge_url: str | None = None,
+) -> dict[str, Any]:
+    """Build the DID document of §4.6 for ``keys`` (``kid`` → key)."""
+    refs = [f"#{kid}" for kid in keys]
+    document: dict[str, Any] = {
+        "@context": ["https://www.w3.org/ns/did/v1", "https://w3id.org/security/jwk/v1"],
+        "id": did,
+        "verificationMethod": [
+            {
+                "id": f"{did}#{kid}",
+                "type": "JsonWebKey",
+                "controller": did,
+                "publicKeyJwk": key.to_jwk(),
+            }
+            for kid, key in keys.items()
+        ],
+    }
+    for relationship in VERIFICATION_RELATIONSHIPS:
+        document[relationship] = list(refs)
+    if challenge_url:
+        document["service"] = [
+            {"id": "#atp-challenge", "type": "ATPChallenge", "serviceEndpoint": challenge_url}
+        ]
+    return document
+
+
+def keys_valid_at(
+    keys: list[RegisteredKey], at: datetime, kid: str | None = None
+) -> list[RegisteredKey]:
+    """The keys of ``keys`` (only ``kid`` when given) valid at ``at``."""
+    return [k for k in keys if (kid is None or k.kid == kid) and k.valid_at(at)]
+
+
+# ---------------------------------------------------------------------------
+# Resolution
+# ---------------------------------------------------------------------------
+
+
+class KeyResolver(Protocol):
+    """
+    Resolves registered systems by DID.
+
+    ``key_history`` raises ``ATPNotFoundError`` for a DID that is not a registered
+    system, ``ATPUnrecognizedExchangeError`` for a DID at an Exchange the resolver
+    does not serve, and another ``ATPError`` when the Exchange cannot be reached.
+    """
+
+    async def key_history(self, did: str) -> list[RegisteredKey]: ...
+
+    async def system_type(self, did: str) -> str: ...
+
+
+@dataclass
+class _Entry:
+    value: Any
+    expires: float
+
+
+class ExchangeResolver:
+    """
+    A caching ``KeyResolver`` backed by the Exchange a system is registered with.
+
+    Key histories (``GET /systems/{id}/keys``) and system types
+    (``GET /systems/{id}``) are cached for ``ttl_seconds``; a lookup that finds no
+    key valid for a signature can bypass the cache once with ``refresh=True``.
+
+    Args:
+        client: An ``ATPClient`` for the Exchange.
+        ttl_seconds: How long resolved entries are reused.
+        clock: Monotonic clock (for tests).
+    """
+
+    def __init__(
+        self,
+        client: Any,
+        *,
+        ttl_seconds: float = 300.0,
+        clock: Callable[[], float] = time.monotonic,
+    ):
+        self.client = client
+        self.ttl_seconds = ttl_seconds
+        self._clock = clock
+        self._histories: dict[str, _Entry] = {}
+        self._types: dict[str, _Entry] = {}
+
+    def system_id(self, did: str) -> str:
+        """The system id of a DID at this resolver's Exchange."""
+        target = urlsplit(system_uri_from_did(did))
+        base = urlsplit(self.client.exchange_base_uri())
+        base_path = base.path.rstrip("/") + "/systems/"
+        if (target.hostname, target.port) != (base.hostname, base.port) or not (
+            target.path.startswith(base_path)
+        ):
+            raise ATPUnrecognizedExchangeError(f"{did} is not registered at this Exchange")
+        system_id = unquote(target.path[len(base_path) :])
+        if not system_id or "/" in system_id:
+            raise ATPUnrecognizedExchangeError(f"{did} does not name a system")
+        return system_id
+
+    async def _cached(
+        self,
+        cache: dict[str, _Entry],
+        did: str,
+        fetch: Callable[[str], Awaitable[Any]],
+        refresh: bool,
+    ) -> Any:
+        did = split_did_url(did)[0]
+        now = self._clock()
+        entry = cache.get(did)
+        if entry is not None and entry.expires > now and not refresh:
+            return entry.value
+        value = await fetch(self.system_id(did))
+        cache[did] = _Entry(value, now + self.ttl_seconds)
+        return value
+
+    async def key_history(self, did: str, *, refresh: bool = False) -> list[RegisteredKey]:
+        result: list[RegisteredKey] = await self._cached(
+            self._histories, did, self.client.get_key_history, refresh
+        )
+        return result
+
+    async def system_type(self, did: str) -> str:
+        async def fetch(system_id: str) -> str:
+            return str((await self.client.get_system(system_id)).type)
+
+        result: str = await self._cached(self._types, did, fetch, False)
+        return result
+
+    async def keys_valid_at(
+        self, did: str, at: datetime, kid: str | None = None
+    ) -> list[RegisteredKey]:
+        """The keys of ``did`` valid at ``at``, re-fetching the history once if none are."""
+        found = keys_valid_at(await self.key_history(did), at, kid)
+        if not found:
+            found = keys_valid_at(await self.key_history(did, refresh=True), at, kid)
+        return found
+
+
+class StaticResolver:
+    """A fixed ``KeyResolver`` (for tests and closed deployments): DID → keys and type."""
+
+    def __init__(
+        self,
+        keys: dict[str, list[RegisteredKey]],
+        types: dict[str, str] | None = None,
+    ):
+        self._keys = {split_did_url(d)[0]: v for d, v in keys.items()}
+        self._types = {split_did_url(d)[0]: v for d, v in (types or {}).items()}
+
+    async def key_history(self, did: str) -> list[RegisteredKey]:
+        try:
+            return self._keys[split_did_url(did)[0]]
+        except KeyError:
+            raise ATPNotFoundError(f"{did} is not a registered system") from None
+
+    async def system_type(self, did: str) -> str:
+        try:
+            return self._types[split_did_url(did)[0]]
+        except KeyError:
+            raise ATPNotFoundError(f"{did} is not a registered system") from None
+
+
+async def resolve_keys_valid_at(
+    resolver: KeyResolver, did: str, at: datetime, kid: str | None = None
+) -> list[RegisteredKey]:
+    """The keys of ``did`` valid at ``at`` through any ``KeyResolver``."""
+    method = getattr(resolver, "keys_valid_at", None)
+    if method is not None:
+        result: list[RegisteredKey] = await method(did, at, kid)
+        return result
+    return keys_valid_at(await resolver.key_history(did), at, kid)
+
+
+__all__ = [
+    "DID_WEB_PREFIX",
+    "ExchangeResolver",
+    "KeyResolver",
+    "RegisteredKey",
+    "StaticResolver",
+    "build_did_document",
+    "did_document_url",
+    "did_from_system_uri",
+    "keys_valid_at",
+    "parse_did_document",
+    "parse_key_entry",
+    "parse_key_list",
+    "resolve_keys_valid_at",
+    "same_principal",
+    "split_did_url",
+    "system_uri_from_did",
+]

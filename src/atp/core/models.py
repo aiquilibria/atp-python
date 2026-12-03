@@ -35,7 +35,7 @@ CanonicalDatetime = Annotated[
 class CommitStatus(StrEnum):
     """Commit status values.
 
-    All commits are immediately ``CONFIRMED`` via an Ed25519 exchange signature.
+    All commits are immediately ``CONFIRMED`` via the Exchange countersignature.
     Blockchain anchoring is asynchronous (~1-2 min) and is tracked via the
     ``blockchain_signature`` field on ``Commit``, not via a separate status.
     """
@@ -275,8 +275,8 @@ class CommitResponse(BaseModel):
     """
     Commit creation response.
 
-    ``status`` is always ``"confirmed"`` — the Exchange issues an Ed25519
-    signature synchronously. The ``extensions.catalog`` field that previously
+    ``status`` is always ``"confirmed"`` — the Exchange countersigns
+    synchronously (spec §11.4). The ``extensions.catalog`` field that previously
     indicated "exchange" vs "blockchain" is no longer present; blockchain
     anchoring is now automatic and unconditional for every commit.
 
@@ -285,7 +285,7 @@ class CommitResponse(BaseModel):
         system_id: System that created the commit
         task_id: Task identifier
         status: Always "confirmed" on success
-        signature: Ed25519 exchange signature (always present on confirmed commits)
+        signature: Exchange countersignature ``{alg, kid, sig}`` (spec §11.4)
         cataloged_at: Exchange signature timestamp
         cataloged_at_raw: ``cataloged_at`` exactly as the Exchange returned it; the
             countersignature covers this string (spec §11.4)
@@ -300,7 +300,7 @@ class CommitResponse(BaseModel):
     system_id: str
     task_id: str
     status: str
-    signature: str | None = None
+    signature: dict[str, Any] | str | None = None
     cataloged_at: CanonicalDatetime | None = None
     cataloged_at_raw: str | None = None
     proof_hash: str | None = None
@@ -313,7 +313,7 @@ class Commit(BaseModel):
     """
     Full commit details returned by Exchange query endpoints (ATP v0.2.0+).
 
-    Every commit is immediately confirmed with an Ed25519 exchange signature.
+    Every commit is immediately confirmed with the Exchange countersignature.
     Blockchain anchoring happens asynchronously (~1-2 minutes) and is reflected
     in the four flat ``blockchain_*`` fields once the batch worker has run.
 
@@ -324,7 +324,9 @@ class Commit(BaseModel):
         task_id: Task UUID
         proof_sketch: Embedded proof sketch object (not a string)
         status: "confirmed" or "failed" (never "pending" — exchange sig is synchronous)
-        signature: Ed25519 exchange signature (always present on confirmed commits)
+        signature: Exchange countersignature ``{alg, kid, sig}`` (spec §11.4); a v0.2
+            commit carries its Ed25519 signature as a string, which does not verify
+            under v0.3
         cataloged_at: Exchange signature timestamp
         cataloged_at_raw: ``cataloged_at`` exactly as the Exchange returned it; the
             countersignature covers this string (spec §11.4)
@@ -341,7 +343,7 @@ class Commit(BaseModel):
     task_id: UUID
     proof_sketch: ProofSketch
     status: CommitStatus
-    signature: str | None = None
+    signature: dict[str, Any] | str | None = None
     cataloged_at: CanonicalDatetime | None = None
     cataloged_at_raw: str | None = None
     created_at: CanonicalDatetime
