@@ -62,7 +62,7 @@ class ATPConfig:
                 and keep it: the private key never leaves the system's control.
             tls_context: The client TLS context for https transport. Defaults to
                 ``atp.core.transport.pq_ssl_context()``: TLS 1.3 with key exchange
-                restricted to X25519MLKEM768 (spec §7.7). Pass your own only if it
+                restricted to X25519MLKEM768 (spec §7.7). Pass another only if it
                 enforces the same.
         """
         # Load from environment variables if not provided

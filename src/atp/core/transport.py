@@ -20,7 +20,7 @@ Requirements:
   absent.
 
 Deployments that configure TLS another way (for example an OpenSSL configuration
-file with ``Groups = X25519MLKEM768``) pass their own context as
+file with ``Groups = X25519MLKEM768``) pass that context as
 ``ATPConfig(tls_context=...)``.
 """
 

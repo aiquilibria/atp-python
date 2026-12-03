@@ -11,7 +11,7 @@ The Exchange keeps every key a system registered, with ``valid_from``,
 ``valid_until``, and ``revoked_at`` times (and a ``compromised_since`` time for a
 key revoked on suspected compromise), and serves the history at
 ``GET /systems/{id}/keys``. A signature is valid only if its key was valid at the
-signing time the signed object asserts (``iat``). The Exchange's own
+signing time the signed object asserts (``iat``). The Exchange's
 countersignature keys are published the same way at ``GET /exchange/keys``.
 
 ``KeyResolver`` answers "which keys of DID D were valid at time t"; the

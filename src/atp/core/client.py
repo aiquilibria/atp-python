@@ -1367,7 +1367,7 @@ class ATPClient:
                 "Adding a key needs a registered system and a currently valid key"
             )
         if new_key.kid == current.kid:
-            raise ATPRegistrationError("The new key needs a kid of its own")
+            raise ATPRegistrationError("The new key needs a kid distinct from the current key")
         payload: dict[str, Any] = {"keys": [new_key.registration_entry()]}
         payload["key_proof"] = sign_key_proof(payload, [new_key, current])
         client = self._get_client()
