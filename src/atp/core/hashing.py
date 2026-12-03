@@ -257,7 +257,7 @@ def compute_proof_hash(
     task_id: str,
     invocation_hash: str,
     outcome_hash: str,
-    dependencies_hash: "str | None",
+    dependencies_hash: str,
     timestamp: "datetime | str",
 ) -> str: ...
 
@@ -271,99 +271,54 @@ def compute_proof_hash(  # type: ignore[misc]
     timestamp: "datetime | str | None" = None,
 ) -> str:
     """
-    Compute the ephemeral proof hash (spec §5.5).
+    Compute the proof hash (spec §5.5)::
 
-    Accepts either a ``ProofSketch`` object (convenience form) or individual
-    string/datetime arguments::
+        SHA256(system_uri | task_id | inv_hash | out_hash | deps_hash | timestamp)
 
-        # From a ProofSketch (dependencies_hash taken from cryptography field)
+    with ``timestamp`` in canonical timestamp form (§5.3). This is the only
+    formula; the earlier one without ``dependencies_hash`` is retired, and a
+    missing ``dependencies_hash`` is an error.
+
+    Accepts either a ``ProofSketch`` or the individual parts::
+
         h = compute_proof_hash(proof_sketch)
-
-        # From individual parts
         h = compute_proof_hash(system_uri, task_id, inv_hash, out_hash, deps_hash, ts)
-
-    **Formula (new commits with dependencies_hash set):**::
-
-        SHA256(system_uri | task_id | inv_hash | out_hash | deps_hash | timestamp)
-
-    **Legacy formula (old commits where dependencies_hash is None or empty):**::
-
-        SHA256(system_uri | task_id | inv_hash | out_hash | timestamp)
-
-    The legacy formula is used automatically when ``dependencies_hash`` is
-    ``None`` or empty — this ensures ``verify_signature()`` continues to work
-    for commits created before ``dependencies_hash`` was introduced.
-    """
-    if hasattr(system_uri_or_sketch, "atp_metadata"):
-        sketch = system_uri_or_sketch
-        return _compute_proof_hash_parts(
-            sketch.atp_metadata.system_uri,  # type: ignore[union-attr]
-            sketch.atp_metadata.task_id,  # type: ignore[union-attr]
-            sketch.cryptography.invocation_hash,  # type: ignore[union-attr]
-            sketch.cryptography.outcome_hash,  # type: ignore[union-attr]
-            sketch.cryptography.dependencies_hash,  # type: ignore[union-attr]
-            sketch.timestamp,  # type: ignore[union-attr]
-        )
-    if task_id is None or invocation_hash is None or outcome_hash is None or timestamp is None:
-        raise ValueError(
-            "compute_proof_hash requires task_id, invocation_hash, outcome_hash, "
-            "and timestamp when not called with a ProofSketch"
-        )
-    return _compute_proof_hash_parts(
-        str(system_uri_or_sketch),
-        task_id,
-        invocation_hash,
-        outcome_hash,
-        dependencies_hash,
-        timestamp,
-    )
-
-
-def _compute_proof_hash_parts(
-    system_uri: str,
-    task_id: str,
-    invocation_hash: str,
-    outcome_hash: str,
-    dependencies_hash: str | None,
-    timestamp: "datetime | str",
-) -> str:
-    """
-    Core proof hash computation (ATP §5.5).
-
-    When ``dependencies_hash`` is non-empty, uses the 5-field formula::
-
-        SHA256(system_uri | task_id | inv_hash | out_hash | deps_hash | timestamp)
-
-    When ``dependencies_hash`` is ``None`` or ``""`` (legacy commits), falls back
-    to the original 4-field formula::
-
-        SHA256(system_uri | task_id | inv_hash | out_hash | timestamp)
-
-    This ensures ``verify_signature()`` works for both old and new commits.
-
-    Args:
-        system_uri: Full system URI.
-        task_id: UUID string of the task.
-        invocation_hash: ``"sha256:..."`` prefixed hash of the invocation.
-        outcome_hash: ``"sha256:..."`` prefixed hash of the outcome.
-        dependencies_hash: ``"sha256:..."`` prefixed hash of the dependencies list,
-            or ``None`` / ``""`` for legacy commits.
-        timestamp: Task completion time — a ``datetime`` or RFC 3339 string; it
-            enters the message in canonical timestamp form (§5.3).
 
     Returns:
         64-char lowercase hex digest (**no** ``sha256:`` prefix).
+
+    Raises:
+        ValueError: If any part, including ``dependencies_hash``, is missing.
     """
-    # The timestamp enters the message in canonical timestamp form (§5.3).
-    ts_str = canonical_timestamp(timestamp)
-
-    if dependencies_hash:
-        # New formula — binds identity + AI-BOM + both content hashes + timestamp
-        message = (
-            f"{system_uri}|{task_id}|{invocation_hash}|{outcome_hash}|{dependencies_hash}|{ts_str}"
-        )
+    if hasattr(system_uri_or_sketch, "atp_metadata"):
+        sketch = system_uri_or_sketch
+        system_uri = sketch.atp_metadata.system_uri  # type: ignore[union-attr]
+        task_id = sketch.atp_metadata.task_id  # type: ignore[union-attr]
+        invocation_hash = sketch.cryptography.invocation_hash  # type: ignore[union-attr]
+        outcome_hash = sketch.cryptography.outcome_hash  # type: ignore[union-attr]
+        dependencies_hash = sketch.cryptography.dependencies_hash  # type: ignore[union-attr]
+        timestamp = sketch.timestamp  # type: ignore[union-attr]
     else:
-        # Legacy formula — used for commits created before dependencies_hash was introduced
-        message = f"{system_uri}|{task_id}|{invocation_hash}|{outcome_hash}|{ts_str}"
-
-    return hashlib.sha256(message.encode("utf-8")).hexdigest()
+        system_uri = str(system_uri_or_sketch)
+    parts = {
+        "system_uri": system_uri,
+        "task_id": task_id,
+        "invocation_hash": invocation_hash,
+        "outcome_hash": outcome_hash,
+        "dependencies_hash": dependencies_hash,
+        "timestamp": timestamp,
+    }
+    missing = [name for name, value in parts.items() if not value]
+    if missing:
+        raise ValueError(f"compute_proof_hash: missing {', '.join(missing)} (spec §5.5)")
+    message = "|".join(
+        [
+            system_uri,
+            str(task_id),
+            str(invocation_hash),
+            str(outcome_hash),
+            str(dependencies_hash),
+            canonical_timestamp(timestamp),  # type: ignore[arg-type]
+        ]
+    )
+    return compute_sha256(message)

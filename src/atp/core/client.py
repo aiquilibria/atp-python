@@ -1181,8 +1181,7 @@ class ATPClient:
         if isinstance(commit, Commit):
             commit_id = str(commit.id)
             task_id = str(commit.task_id)
-            # Recompute the ephemeral proof_hash from the stored proof sketch.
-            # dependencies_hash is None for legacy commits → falls back to old 4-field formula.
+            # Recompute proof_hash from the committed Proof Sketch (spec §5.5).
             proof_hash = compute_proof_hash(
                 commit.proof_sketch.atp_metadata.system_uri,
                 commit.proof_sketch.atp_metadata.task_id,

@@ -262,6 +262,7 @@ def _make_proof_sketch() -> ProofSketch:
         cryptography=Cryptography(
             invocation_hash="sha256:" + "a" * 64,
             outcome_hash="sha256:" + "b" * 64,
+            dependencies_hash="sha256:" + "c" * 64,
         ),
         timestamp=datetime.now(UTC),
     )

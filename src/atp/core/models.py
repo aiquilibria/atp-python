@@ -192,25 +192,24 @@ def _serialize_proof_dependencies(deps: list[Dependency]) -> list[dict[str, Any]
 
 class Cryptography(BaseModel):
     """
-    Cryptographic hashes for a proof sketch.
+    Cryptographic hashes of a Proof (spec §5.1, §5.3).
 
-    Note: proof_hash is NOT stored here — it is computed ephemerally by the
-    Exchange only when generating the exchange signature or blockchain anchor.
+    ``proof_hash`` is not stored here — it is computed from these hashes when a
+    sketch is committed (spec §5.5).
 
     Attributes:
         algorithm: Hash algorithm (always "SHA-256")
-        invocation_hash: sha256: prefixed hash of the canonical invocation JSON
-        outcome_hash: sha256: prefixed hash of the canonical outcome JSON
-        dependencies_hash: sha256: prefixed hash of the canonical dependencies JSON.
-            Computed via ``compute_dependencies_hash(proof_sketch.dependencies)``.
-            None for legacy commits created before this field was introduced;
-            those commits used the old 4-field proof_hash formula.
+        invocation_hash: sha256: prefixed hash of the recorded invocation
+        outcome_hash: sha256: prefixed hash of the recorded outcome
+        dependencies_hash: sha256: prefixed hash of the dependencies array
+            (``compute_dependencies_hash``); required — the earlier proof_hash
+            formula without it is retired (spec §5.5)
     """
 
     algorithm: str = "SHA-256"
     invocation_hash: str  # "sha256:" + 64 lowercase hex chars
     outcome_hash: str  # "sha256:" + 64 lowercase hex chars
-    dependencies_hash: str | None = None  # "sha256:" + 64 lowercase hex chars
+    dependencies_hash: str  # "sha256:" + 64 lowercase hex chars
 
 
 class ProofSketch(BaseModel):

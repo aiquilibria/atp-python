@@ -6,6 +6,8 @@ import hashlib
 import json
 from datetime import UTC, datetime
 
+import pytest
+
 from atp.core.hashing import compute_data_hash, compute_dependencies_hash, compute_proof_hash
 from atp.core.models import Dependency, DependencyEvaluation
 
@@ -398,4 +400,18 @@ class TestComputeProofHash:
             ts,
         )
         assert h_sketch == h_explicit
+
+    def test_no_legacy_formula_without_dependencies_hash(self):
+        """The formula without dependencies_hash is retired (spec v0.2.1 §5.5)."""
+        ts = datetime(2026, 3, 1, 12, 0, 0, tzinfo=UTC)
+        for missing in (None, ""):
+            with pytest.raises(ValueError, match="dependencies_hash"):
+                compute_proof_hash(
+                    "https://exchange.example.com/systems/sys_abc",
+                    "task-123",
+                    "sha256:aabbcc",
+                    "sha256:ddeeff",
+                    missing,
+                    ts,
+                )
 

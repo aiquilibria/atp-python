@@ -16,7 +16,7 @@ from atp.core.exceptions import (
     ATPNetworkError,
     ATPRegistrationError,
 )
-from atp.core.hashing import compute_proof_hash, hash_with_prefix
+from atp.core.hashing import compute_dependencies_hash, compute_proof_hash, hash_with_prefix
 from atp.core.models import (
     DEFAULT_CLASSIFICATION,
     ATPMetadata,
@@ -67,6 +67,7 @@ def proof_sketch():
             algorithm="SHA-256",
             invocation_hash=hash_with_prefix(invocation),
             outcome_hash=hash_with_prefix(outcome),
+            dependencies_hash=compute_dependencies_hash([]),
         ),
         timestamp=ts,
     )
@@ -487,6 +488,7 @@ class TestATPClientClassification:
             cryptography=Cryptography(
                 invocation_hash=hash_with_prefix(inv),
                 outcome_hash=hash_with_prefix(out),
+                dependencies_hash=compute_dependencies_hash([]),
             ),
             timestamp=ts,
         )
