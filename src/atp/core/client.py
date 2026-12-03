@@ -6,7 +6,7 @@ HTTP client for communicating with the AIquilibria backend.
 
 import asyncio
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -16,7 +16,9 @@ from atp.core.config import ATPConfig
 from atp.core.countersignature import COUNTERSIGNATURE_ALGORITHM, verify_countersignature
 from atp.core.exceptions import (
     ATPAuthError,
+    ATPChallengeError,
     ATPCommitError,
+    ATPError,
     ATPNetworkError,
     ATPNotFoundError,
     ATPQueryError,
@@ -682,6 +684,7 @@ class ATPClient:
         task_id: str,
         verify: bool = True,
         assessor_task_id: str | None = None,
+        target_system_id: str | None = None,
     ) -> tuple[Proof, bool, str]:
         """
         Challenge an ATP-compliant agent to provide proof for a task and verify it.
@@ -704,12 +707,17 @@ class ATPClient:
                 verification work (links the assessment to a challengeable proof).
                 Pass ``verification_task.atp_task_id`` when calling from within
                 an ``atp_task`` context.
+            target_system_id: The challenged system's id at the Exchange. When
+                given and the target answers -32001/-32002, the raised
+                ``ATPChallengeError.unproducible`` tells whether the target
+                committed the task and is still inside its retention window.
 
         Returns:
             ``(proof, verified, message)`` — always a 3-tuple.
             ``verified`` is ``True`` only when hashes match the Exchange record.
 
         Raises:
+            ATPChallengeError: If the target answers with a JSON-RPC error
             ATPQueryError: If the challenge request fails or the proof is unparseable
             ATPNetworkError: If network communication fails
             RuntimeError: If no system has been registered (challenger identity required)
@@ -801,8 +809,21 @@ class ATPClient:
                         else "unknown"
                     )
 
-                    raise ATPQueryError(
-                        f"Challenge failed (code {error_code}): {error_message} (reason: {error_reason})"
+                    unproducible = None
+                    if target_system_id and error_code in (-32001, -32002):
+                        unproducible = await self.committed_within_retention(
+                            target_system_id, task_id
+                        )
+                        if unproducible:
+                            logger.warning(
+                                f"{target_system_id} cannot produce the Proof it committed for "
+                                f"task {task_id} within its retention window (spec §12.2)"
+                            )
+                    raise ATPChallengeError(
+                        f"Challenge failed (code {error_code}): {error_message} (reason: {error_reason})",
+                        code=error_code,
+                        reason=error_reason,
+                        unproducible=unproducible,
                     )
 
                 # Extract result
@@ -863,6 +884,44 @@ class ATPClient:
             raise
         except (KeyError, ValueError) as e:
             raise ATPQueryError(f"Invalid response from agent: {e}")
+
+    async def committed_within_retention(
+        self,
+        system_id: str,
+        task_id: str,
+    ) -> bool | None:
+        """
+        Whether ``system_id`` committed ``task_id`` and must still hold its Proof (§12.2).
+
+        A Challenge answered with -32001 or -32002 for such a task means the target
+        cannot produce a Proof it committed to; the Challenger MAY then record
+        Integrity as compromised. This method only reports the condition.
+
+        Returns:
+            ``True`` if the Proof Sketch is committed and its retention window
+            (sketch ``timestamp`` + the system's registered ``proof_ttl_seconds``)
+            has not elapsed; ``False`` if the task is not committed or the window
+            has elapsed; ``None`` if it cannot be determined (no registered
+            retention window, or the Exchange could not be queried).
+        """
+        try:
+            commit = await self.get_commit_by_system_and_task(system_id, task_id)
+        except ATPNotFoundError:
+            return False
+        except ATPError as e:
+            logger.warning(f"Could not look up commit {system_id}/{task_id}: {e}")
+            return None
+        try:
+            system = await self.get_system(system_id)
+        except ATPError as e:
+            logger.warning(f"Could not look up system {system_id}: {e}")
+            return None
+        if system.proof_ttl_seconds is None:
+            return None
+        retention_ends = commit.proof_sketch.timestamp + timedelta(
+            seconds=system.proof_ttl_seconds
+        )
+        return datetime.now(UTC) < retention_ends
 
     async def report_assessment(
         self,

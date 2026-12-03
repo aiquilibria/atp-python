@@ -9,9 +9,11 @@ from atp.core.client import ATPClient
 from atp.core.config import ATPConfig
 from atp.core.exceptions import (
     ATPAuthError,
+    ATPChallengeError,
     ATPCommitError,
     ATPError,
     ATPNetworkError,
+    ATPNotFoundError,
     ATPQueryError,
     ATPRegistrationError,
     ATPVerificationError,
@@ -79,6 +81,8 @@ __all__ = [
     # Exceptions
     "ATPError",
     "ATPAuthError",
+    "ATPChallengeError",
+    "ATPNotFoundError",
     "ATPCommitError",
     "ATPNetworkError",
     "ATPQueryError",
