@@ -105,18 +105,39 @@ class TestATPTaskContext:
             # No commit should happen
             assert not mock_commit.called
 
-    async def test_context_no_commit_on_error(self, atp_client, proof_store):
-        """Test no commit if exception occurs."""
-        with patch.object(atp_client, "create_commit", new=AsyncMock()) as mock_commit:
-            try:
-                async with atp_task(atp_client, proof_store, "test query") as task:
-                    task.set_response("test response")
-                    raise ValueError("Test error")
-            except ValueError:
-                pass
+    async def test_failed_task_is_recorded_and_committed(self, atp_client, proof_store):
+        """Spec §5.1: a failed Task is recorded, hashed, and committed like any other."""
+        from atp.core.hashing import hash_with_prefix
 
-            # No commit should happen on error
-            assert not mock_commit.called
+        with patch.object(atp_client, "create_commit", new=AsyncMock()) as mock_commit:
+            with pytest.raises(ValueError) as info:
+                async with atp_task(atp_client, proof_store, "test query") as task:
+                    task.set_response("partial")
+                    raise ValueError("Test error")
+
+            assert mock_commit.called  # committed although the task failed
+            stored = await proof_store.get(task.atp_task_id)
+            assert stored.outcome == {
+                "status": "error",
+                "error": {"code": "ValueError", "message": "Test error"},
+            }
+            assert stored.cryptography.outcome_hash == hash_with_prefix(stored.outcome)
+            sketch = mock_commit.call_args.kwargs["proof_sketch"]
+            assert sketch.cryptography.outcome_hash == stored.cryptography.outcome_hash
+            # The response context carries the failed outcome (§7.3).
+            assert info.value.atp_response_context == task.response_context()
+            assert task.response_context()["outcome"]["status"] == "error"
+
+    async def test_explicit_error_with_partial_result(self, atp_client, proof_store):
+        with patch.object(atp_client, "create_commit", new=AsyncMock()) as mock_commit:
+            async with atp_task(atp_client, proof_store, "test query") as task:
+                task.set_error("upstream_timeout", "Lab analyzer timed out", {"response": "partial"})
+            assert mock_commit.called
+            assert task.outcome == {
+                "status": "error",
+                "error": {"code": "upstream_timeout", "message": "Lab analyzer timed out"},
+                "result": {"response": "partial"},
+            }
 
 
 class TestATPResponse:

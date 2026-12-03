@@ -59,6 +59,7 @@ from atp.core.models import (
 )
 from atp.core.proof import (
     TRIGGER_SOURCES,
+    build_error_outcome,
     build_invocation,
     build_outcome,
     build_proof,
@@ -136,6 +137,7 @@ __all__ = [
     "SQLiteProofStore",
     # Proof content
     "TRIGGER_SOURCES",
+    "build_error_outcome",
     "build_invocation",
     "build_outcome",
     "build_proof",

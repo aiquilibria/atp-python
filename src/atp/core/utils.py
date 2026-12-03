@@ -25,6 +25,7 @@ from atp.core.models import (
     Proof,
 )
 from atp.core.proof import (
+    build_error_outcome,
     build_invocation,
     build_outcome,
     build_proof,
@@ -85,10 +86,24 @@ class ATPTaskContext:
         self._classification: Capability = classification or DEFAULT_CLASSIFICATION
         # v0.2.0: dependencies are Dependency references, not nested sketches
         self._dependencies: list[Dependency] = []
+        self._error_outcome: dict[str, Any] | None = None
 
     def set_response(self, response: str | Any) -> None:
         """Set the response for this task."""
         self.response = str(response) if not isinstance(response, str) else response
+
+    def set_error(
+        self, code: str, message: str, result: dict[str, Any] | None = None
+    ) -> None:
+        """
+        Record this task as failed (spec §5.1): the outcome becomes
+        ``{status: "error", error: {code, message}}`` (with ``result`` for partial
+        results), and the failed task is committed like any other.
+
+        An exception escaping the ``atp_task`` block is recorded this way
+        automatically, with the exception type as ``code``.
+        """
+        self._error_outcome = build_error_outcome(code, message, result=result)
 
     def add_dependent_proof(
         self,
@@ -137,7 +152,7 @@ class ATPTaskContext:
 
     async def _commit(self) -> None:
         """Internal: Create and commit proof sketch."""
-        if self._committed or not self.response:
+        if self._committed or (self.response is None and self._error_outcome is None):
             return
 
         now = datetime.now(UTC)
@@ -158,7 +173,11 @@ class ATPTaskContext:
             system_type=system_type,
             task_id=self.atp_task_id,
             invocation=build_invocation(self.query),
-            outcome=build_outcome(self.response),
+            outcome=(
+                self._error_outcome
+                if self._error_outcome is not None
+                else build_outcome(self.response)
+            ),
             classification=self._classification,
             dependencies=self._dependencies,
             timestamp=now,
@@ -193,8 +212,22 @@ class ATPTaskContext:
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         _current_atp_task.reset(self._task_ctx_token)
-        if exc_type is None and self.response:
+        if exc_type is None:
             await self._commit()
+            return False
+
+        # A failed Task is recorded and committed like any other (spec §5.1);
+        # the original exception still propagates.
+        if self._error_outcome is None:
+            self.set_error(exc_type.__name__, str(exc_val) or exc_type.__name__)
+        try:
+            await self._commit()
+            if isinstance(exc_val, Exception):
+                # Lets the caller return the §7.3 response context for the failure.
+                exc_val.atp_response_context = self.response_context()  # type: ignore[attr-defined]
+        except Exception as commit_error:
+            logger.error(f"Failed to commit failed task {self.atp_task_id}: {commit_error}")
+        return False
 
 
 @asynccontextmanager

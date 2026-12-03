@@ -85,6 +85,29 @@ def build_outcome(
     }
 
 
+def build_error_outcome(
+    code: str,
+    message: str,
+    *,
+    result: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Build the outcome of a failed Task (spec §5.1)::
+
+        {"status": "error", "error": {"code": code, "message": message}}
+
+    with ``result`` carrying partial results when given (omitted otherwise). A
+    failed Task is recorded, hashed, and committed like any other.
+    """
+    outcome: dict[str, Any] = {
+        "status": "error",
+        "error": {"code": str(code), "message": str(message)},
+    }
+    if result is not None:
+        outcome["result"] = result
+    return outcome
+
+
 def build_proof(
     *,
     system_uri: str,

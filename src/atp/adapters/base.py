@@ -23,6 +23,7 @@ from atp.core.challenge import ChallengeHandler, ChallengePolicy
 from atp.core.exceptions import ATPProofNotFoundError
 from atp.core.models import DEFAULT_CLASSIFICATION
 from atp.core.proof import (
+    build_error_outcome,
     build_invocation,
     build_outcome,
     build_proof,
@@ -232,9 +233,10 @@ class MinimalAdapter(FrameworkAdapter):
         self,
         task_id: str,
         query: str,
-        response: str,
+        response: str | None,
         artifacts: dict[str, Any] | None = None,
         classification: Capability | None = None,
+        error: dict[str, str] | None = None,
         **kwargs,
     ) -> dict[str, Any]:
         """
@@ -250,6 +252,10 @@ class MinimalAdapter(FrameworkAdapter):
             query: The user / caller query text.
             response: The agent response text.
             artifacts: Optional extra artifacts to include in the outcome.
+            error: For a failed task, ``{"code": ..., "message": ...}``; the outcome
+                is then ``{status: "error", error: {...}}`` with any ``response``
+                and ``artifacts`` as partial results (spec §5.1). See
+                ``on_task_failed``.
             classification: ATP classification for this task. When ``None``,
                 ``ATPClient.create_commit()`` automatically substitutes
                 ``DEFAULT_CLASSIFICATION`` (question-answering).
@@ -279,10 +285,18 @@ class MinimalAdapter(FrameworkAdapter):
         exchange_url = self.config.exchange_url or "http://localhost:8080"
         system_uri = self._system_uri or f"{exchange_url}/systems/{self.system_id}"
 
-        outcome = build_outcome(response)
-        if artifacts is not None:
-            # An extra member, recorded and hashed with the outcome (spec §5.1).
-            outcome["result"]["artifacts"] = artifacts
+        if error is not None:
+            partial: dict[str, Any] | None = None
+            if response is not None or artifacts is not None:
+                partial = {} if response is None else {"response": response}
+                if artifacts is not None:
+                    partial["artifacts"] = artifacts
+            outcome = build_error_outcome(error["code"], error["message"], result=partial)
+        else:
+            outcome = build_outcome(response)
+            if artifacts is not None:
+                # An extra member, recorded and hashed with the outcome (spec §5.1).
+                outcome["result"]["artifacts"] = artifacts
 
         proof = build_proof(
             system_uri=system_uri,
@@ -312,6 +326,27 @@ class MinimalAdapter(FrameworkAdapter):
             # Response context for the requester (spec §7.3)
             **build_response_context(proof),
         }
+
+    async def on_task_failed(
+        self,
+        task_id: str,
+        query: str,
+        code: str,
+        message: str,
+        **kwargs,
+    ) -> dict[str, Any]:
+        """
+        Record and commit a failed task (spec §5.1): a failed Task is recorded,
+        hashed, and committed like any other, with outcome
+        ``{status: "error", error: {code, message}}``.
+        """
+        return await self.on_task_complete(
+            task_id,
+            query,
+            kwargs.pop("response", None),
+            error={"code": code, "message": message},
+            **kwargs,
+        )
 
     async def on_challenge(self, task_id: str, **kwargs) -> dict[str, Any]:
         """

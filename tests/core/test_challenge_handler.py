@@ -303,3 +303,30 @@ async def test_minimal_adapter_serves_challenges(config):
         assert record == ok["result"]
     finally:
         await adapter.proof_store.stop()
+
+
+async def test_minimal_adapter_commits_failed_task(config):
+    from atp.core.models import CommitResponse
+
+    adapter = MinimalAdapter(config)
+    adapter.system_id = "a1b2b3"
+    adapter.client.create_commit = AsyncMock(
+        return_value=CommitResponse(
+            commit_id="c1",
+            system_id="a1b2b3",
+            task_id=TASK_ID,
+            status="confirmed",
+            created_at=datetime.now(UTC),
+            message="ok",
+        )
+    )
+    try:
+        result = await adapter.on_task_failed(TASK_ID, "q", "tool_error", "Calculator crashed")
+        expected = {"status": "error", "error": {"code": "tool_error", "message": "Calculator crashed"}}
+        assert result["outcome"] == expected
+        record = await adapter.proof_store.get_record(TASK_ID)
+        assert record["outcome"] == expected
+        assert record["cryptography"]["outcome_hash"] == hash_with_prefix(expected)
+        adapter.client.create_commit.assert_awaited_once()
+    finally:
+        await adapter.proof_store.stop()
