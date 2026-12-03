@@ -189,7 +189,7 @@ async def test_challenge_is_signed_for_its_target():
             )
     params = sent[0]["params"]
     assert sent[0]["method"] == "atp.challenge" and params["task_id"] == TASK_ID
-    assert params["challenger"]["system_id"] == "c9d8e7"
+    assert "challenger" not in params  # the invocation's iss identifies the challenger
     resolver = StaticResolver({X + "c9d8e7": [RegisteredKey("k1", TEST_SIGNING_KEY.public_key)]})
     verified = await RequestVerifier(resolver, X + TARGET).verify(
         from_jsonrpc_params(params), args={"task_id": TASK_ID}

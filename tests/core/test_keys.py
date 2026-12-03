@@ -174,10 +174,42 @@ def test_compromised_key_is_invalid_from_compromise():
     )
     assert entry.valid_at(_at(4))
     assert not entry.valid_at(_at(5))
+    # Validity follows compromised_since, not the time the revocation was recorded.
     revoked_only = parse_key_entry(
         {**key.public_key.to_jwk("k1"), "revoked_at": "2026-03-20T00:00:00Z"}
     )
-    assert revoked_only.valid_at(_at(19)) and not revoked_only.valid_at(_at(20))
+    assert revoked_only.valid_at(_at(21))
+
+
+@pytest.mark.parametrize("kid", ["", "k 1", "k#1", "ключ", "x" * 65, "k/1"])
+def test_kid_syntax(kid):
+    with pytest.raises(ATPKeyError, match="kid"):
+        SigningKey(SEED, kid=kid)
+    if "#" not in kid:  # a DID URL's fragment is the kid
+        with pytest.raises(ATPKeyError):
+            parse_key_entry({**SigningKey(SEED).registration_entry(), "kid": kid})
+
+
+def test_kid_syntax_accepts_the_unreserved_set():
+    assert SigningKey(SEED, kid="Key-2026.12_a~1").kid == "Key-2026.12_a~1"
+
+
+def test_jwk_set_entries():
+    key = SigningKey(SEED, kid="exchange-2026-12")
+    keys = parse_key_list(
+        {
+            "keys": [
+                {
+                    **key.public_key.to_jwk("exchange-2025-01"),
+                    "valid_from": "2025-01-01T00:00:00Z",
+                    "valid_until": "2026-01-01T00:00:00Z",
+                },
+                {**key.public_key.to_jwk("exchange-2026-12"), "valid_from": "2026-12-01T00:00:00Z"},
+            ]
+        }
+    )
+    assert [k.kid for k in keys] == ["exchange-2025-01", "exchange-2026-12"]
+    assert keys[0].valid_at(_at(1).replace(year=2025)) and not keys[0].valid_at(_at(1))
 
 
 def test_key_list_forms():
@@ -207,6 +239,11 @@ class _Exchange:
     def __init__(self, keys):
         self.keys = keys
         self.calls = 0
+        self.public: list[str] = []
+
+    async def get_public_key_history(self, system_uri: str):
+        self.public.append(system_uri)
+        return self.keys
 
     def exchange_base_uri(self) -> str:
         return "https://exchange.example.com"
@@ -241,3 +278,19 @@ async def test_exchange_resolver_refuses_other_exchanges():
     with pytest.raises(ATPUnrecognizedExchangeError):
         resolver.system_id("did:web:exchange.example.com:users:a1b2b3")
     assert resolver.system_id(DID) == "a1b2b3"
+
+
+async def test_exchange_resolver_reads_public_history_at_recognized_exchanges():
+    key = SigningKey(SEED)
+    entry = parse_key_entry(key.registration_entry())
+    exchange = _Exchange([entry])
+    resolver = ExchangeResolver(exchange, recognized_exchanges=["https://other.example.org/api"])
+    other = "did:web:other.example.org:api:systems:x1"
+    assert await resolver.key_history(other) == [entry]
+    assert exchange.public == ["https://other.example.org/api/systems/x1"]
+    assert exchange.calls == 0  # no API key needed
+    assert resolver.locate(other) == ("x1", False)
+    with pytest.raises(ATPNotFoundError):
+        await resolver.system_type(other)
+    with pytest.raises(ATPUnrecognizedExchangeError):
+        await resolver.key_history("did:web:unknown.example.net:systems:x1")

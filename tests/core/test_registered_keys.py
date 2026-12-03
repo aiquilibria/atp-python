@@ -18,6 +18,7 @@ from atp.core.exceptions import (
 )
 from atp.core.identity import (
     build_did_document,
+    key_proof_message,
     parse_did_document,
     parse_key_list,
     registration_keys,
@@ -161,7 +162,7 @@ async def test_get_key_history():
                 **TEST_SIGNING_KEY.registration_entry(),
                 "valid_from": "2026-02-01T00:00:00Z",
                 "valid_until": None,
-                "revoked_at": None,
+                "compromised_since": None,
             }
         ]
     }
@@ -200,10 +201,46 @@ async def test_add_key_is_signed_by_the_new_and_a_current_key():
     path = http.post.call_args[0][0]
     payload = http.post.call_args[1]["json"]
     assert path == "/api/v1/systems/a1b2b3/keys"
+    assert set(payload) == {"iat", "keys", "key_proof"}
+    assert payload["iat"].endswith("Z")
     assert payload["keys"] == [new_key.registration_entry()]
-    assert [p["kid"] for p in payload["key_proof"]] == ["k2", "k1"]
+    assert [p["kid"] for p in payload["key_proof"]] == ["k1", "k2"]
     assert verify_key_proof(payload, {"k2": new_key.public_key, "k1": TEST_SIGNING_KEY.public_key})
     assert client.signing_key is new_key
+
+
+async def test_rotation_retires_the_current_key():
+    client = _client()
+    client._registered_systems = {"Agent": "a1b2b3"}
+    new_key = SigningKey.generate(kid="k2")
+    until = datetime(2026, 12, 10, tzinfo=UTC)
+    patcher, http = _mock_http(client, post=_response(201, {}))
+    with patcher:
+        await client.add_key(new_key, retire_current_at=until)
+    payload = http.post.call_args[1]["json"]
+    assert payload["retire"] == [{"kid": "k1", "valid_until": "2026-12-10T00:00:00Z"}]
+    assert key_proof_message(payload).startswith(b"atp-key-proof|{")
+    assert verify_key_proof(payload, {"k2": new_key.public_key, "k1": TEST_SIGNING_KEY.public_key})
+
+
+async def test_retire_key_is_authorized_by_a_current_key():
+    client = _client()
+    client._registered_systems = {"Agent": "a1b2b3"}
+    patcher, http = _mock_http(client, post=_response(200, {}))
+    with patcher:
+        await client.retire_key("k0", datetime(2026, 12, 10, tzinfo=UTC))
+    payload = http.post.call_args[1]["json"]
+    assert "keys" not in payload and payload["retire"][0]["kid"] == "k0"
+    assert [p["kid"] for p in payload["key_proof"]] == ["k1"]
+    assert verify_key_proof(payload, {"k1": TEST_SIGNING_KEY.public_key})
+    assert client.signing_key.kid == "k1"
+
+
+async def test_change_keys_needs_a_change():
+    client = _client()
+    client._registered_systems = {"Agent": "a1b2b3"}
+    with pytest.raises(ATPRegistrationError, match="Nothing"):
+        await client.change_keys()
 
 
 async def test_add_key_refused_keeps_the_current_key():

@@ -397,3 +397,35 @@ async def test_minimal_adapter_commits_failed_task(config):
         adapter.client.create_commit.assert_awaited_once()
     finally:
         await adapter.proof_store.stop()
+
+
+async def test_challenger_at_a_recognized_exchange_resolves_publicly(store, exchange):
+    other_did = "did:web:other.example.org:systems:c9d8e7"
+    exchange.get_public_key_history = AsyncMock(
+        return_value=[RegisteredKey("k1", CHALLENGER_KEY.public_key)]
+    )
+    handler = ChallengeHandler(store, exchange, recognized_exchanges=["https://other.example.org"])
+    response = await handler.handle(_request(iss=other_did))
+    assert "result" in response
+    exchange.get_public_key_history.assert_awaited_once_with(
+        "https://other.example.org/systems/c9d8e7"
+    )
+    exchange.get_key_history.assert_not_awaited()
+
+
+async def test_policy_sees_no_registration_for_another_exchange(store, exchange):
+    exchange.get_public_key_history = AsyncMock(
+        return_value=[RegisteredKey("k1", CHALLENGER_KEY.public_key)]
+    )
+    seen = []
+    handler = ChallengeHandler(
+        store,
+        exchange,
+        recognized_exchanges=["https://other.example.org"],
+        policy=lambda system, identity: seen.append((system, identity["did"])) or True,
+    )
+    assert "result" in await handler.handle(
+        _request(iss="did:web:other.example.org:systems:c9d8e7")
+    )
+    assert seen == [(None, "did:web:other.example.org:systems:c9d8e7")]
+    exchange.get_system.assert_not_awaited()

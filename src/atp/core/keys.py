@@ -18,6 +18,7 @@ is not offered by that library and is not supported here.
 
 import base64
 import binascii
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -33,6 +34,16 @@ ML_DSA_87 = "ML-DSA-87"
 DEFAULT_ALGORITHM = ML_DSA_65
 
 SEED_LENGTH = 32
+
+# A key identifier: unique within the system; its DID URL is ``<DID>#<kid>`` (§4.6).
+KID_PATTERN = re.compile(r"[A-Za-z0-9._~-]{1,64}")
+
+
+def validate_kid(kid: Any) -> str:
+    """Return ``kid`` unchanged, or raise unless it matches ``[A-Za-z0-9._~-]{1,64}``."""
+    if not isinstance(kid, str) or not KID_PATTERN.fullmatch(kid):
+        raise ATPKeyError(f"kid must match [A-Za-z0-9._~-]{{1,64}} (spec §4.6): {kid!r}")
+    return kid
 
 
 @dataclass(frozen=True)
@@ -158,8 +169,7 @@ class SigningKey:
         params = algorithm(alg)
         if not isinstance(seed, (bytes, bytearray)) or len(seed) != SEED_LENGTH:
             raise ATPKeyError(f"An ML-DSA private seed is {SEED_LENGTH} bytes")
-        if not isinstance(kid, str) or not kid:
-            raise ATPKeyError("kid must be a non-empty string")
+        validate_kid(kid)
         self.alg = alg
         self.kid = kid
         self._seed = bytes(seed)
@@ -229,4 +239,5 @@ __all__ = [
     "b64url_decode",
     "b64url_encode",
     "signature_object",
+    "validate_kid",
 ]

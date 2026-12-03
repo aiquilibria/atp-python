@@ -8,10 +8,10 @@ A registered system's DID is its System URI rewritten by the did:web method::
     Document:    https://exchange.example.com/systems/a1b2b3/did.json
 
 The Exchange keeps every key a system registered, with ``valid_from``,
-``valid_until``, and ``revoked_at`` times (and a ``compromised_since`` time for a
-key revoked on suspected compromise), and serves the history at
-``GET /systems/{id}/keys``. A signature is valid only if its key was valid at the
-signing time the signed object asserts (``iat``). The Exchange's
+``valid_until``, and ``compromised_since`` times, and serves the history publicly at
+``GET /systems/{id}/keys`` as a JWK Set. A signature is valid only if its key was
+valid at the signing time the signed object asserts (``iat``) and that time precedes
+the key's ``compromised_since``. The Exchange's
 countersignature keys are published the same way at ``GET /exchange/keys``.
 
 ``KeyResolver`` answers "which keys of DID D were valid at time t"; the
@@ -20,7 +20,7 @@ caching each history for a short time.
 """
 
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Protocol
@@ -28,7 +28,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 from atp.core.exceptions import ATPKeyError, ATPNotFoundError, ATPUnrecognizedExchangeError
 from atp.core.hashing import canonical_json
-from atp.core.keys import SigningKey, VerifyingKey, b64url_decode, b64url_encode
+from atp.core.keys import SigningKey, VerifyingKey, b64url_decode, b64url_encode, validate_kid
 
 DID_WEB_PREFIX = "did:web:"
 
@@ -120,7 +120,6 @@ class RegisteredKey:
     key: VerifyingKey
     valid_from: datetime | None = None
     valid_until: datetime | None = None
-    revoked_at: datetime | None = None
     compromised_since: datetime | None = None
 
     @property
@@ -130,16 +129,15 @@ class RegisteredKey:
     def valid_at(self, at: datetime) -> bool:
         """
         True when a signature made at ``at`` with this key is valid: on or after
-        ``valid_from``, before ``valid_until``, and before the key was compromised
-        (``compromised_since``, else ``revoked_at``).
+        ``valid_from``, before ``valid_until``, and before ``compromised_since``
+        (not the time the revocation was recorded).
         """
         at = _utc(at)
         if self.valid_from is not None and at < self.valid_from:
             return False
         if self.valid_until is not None and at >= self.valid_until:
             return False
-        invalid_from = self.compromised_since or self.revoked_at
-        return invalid_from is None or at < invalid_from
+        return self.compromised_since is None or at < self.compromised_since
 
 
 def parse_key_entry(entry: dict[str, Any]) -> RegisteredKey:
@@ -166,13 +164,13 @@ def parse_key_entry(entry: dict[str, Any]) -> RegisteredKey:
         raise ATPKeyError("A key entry carries a JWK or a public_key")
     if not isinstance(kid, str) or not kid:
         raise ATPKeyError("A key entry needs a kid")
+    kid = validate_kid(kid.rsplit("#", 1)[-1])
     try:
         return RegisteredKey(
-            kid=kid.rsplit("#", 1)[-1],
+            kid=kid,
             key=key,
             valid_from=_time(entry.get("valid_from")),
             valid_until=_time(entry.get("valid_until")),
-            revoked_at=_time(entry.get("revoked_at")),
             compromised_since=_time(entry.get("compromised_since")),
         )
     except ValueError as e:
@@ -241,17 +239,24 @@ def keys_valid_at(
 # ---------------------------------------------------------------------------
 
 
+KEY_PROOF_PREFIX = "atp-key-proof|"
+
+
 def key_proof_message(request: dict[str, Any]) -> bytes:
-    """The message each key signs: the canonical JSON of ``request`` without ``key_proof``."""
+    """
+    The message each key signs (spec §4.5, §4.6): the UTF-8 encoding of
+    ``"atp-key-proof|"`` followed by the canonical JSON of ``request`` without
+    ``key_proof``.
+    """
     body = {k: v for k, v in request.items() if k != "key_proof"}
-    return canonical_json(body).encode("utf-8")
+    return (KEY_PROOF_PREFIX + canonical_json(body)).encode("utf-8")
 
 
 def sign_key_proof(request: dict[str, Any], keys: list[SigningKey]) -> list[dict[str, str]]:
     """
-    The ``key_proof`` of a registration (spec §4.5) or key addition (§4.6): a
-    signature by each of ``keys`` over the canonical JSON (RFC 8785) of ``request``
-    without ``key_proof``, as ``[{"kid": …, "sig": <base64url>}]``.
+    The ``key_proof`` of a registration (spec §4.5) or key change (§4.6): a
+    signature by each of ``keys`` over ``"atp-key-proof|"`` + the canonical JSON
+    (RFC 8785) of ``request`` without ``key_proof``, as ``[{"kid": …, "sig": …}]``.
     """
     message = key_proof_message(request)
     return [{"kid": k.kid, "sig": b64url_encode(k.sign(message))} for k in keys]
@@ -319,14 +324,21 @@ class _Entry:
 
 class ExchangeResolver:
     """
-    A caching ``KeyResolver`` backed by the Exchange a system is registered with.
+    A caching ``KeyResolver`` for systems registered at recognized Exchanges.
 
-    Key histories (``GET /systems/{id}/keys``) and system types
-    (``GET /systems/{id}``) are cached for ``ttl_seconds``; a lookup that finds no
-    key valid for a signature can bypass the cache once with ``refresh=True``.
+    Key histories are public (spec §4.6): a system of this client's Exchange is
+    resolved through the client (``GET /systems/{id}/keys``), and a system of another
+    recognized Exchange through its public key history at ``{System URI}/keys``,
+    without an API key. A DID whose host is not a recognized Exchange raises
+    ``ATPUnrecognizedExchangeError`` (-32004). System types (``GET /systems/{id}``)
+    are resolved at this client's Exchange only. Entries are cached for
+    ``ttl_seconds``; a lookup that finds no key valid for a signature bypasses the
+    cache once.
 
     Args:
-        client: An ``ATPClient`` for the Exchange.
+        client: An ``ATPClient`` for this system's Exchange.
+        recognized_exchanges: Base URIs (``https://host[/path]``, the part of a
+            System URI before ``/systems/``) of further Exchanges to accept.
         ttl_seconds: How long resolved entries are reused.
         clock: Monotonic clock (for tests).
     """
@@ -335,28 +347,46 @@ class ExchangeResolver:
         self,
         client: Any,
         *,
+        recognized_exchanges: Iterable[str] = (),
         ttl_seconds: float = 300.0,
         clock: Callable[[], float] = time.monotonic,
     ):
         self.client = client
+        self.recognized_exchanges = [e.rstrip("/") for e in recognized_exchanges]
         self.ttl_seconds = ttl_seconds
         self._clock = clock
         self._histories: dict[str, _Entry] = {}
         self._types: dict[str, _Entry] = {}
 
-    def system_id(self, did: str) -> str:
-        """The system id of a DID at this resolver's Exchange."""
-        target = urlsplit(system_uri_from_did(did))
-        base = urlsplit(self.client.exchange_base_uri())
+    @staticmethod
+    def _under(target: Any, base_uri: str) -> str | None:
+        base = urlsplit(base_uri)
         base_path = base.path.rstrip("/") + "/systems/"
         if (target.hostname, target.port) != (base.hostname, base.port) or not (
             target.path.startswith(base_path)
         ):
-            raise ATPUnrecognizedExchangeError(f"{did} is not registered at this Exchange")
+            return None
         system_id = unquote(target.path[len(base_path) :])
-        if not system_id or "/" in system_id:
-            raise ATPUnrecognizedExchangeError(f"{did} does not name a system")
-        return system_id
+        return system_id if system_id and "/" not in system_id else None
+
+    def locate(self, did: str) -> tuple[str, bool]:
+        """
+        The system id of a DID and whether it is at this client's Exchange; raises
+        ``ATPUnrecognizedExchangeError`` when its host is not a recognized Exchange.
+        """
+        target = urlsplit(system_uri_from_did(did))
+        own = self._under(target, self.client.exchange_base_uri())
+        if own is not None:
+            return own, True
+        for base in self.recognized_exchanges:
+            other = self._under(target, base)
+            if other is not None:
+                return other, False
+        raise ATPUnrecognizedExchangeError(f"{did} is not a system of a recognized Exchange")
+
+    def system_id(self, did: str) -> str:
+        """The system id of a DID at a recognized Exchange."""
+        return self.locate(did)[0]
 
     async def _cached(
         self,
@@ -370,18 +400,31 @@ class ExchangeResolver:
         entry = cache.get(did)
         if entry is not None and entry.expires > now and not refresh:
             return entry.value
-        value = await fetch(self.system_id(did))
+        value = await fetch(did)
         cache[did] = _Entry(value, now + self.ttl_seconds)
         return value
 
+    async def _fetch_history(self, did: str) -> list[RegisteredKey]:
+        system_id, own = self.locate(did)
+        if own:
+            result: list[RegisteredKey] = await self.client.get_key_history(system_id)
+        else:
+            result = await self.client.get_public_key_history(system_uri_from_did(did))
+        return result
+
     async def key_history(self, did: str, *, refresh: bool = False) -> list[RegisteredKey]:
         result: list[RegisteredKey] = await self._cached(
-            self._histories, did, self.client.get_key_history, refresh
+            self._histories, did, self._fetch_history, refresh
         )
         return result
 
     async def system_type(self, did: str) -> str:
-        async def fetch(system_id: str) -> str:
+        async def fetch(did: str) -> str:
+            system_id, own = self.locate(did)
+            if not own:
+                raise ATPNotFoundError(
+                    f"the type of {did} is served only to that Exchange's systems"
+                )
             return str((await self.client.get_system(system_id)).type)
 
         result: str = await self._cached(self._types, did, fetch, False)

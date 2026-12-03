@@ -862,8 +862,9 @@ class ATPClient:
         ``params.atp_invocation`` carries a UCAN invocation signed with this
         system's registered key: ``iss`` this system, ``sub`` the target,
         ``cmd`` ``/atp/challenge``, ``args`` ``{"task_id": …}``, and
-        ``meta.atp.caller_task_id`` when the Challenge is made within a Task.
-        ``params.challenger`` names this system as in the example of §12.2.
+        ``meta.atp.caller_task_id`` when the Challenge is made within a Task. The
+        invocation's ``iss`` identifies the challenger; no ``challenger`` object is
+        sent (it is optional and informational, §12.2).
 
         Raises:
             RuntimeError: If no system is registered or no signing key is configured
@@ -877,17 +878,7 @@ class ATPClient:
         invocation = challenge_invocation(
             key, iss=did, target=target_did, task_id=task_id, caller_task_id=caller_task_id
         )
-        params: dict[str, Any] = {
-            "task_id": task_id,
-            "challenger": {
-                "system_id": system_id,
-                "atp_exchange_url": self.config.exchange_url,
-                "system_type": self._system_types.get(system_id, "agent"),
-                "system_name": next(
-                    (n for n, i in self._registered_systems.items() if i == system_id), ""
-                ),
-            },
-        }
+        params: dict[str, Any] = {"task_id": task_id}
         return {
             "jsonrpc": "2.0",
             "method": "atp.challenge",
@@ -1312,7 +1303,7 @@ class ATPClient:
         """
         Get the key history of a system (spec §4.6, ``GET /systems/{id}/keys``):
         every key it registered, with ``valid_from``, ``valid_until``, and
-        ``revoked_at`` times.
+        ``compromised_since`` times (a public JWK Set).
 
         Raises:
             ATPNotFoundError: If the system is not registered
@@ -1325,6 +1316,33 @@ class ATPClient:
         except ValueError as e:
             raise ATPQueryError(f"Invalid key history from backend: {e}")
 
+    async def get_public_key_history(self, system_uri: str) -> list[RegisteredKey]:
+        """
+        Get the key history of a system at any Exchange from its public JWK Set at
+        ``{system_uri}/keys`` (spec §4.6), without an API key.
+
+        Raises:
+            ATPNotFoundError: If the system is not registered there
+            ATPQueryError: If the query fails or a key is malformed
+            ATPNetworkError: If network communication fails
+        """
+        url = system_uri.rstrip("/") + "/keys"
+        try:
+            async with httpx.AsyncClient(
+                timeout=self.config.commit_timeout, verify=self.tls_verify(url)
+            ) as public:
+                response = await public.get(url)
+        except httpx.RequestError as e:
+            raise ATPNetworkError(f"Network error querying {url}: {e}")
+        if response.status_code == 404:
+            raise ATPNotFoundError(f"{system_uri} not found")
+        if response.status_code != 200:
+            raise ATPQueryError(f"Query {url} failed with status {response.status_code}")
+        try:
+            return parse_key_list(response.json())
+        except ValueError as e:
+            raise ATPQueryError(f"Invalid key history from {url}: {e}")
+
     async def get_did_document(self, system_id: str) -> dict[str, Any]:
         """
         Get the DID document of a system (spec §4.6, ``GET /systems/{id}/did.json``),
@@ -1336,57 +1354,112 @@ class ATPClient:
             raise ATPQueryError("Invalid DID document from backend")
         return data
 
-    async def add_key(
+    async def change_keys(
         self,
-        new_key: SigningKey,
         *,
+        add: list[SigningKey] | None = None,
+        retire: dict[str, datetime] | None = None,
         signed_by: SigningKey | None = None,
         system_id: str | None = None,
+        now: datetime | None = None,
     ) -> dict[str, Any]:
         """
-        Register an additional key (spec §4.6, ``POST /systems/{id}/keys``).
+        Change the system's keys (spec §4.6, ``POST /systems/{id}/keys``)::
 
-        The request lists the new key as registration does (``keys``) and carries a
-        ``key_proof`` by the new key and by a currently valid key (``signed_by``,
-        default the current signing key), each over the canonical JSON of the
-        request without ``key_proof``. On success the new key becomes this client's
-        signing key.
+            {"iat": …, "keys": [{kid, alg, public_key}], "retire": [{kid, valid_until}],
+             "key_proof": [{kid, sig}, …]}
+
+        ``key_proof`` carries a signature by a currently valid key (``signed_by``,
+        default the current signing key), authorizing the change, and one by each new
+        key, showing possession; each signs ``"atp-key-proof|"`` + the canonical JSON of
+        the request without ``key_proof``. When a new key is added, the first one
+        becomes this client's signing key.
+
+        Args:
+            add: Keys to register.
+            retire: ``kid`` → ``valid_until`` for keys to retire.
 
         Returns:
             The Exchange's response body
 
         Raises:
-            ATPRegistrationError: If no current key is available or the Exchange refuses
+            ATPRegistrationError: If no current key is available, nothing changes,
+                kids collide, or the Exchange refuses
             ATPNetworkError: If network communication fails
             ATPAuthError: If API key authentication fails
         """
         system_id = system_id or self.system_id
         current = signed_by or self._signing_key
+        new_keys = list(add or [])
         if system_id is None or current is None:
             raise ATPRegistrationError(
-                "Adding a key needs a registered system and a currently valid key"
+                "Changing keys needs a registered system and a currently valid key"
             )
-        if new_key.kid == current.kid:
-            raise ATPRegistrationError("The new key needs a kid distinct from the current key")
-        payload: dict[str, Any] = {"keys": [new_key.registration_entry()]}
-        payload["key_proof"] = sign_key_proof(payload, [new_key, current])
+        if not new_keys and not retire:
+            raise ATPRegistrationError("Nothing to change: add or retire a key")
+        kids = [k.kid for k in new_keys]
+        if len(set(kids)) != len(kids) or current.kid in kids:
+            raise ATPRegistrationError(
+                "New keys need kids distinct from each other and the current key"
+            )
+        payload: dict[str, Any] = {"iat": canonical_timestamp(now or datetime.now(UTC))}
+        if new_keys:
+            payload["keys"] = [k.registration_entry() for k in new_keys]
+        if retire:
+            payload["retire"] = [
+                {"kid": kid, "valid_until": canonical_timestamp(until)}
+                for kid, until in retire.items()
+            ]
+        payload["key_proof"] = sign_key_proof(payload, [current, *new_keys])
         client = self._get_client()
         try:
             response = await client.post(f"/api/v1/systems/{system_id}/keys", json=payload)
         except httpx.RequestError as e:
-            raise ATPNetworkError(f"Network error adding a key: {e}")
+            raise ATPNetworkError(f"Network error changing keys: {e}")
         if response.status_code == 401:
             raise ATPAuthError("Invalid API key")
         if response.status_code not in (200, 201):
             raise ATPRegistrationError(
-                f"Adding a key failed with status {response.status_code}: {response.text}"
+                f"Changing keys failed with status {response.status_code}: {response.text}"
             )
-        self._signing_key = new_key
+        if new_keys:
+            self._signing_key = new_keys[0]
         try:
             data = response.json() if response.content else {}
         except ValueError:
             data = {}
         return data if isinstance(data, dict) else {"keys": data}
+
+    async def add_key(
+        self,
+        new_key: SigningKey,
+        *,
+        retire_current_at: datetime | None = None,
+        signed_by: SigningKey | None = None,
+        system_id: str | None = None,
+    ) -> dict[str, Any]:
+        """
+        Register an additional key (rotation), optionally retiring the current key at
+        ``retire_current_at`` (see ``change_keys``).
+        """
+        current = signed_by or self._signing_key
+        retire = {current.kid: retire_current_at} if current and retire_current_at else None
+        return await self.change_keys(
+            add=[new_key], retire=retire, signed_by=signed_by, system_id=system_id
+        )
+
+    async def retire_key(
+        self,
+        kid: str,
+        valid_until: datetime,
+        *,
+        signed_by: SigningKey | None = None,
+        system_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Retire a key by setting its ``valid_until`` (see ``change_keys``)."""
+        return await self.change_keys(
+            retire={kid: valid_until}, signed_by=signed_by, system_id=system_id
+        )
 
     async def _get_json(self, path: str, what: str) -> Any:
         client = self._get_client()

@@ -12,7 +12,9 @@ endpoint registered as the system's ``url``::
 
 A Challenge is a signed request (§7.5, §10): ``params.atp_invocation`` carries a UCAN
 invocation with ``cmd: "/atp/challenge"``, ``sub`` this system, ``args:
-{"task_id": …}``, and no delegations. The handler accepts it when ``iss`` resolves to
+{"task_id": …}``, and no delegations. The challenger is its ``iss``; a ``challenger``
+object, when present, is informational, and the challenger's Exchange is the host of
+its DID. The handler accepts it when ``iss`` resolves to
 a registered system whose key, valid at ``iat``, verifies the signature, and the
 receiver checks of §7.5 pass — all before it looks up the proof, so an unauthorized
 caller learns nothing about which task identifiers exist. This replaces the v0.2
@@ -23,7 +25,7 @@ objects:
 ``-32001`` Proof not found for the requested ``task_id``
 ``-32002`` Proof retention window (TTL) has expired
 ``-32003`` Challenge denied — unsigned, sender unregistered, or barred by policy
-``-32004`` Challenge denied — the sender's Exchange is not recognized
+``-32004`` Challenge denied — the sender's DID names an unrecognized Exchange
 ``-32005`` Challenger validation unavailable — Exchange unreachable (transient)
 ``-32006`` Invalid signed request — signature, key validity, audience, time
            window, nonce, or args check failed
@@ -81,9 +83,10 @@ INVALID_PARAMS = -32602
 INTERNAL_ERROR = -32603
 
 # A challenge policy may bar registered challengers (spec §12.2, -32003). It is called
-# with the challenger's registration and ``{"did": <iss>}`` merged over any
-# ``params.challenger`` object the request presents.
-ChallengePolicy = Callable[[System, dict[str, Any]], bool | Awaitable[bool]]
+# with the challenger's registration (``None`` for a system of another recognized
+# Exchange, whose record is not served to this system) and ``{"did": <iss>}`` merged
+# over any informational ``params.challenger`` object the request presents.
+ChallengePolicy = Callable[[System | None, dict[str, Any]], bool | Awaitable[bool]]
 
 
 def challenge_result(proof: Proof) -> dict[str, Any]:
@@ -120,6 +123,9 @@ class ChallengeHandler:
         verifier: The ``RequestVerifier`` for signed requests. Defaults to one
             for this system's DID that resolves keys through ``exchange``, with
             an in-memory replay cache.
+        recognized_exchanges: Base URIs of further Exchanges whose systems may
+            challenge (the challenger's Exchange is the host of its DID); others
+            are denied with -32004.
     """
 
     def __init__(
@@ -130,16 +136,18 @@ class ChallengeHandler:
         policy: ChallengePolicy | None = None,
         system_id: str | None = None,
         verifier: RequestVerifier | None = None,
+        recognized_exchanges: list[str] | None = None,
     ):
         self.proof_store = proof_store
         self.exchange = exchange
         self.policy = policy
         self.system_id = system_id
         self.verifier = verifier
+        self.resolver = ExchangeResolver(exchange, recognized_exchanges=recognized_exchanges or [])
 
     def _verifier(self) -> RequestVerifier | None:
         if self.verifier is None and self.exchange.did is not None:
-            self.verifier = RequestVerifier(ExchangeResolver(self.exchange), self.exchange.did)
+            self.verifier = RequestVerifier(self.resolver, self.exchange.did)
         return self.verifier
 
     async def handle(self, request: Any) -> dict[str, Any] | None:
@@ -265,9 +273,8 @@ class ChallengeHandler:
         if self.policy is not None:
             iss = split_did_url(verified.invocation.iss)[0]
             try:
-                system = await self.exchange.get_system(
-                    ExchangeResolver(self.exchange).system_id(iss)
-                )
+                system_id, own = self.resolver.locate(iss)
+                system = await self.exchange.get_system(system_id) if own else None
             except ATPNotFoundError:
                 return _error(
                     request_id, CHALLENGE_DENIED, "Challenge denied", "challenger not registered"
