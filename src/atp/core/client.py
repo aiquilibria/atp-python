@@ -22,7 +22,12 @@ from atp.core.exceptions import (
     ATPRegistrationError,
     ATPVerificationError,
 )
-from atp.core.hashing import canonical_timestamp, compute_proof_hash, hash_with_prefix
+from atp.core.hashing import (
+    canonical_timestamp,
+    compute_dependencies_hash,
+    compute_proof_hash,
+    hash_with_prefix,
+)
 from atp.core.models import (
     DEFAULT_CLASSIFICATION,
     AssessmentDimension,
@@ -1026,7 +1031,8 @@ class ATPClient:
         the full content in the stored proof and confirm they match.
 
         Step 2 — Exchange consistency: fetch the proof sketch committed to the
-        Exchange and confirm the hashes match what's stored there.
+        Exchange and confirm the invocation, outcome, and dependencies hashes
+        match it (spec §9.2).
 
         Step 3 — Catalog status: confirm the commit is not in a failed state.
 
@@ -1066,6 +1072,16 @@ class ATPClient:
 
             if exchange_out_hash != proof_out_hash:
                 return stored_proof, False, "Outcome hash doesn't match ATP Exchange"
+
+            # Spec §9.2 steps 5–6 (skipped for legacy sketches without the hash).
+            exchange_deps_hash = getattr(commit.proof_sketch.cryptography, "dependencies_hash", None)
+            if exchange_deps_hash is not None:
+                try:
+                    proof_deps_hash = compute_dependencies_hash(stored_proof.proof_data.dependencies)
+                except ValueError as e:
+                    return stored_proof, False, f"Invalid dependency entry in proof: {e}"
+                if proof_deps_hash != exchange_deps_hash:
+                    return stored_proof, False, "Dependencies hash doesn't match ATP Exchange"
 
         except Exception as e:
             logger.error(f"Exchange verification exception: {e}", exc_info=True)

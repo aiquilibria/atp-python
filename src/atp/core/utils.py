@@ -473,9 +473,22 @@ async def challenge_and_verify(
             await _report(IntegrityAssessment.COMPROMISED)
             return stored_proof, False, "Outcome hash doesn't match ATP Exchange"
 
+        exchange_deps_hash = commit.proof_sketch.cryptography.dependencies_hash
+
     except Exception as e:
         # Network/exchange errors are ambiguous — no assessment reported
         return stored_proof, False, f"Failed to verify with ATP Exchange: {e}"
+
+    # Spec §9.2 steps 5–6 (skipped for legacy sketches without the hash).
+    if exchange_deps_hash is not None:
+        try:
+            proof_deps_hash = compute_dependencies_hash(stored_proof["proof_data"].get("dependencies"))
+        except (ValueError, KeyError, TypeError) as e:
+            await _report(IntegrityAssessment.COMPROMISED)
+            return stored_proof, False, f"Invalid dependency entry in proof: {e}"
+        if proof_deps_hash != exchange_deps_hash:
+            await _report(IntegrityAssessment.COMPROMISED)
+            return stored_proof, False, "Dependencies hash doesn't match ATP Exchange"
 
     # Step 3: Optionally verify content
     if expected_invocation is not None and proof_invocation != expected_invocation:
