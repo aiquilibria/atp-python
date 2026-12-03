@@ -9,9 +9,23 @@ spec defines, so their hashes reproduce across implementations::
 """
 
 import uuid
+from collections.abc import Iterable
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from atp.core.hashing import compute_dependencies_hash, hash_with_prefix
+from atp.core.models import (
+    ATPMetadata,
+    Capability,
+    Cryptography,
+    Dependency,
+    Proof,
+    ProofStorage,
+)
+
+# Free string (spec §5.1); RECOMMENDED values are listed in TRIGGER_SOURCES.
 DEFAULT_TRIGGER_SOURCE = "user_api"
+TRIGGER_SOURCES = ("user_api", "agent", "construct", "schedule", "event")
 
 
 def build_invocation(
@@ -32,7 +46,8 @@ def build_invocation(
     Args:
         query: The task input.
         method: ``"query"``, ``"scheduled"``, or ``"event"`` (spec §5.4).
-        source: What triggered execution (e.g. ``"user_api"``).
+        source: What triggered execution — a free string; ``TRIGGER_SOURCES``
+            lists the recommended values (spec §5.1).
         requester_system_uri: System URI of the requesting ATP system, if any.
         authenticated: Whether the requester was authenticated.
         context: Input context, if any.
@@ -68,6 +83,65 @@ def build_outcome(
         "status": status,
         "error": error,
     }
+
+
+def build_proof(
+    *,
+    system_uri: str,
+    task_id: str,
+    invocation: dict[str, Any],
+    outcome: dict[str, Any],
+    ttl_seconds: int,
+    system_type: str = "agent",
+    classification: Capability | None = None,
+    dependencies: Iterable[Dependency] = (),
+    timestamp: datetime | None = None,
+    created_at: datetime | None = None,
+) -> Proof:
+    """
+    Assemble a full Proof (spec §5.1) and compute its hashes.
+
+    ``invocation`` and ``outcome`` are recorded and hashed exactly as given;
+    any extra members are kept and covered by the hashes.
+
+    Args:
+        system_uri: The executing system's URI at the Exchange.
+        task_id: Version 4 UUID generated before execution.
+        invocation: Recorded invocation (see ``build_invocation``).
+        outcome: Recorded outcome (see ``build_outcome``).
+        ttl_seconds: How long the Proof is retained locally.
+        system_type: ``"agent"``, ``"toolbox"``, or ``"construct"``.
+        classification: Task classification (spec §6.1).
+        dependencies: Declared dependencies (spec §8.4).
+        timestamp: Task completion time (default: now).
+        created_at: When the Proof is stored (default: ``timestamp``).
+    """
+    require_valid_task_id(task_id)
+    timestamp = timestamp or datetime.now(UTC)
+    created_at = created_at or timestamp
+    deps = list(dependencies)
+    return Proof(
+        atp_metadata=ATPMetadata(
+            system_uri=system_uri,
+            system_type=system_type,
+            task_id=task_id,
+            classification=classification,
+        ),
+        invocation=invocation,
+        outcome=outcome,
+        dependencies=deps,
+        cryptography=Cryptography(
+            invocation_hash=hash_with_prefix(invocation),
+            outcome_hash=hash_with_prefix(outcome),
+            dependencies_hash=compute_dependencies_hash(deps),
+        ),
+        timestamp=timestamp,
+        storage=ProofStorage(
+            created_at=created_at,
+            ttl_days=ttl_seconds // 86400,
+            expires_at=created_at + timedelta(seconds=ttl_seconds),
+        ),
+    )
 
 
 def new_task_id() -> str:

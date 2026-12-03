@@ -10,15 +10,8 @@ from atp.adapters.base import MinimalAdapter
 from atp.core import ATPClient, ATPConfig, ChallengeHandler, InMemoryProofStore
 from atp.core.exceptions import ATPNetworkError, ATPQueryError
 from atp.core.hashing import hash_with_prefix
-from atp.core.models import (
-    ATPTrustLevel,
-    Dependency,
-    ProofData,
-    ProofDataTask,
-    StoredProof,
-    System,
-)
-from atp.core.proof import build_invocation, build_outcome
+from atp.core.models import DEFAULT_CLASSIFICATION, Dependency, Proof, System
+from atp.core.proof import build_invocation, build_outcome, build_proof
 
 EXCHANGE = "https://exchange.example.com"
 TASK_ID = "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a"
@@ -42,33 +35,28 @@ def _request(task_id: str = TASK_ID, challenger=CHALLENGER, **overrides) -> dict
     return req
 
 
-def _stored_proof(task_id: str = TASK_ID, ttl: timedelta = timedelta(days=90)) -> StoredProof:
-    invocation = build_invocation("...")
-    outcome = build_outcome("...")
-    return StoredProof(
-        proof_data=ProofData(
-            task=ProofDataTask(
-                system_uri=f"{EXCHANGE}/systems/a1b2b3",
-                system_type="agent",
-                task_id=task_id,
-                invocation=invocation,
-                invocation_hash=hash_with_prefix(invocation),
-                outcome=outcome,
-                outcome_hash=hash_with_prefix(outcome),
-                timestamp=datetime(2026, 2, 7, 10, 30, 0, 123000, tzinfo=UTC),
-                trust_level=ATPTrustLevel.VERIFIED,
-            ),
-            dependencies=[
-                Dependency(
-                    system_uri=f"{EXCHANGE}/systems/lab_analyzer",
-                    task_id="0b6d2e91-4c8f-4c1a-9e57-3f2a8d1b7c44",
-                    challenge_url="https://lab-analyzer.example.com",
-                )
-            ],
-        ),
-        created_at=datetime(2026, 2, 7, 10, 30, 5, 900000, tzinfo=UTC),
-        expires_at=datetime.now(UTC) + ttl,
+def _stored_proof(task_id: str = TASK_ID, ttl: timedelta = timedelta(days=90)) -> Proof:
+    created = datetime(2026, 2, 7, 10, 30, 5, 900000, tzinfo=UTC)
+    proof = build_proof(
+        system_uri=f"{EXCHANGE}/systems/a1b2b3",
+        task_id=task_id,
+        invocation=build_invocation("..."),
+        outcome=build_outcome("..."),
+        classification=DEFAULT_CLASSIFICATION,
+        dependencies=[
+            Dependency(
+                system_uri=f"{EXCHANGE}/systems/lab_analyzer",
+                task_id="0b6d2e91-4c8f-4c1a-9e57-3f2a8d1b7c44",
+                challenge_url="https://lab-analyzer.example.com",
+            )
+        ],
+        timestamp=datetime(2026, 2, 7, 10, 30, 0, 123000, tzinfo=UTC),
+        created_at=created,
+        ttl_seconds=90 * 86400,
     )
+    # Make the retention window relative to now for the test.
+    proof.storage.expires_at = datetime.now(UTC) + ttl
+    return proof
 
 
 @pytest.fixture
@@ -103,30 +91,37 @@ async def test_authorized_challenge_returns_full_proof_record(handler, exchange)
     assert response["id"] == 1
     assert "error" not in response
     result = response["result"]
-    assert set(result) == {"proof_data", "created_at", "expires_at"}
-    task = result["proof_data"]["task"]
-    assert "trust_level" not in task
-    assert set(task) == {
-        "system_uri",
-        "system_type",
-        "task_id",
+    # The full Proof of spec §5.1 — one shape.
+    assert set(result) == {
+        "atp_metadata",
         "invocation",
-        "invocation_hash",
         "outcome",
-        "outcome_hash",
+        "dependencies",
+        "cryptography",
         "timestamp",
+        "storage",
     }
-    assert task["invocation"]["trigger"] == {"source": "user_api"}
-    assert task["outcome"] == {
+    assert result["atp_metadata"]["task_id"] == TASK_ID
+    assert result["atp_metadata"]["spec_version"] == "0.2.1"
+    assert result["invocation"] == {
+        "method": "query",
+        "trigger": {"source": "user_api"},
+        "input": {"query": "..."},
+    }
+    assert result["outcome"] == {
         "result": {"response": "...", "actions": []},
         "status": "success",
         "error": None,
     }
-    assert task["timestamp"] == "2026-02-07T10:30:00.123Z"
-    assert result["created_at"] == "2026-02-07T10:30:05.9Z"
-    assert result["expires_at"].endswith("Z")
+    assert result["cryptography"]["invocation_hash"] == hash_with_prefix(result["invocation"])
+    assert result["cryptography"]["outcome_hash"] == hash_with_prefix(result["outcome"])
+    assert result["cryptography"]["dependencies_hash"] == hash_with_prefix(result["dependencies"])
+    assert result["timestamp"] == "2026-02-07T10:30:00.123Z"
+    assert result["storage"]["created_at"] == "2026-02-07T10:30:05.9Z"
+    assert result["storage"]["ttl_days"] == 90
+    assert result["storage"]["expires_at"].endswith("Z")
     # Dependency entries carry only the §8.4 members.
-    assert result["proof_data"]["dependencies"] == [
+    assert result["dependencies"] == [
         {
             "system_uri": f"{EXCHANGE}/systems/lab_analyzer",
             "task_id": "0b6d2e91-4c8f-4c1a-9e57-3f2a8d1b7c44",
@@ -234,12 +229,12 @@ async def test_minimal_adapter_serves_challenges(config):
     await adapter.proof_store.save(_stored_proof())
     try:
         ok = await adapter.handle_challenge(_request())
-        assert "trust_level" not in ok["result"]["proof_data"]["task"]
+        assert ok["result"]["atp_metadata"]["task_id"] == TASK_ID
         missing = await adapter.handle_challenge(
             _request(task_id="0b6d2e91-4c8f-4c1a-9e57-3f2a8d1b7c44")
         )
         assert missing["error"]["code"] == -32001
         record = await adapter.on_challenge(TASK_ID)
-        assert "trust_level" not in record["proof_data"]["task"]
+        assert record == ok["result"]
     finally:
         await adapter.proof_store.stop()

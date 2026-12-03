@@ -9,32 +9,24 @@ import logging
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from functools import wraps
 from typing import Any, TypeVar
 
 from atp.core.client import ATPClient
 from atp.core.config import ATPConfig
-from atp.core.hashing import compute_dependencies_hash, hash_with_prefix
 from atp.core.models import (
     DEFAULT_CLASSIFICATION,
-    SPEC_URI,
-    SPEC_VERSION,
     AssessmentDimension,
-    ATPMetadata,
-    ATPTrustLevel,
     Capability,
-    Cryptography,
     Dependency,
     DependencyEvaluation,
     IntegrityAssessment,
-    ProofData,
-    ProofDataTask,
-    ProofSketch,
-    StoredProof,
+    Proof,
 )
-from atp.core.proof import build_invocation, build_outcome, new_task_id
+from atp.core.proof import build_invocation, build_outcome, build_proof, new_task_id
 from atp.core.storage import ProofStore
+from atp.core.verification import check_proof_hashes, compare_with_sketch
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +71,9 @@ class ATPTaskContext:
         self.config = config or client.config
         self.atp_task_id = new_task_id()
         self.response: str | None = None
+        # The recorded outcome and full Proof, set when the task commits.
+        self.outcome: dict[str, Any] | None = None
+        self.proof: Proof | None = None
         self._committed = False
         # ATP v0.2.0: task classification — defaults to question-answering when not set.
         self._classification: Capability = classification or DEFAULT_CLASSIFICATION
@@ -91,7 +86,7 @@ class ATPTaskContext:
 
     def add_dependent_proof(
         self,
-        proof: Dependency | StoredProof,
+        proof: Dependency | Proof,
         evaluations: list[DependencyEvaluation] | None = None,
     ) -> None:
         """
@@ -106,23 +101,23 @@ class ATPTaskContext:
         call, keeping all assessment evidence in one auditable location.
 
         Args:
-            proof:       Dependency reference or StoredProof (converted to Dependency).
+            proof:       Dependency reference or a verified Proof (converted to Dependency).
             evaluations: Optional list of ``DependencyEvaluation`` objects recording
                          assessment verdicts for this dependency (e.g. integrity and
                          quality outcomes).
 
         .. TODO::
-            This method currently accepts either a ``Dependency`` or a ``StoredProof``
+            This method currently accepts either a ``Dependency`` or a ``Proof``
             and silently converts the latter.  The mixed-type signature is clumsy and
             makes call-sites harder to reason about.  Refactor to accept only
             ``Dependency`` and provide a separate helper (e.g.
             ``Dependency.from_stored_proof(proof, evaluations=...)``) so conversions
             are explicit and the purpose of each call site is clear.
         """
-        if isinstance(proof, StoredProof):
+        if isinstance(proof, Proof):
             dep = Dependency(
-                system_uri=proof.proof_data.task.system_uri,
-                task_id=proof.proof_data.task.task_id,
+                system_uri=proof.atp_metadata.system_uri,
+                task_id=proof.task_id,
                 evaluations=evaluations or [],
             )
             self._dependencies.append(dep)
@@ -132,7 +127,7 @@ class ATPTaskContext:
                 proof = proof.model_copy(update={"evaluations": proof.evaluations + evaluations})
             self._dependencies.append(proof)
         else:
-            raise TypeError(f"Expected Dependency or StoredProof, got {type(proof)}")
+            raise TypeError(f"Expected Dependency or Proof, got {type(proof)}")
 
     async def _commit(self) -> None:
         """Internal: Create and commit proof sketch."""
@@ -149,67 +144,31 @@ class ATPTaskContext:
             raise RuntimeError("No registered system found. Call client.register_system() first.")
 
         exchange_url = self.config.exchange_url or "http://localhost:8080"
-        system_uri = f"{exchange_url}/systems/{system_id}"
+        system_uri = self.client._system_uris.get(system_id, f"{exchange_url}/systems/{system_id}")
         system_type = self.client._system_types.get(system_id, "agent")
 
-        # Build canonical invocation / outcome dicts
-        invocation = build_invocation(self.query)
-        outcome = build_outcome(self.response)
-
-        invocation_hash = hash_with_prefix(invocation)
-        outcome_hash = hash_with_prefix(outcome)
-        dependencies_hash = compute_dependencies_hash(self._dependencies)
-
-        # --- ProofSketch (committed to Exchange — hashes only) ---
-        proof_sketch = ProofSketch(
-            atp_metadata=ATPMetadata(
-                spec_version=SPEC_VERSION,
-                spec_uri=SPEC_URI,
-                system_uri=system_uri,
-                system_type=system_type,
-                task_id=self.atp_task_id,
-                classification=self._classification,
-            ),
+        proof = build_proof(
+            system_uri=system_uri,
+            system_type=system_type,
+            task_id=self.atp_task_id,
+            invocation=build_invocation(self.query),
+            outcome=build_outcome(self.response),
+            classification=self._classification,
             dependencies=self._dependencies,
-            cryptography=Cryptography(
-                algorithm="SHA-256",
-                invocation_hash=invocation_hash,
-                outcome_hash=outcome_hash,
-                dependencies_hash=dependencies_hash,
-            ),
             timestamp=now,
+            ttl_seconds=self.config.proof_ttl_seconds,
         )
 
-        # --- ProofData (stored locally — full content for challenge-response) ---
-        proof_data = ProofData(
-            task=ProofDataTask(
-                system_uri=system_uri,
-                system_type=system_type,
-                task_id=self.atp_task_id,
-                invocation=invocation,
-                invocation_hash=invocation_hash,
-                outcome=outcome,
-                outcome_hash=outcome_hash,
-                timestamp=now,
-                trust_level=ATPTrustLevel.UNVERIFIED,
-            ),
-            dependencies=self._dependencies,
-        )
-
-        stored_proof = StoredProof(
-            proof_data=proof_data,
-            created_at=now,
-            expires_at=now + timedelta(seconds=self.config.proof_ttl_seconds),
-        )
-
-        await self.proof_store.save(stored_proof)
-
+        # Full Proof stays local (challenge-response); only the sketch is committed.
+        await self.proof_store.save(proof)
         await self.client.create_commit(
             system_id=system_id,
             task_id=self.atp_task_id,
-            proof_sketch=proof_sketch,
+            proof_sketch=proof.to_sketch(),
         )
 
+        self.proof = proof
+        self.outcome = proof.outcome
         self._committed = True
 
     async def __aenter__(self):
@@ -344,8 +303,8 @@ async def challenge_and_verify(
 
     Steps:
     1. Include challenger identity in JSON-RPC challenge request
-    2. Verify local hash integrity (content matches declared hashes)
-    3. Verify hashes against ATP Exchange (critical!)
+    2. Verify the received Proof against its own hashes, as received (spec §5.1)
+    3. Verify the hashes against the committed Proof Sketch (spec §9.2)
     4. Optionally verify invocation/outcome content
     5. Report integrity assessment to Exchange as the registered assessor
 
@@ -357,7 +316,8 @@ async def challenge_and_verify(
         expected_outcome: Optional outcome dict to verify content
 
     Returns:
-        tuple: (stored_proof_dict, verified, message)
+        tuple: (proof_dict, verified, message) — ``proof_dict`` is the full
+        Proof (spec §5.1) exactly as received
     """
     import httpx
 
@@ -410,18 +370,12 @@ async def challenge_and_verify(
     except Exception as e:
         return {}, False, f"Challenge request failed: {e}"
 
-    # Extract task data from v0.2.0 nested structure
+    # The result is the full Proof of spec §5.1, verified exactly as received.
     try:
-        proof_task = stored_proof["proof_data"]["task"]
-        proof_system_uri = proof_task["system_uri"]
-        proof_task_id = proof_task["task_id"]
-        proof_invocation = proof_task["invocation"]
-        proof_invocation_hash = proof_task["invocation_hash"]
-        proof_outcome = proof_task["outcome"]
-        proof_outcome_hash = proof_task["outcome_hash"]
-        # Extract system_id from system_uri trailing segment
-        extracted_system_id = proof_system_uri.rstrip("/").rsplit("/", 1)[-1]
-    except (KeyError, TypeError) as e:
+        meta = stored_proof["atp_metadata"]
+        proof_task_id = meta["task_id"]
+        extracted_system_id = meta["system_uri"].rstrip("/").rsplit("/", 1)[-1]
+    except (KeyError, TypeError, AttributeError) as e:
         return stored_proof, False, f"Invalid proof structure: {e}"
 
     # Resolve assessor identity — the caller must be a registered ATP system.
@@ -448,49 +402,28 @@ async def challenge_and_verify(
         except Exception as e:
             logger.warning(f"Failed to report integrity assessment (non-fatal): {e}")
 
-    # Step 1: Verify hash integrity (content → hash)
-    if hash_with_prefix(proof_invocation) != proof_invocation_hash:
+    # Step 1: the received objects must match the Proof's own hashes.
+    ok, message = check_proof_hashes(stored_proof)
+    if not ok:
         await _report(IntegrityAssessment.COMPROMISED)
-        return stored_proof, False, "Proof invocation hash mismatch (proof is invalid)"
+        return stored_proof, False, message
 
-    if hash_with_prefix(proof_outcome) != proof_outcome_hash:
-        await _report(IntegrityAssessment.COMPROMISED)
-        return stored_proof, False, "Proof outcome hash mismatch (proof is invalid)"
-
-    # Step 2: Verify against ATP Exchange (CRITICAL!)
+    # Step 2: the hashes must match the committed Proof Sketch (spec §9.2).
     try:
         commit = await client.get_commit_by_system_and_task(
             system_id=extracted_system_id, task_id=proof_task_id
         )
-        exchange_inv_hash = commit.proof_sketch.cryptography.invocation_hash
-        exchange_out_hash = commit.proof_sketch.cryptography.outcome_hash
-
-        if exchange_inv_hash != proof_invocation_hash:
-            await _report(IntegrityAssessment.COMPROMISED)
-            return stored_proof, False, "Invocation hash doesn't match ATP Exchange"
-
-        if exchange_out_hash != proof_outcome_hash:
-            await _report(IntegrityAssessment.COMPROMISED)
-            return stored_proof, False, "Outcome hash doesn't match ATP Exchange"
-
-        exchange_deps_hash = commit.proof_sketch.cryptography.dependencies_hash
-
     except Exception as e:
         # Network/exchange errors are ambiguous — no assessment reported
         return stored_proof, False, f"Failed to verify with ATP Exchange: {e}"
-
-    # Spec §9.2 steps 5–6 (skipped for legacy sketches without the hash).
-    if exchange_deps_hash is not None:
-        try:
-            proof_deps_hash = compute_dependencies_hash(stored_proof["proof_data"].get("dependencies"))
-        except (ValueError, KeyError, TypeError) as e:
-            await _report(IntegrityAssessment.COMPROMISED)
-            return stored_proof, False, f"Invalid dependency entry in proof: {e}"
-        if proof_deps_hash != exchange_deps_hash:
-            await _report(IntegrityAssessment.COMPROMISED)
-            return stored_proof, False, "Dependencies hash doesn't match ATP Exchange"
+    ok, message = compare_with_sketch(stored_proof, commit.proof_sketch)
+    if not ok:
+        await _report(IntegrityAssessment.COMPROMISED)
+        return stored_proof, False, message
 
     # Step 3: Optionally verify content
+    proof_invocation = stored_proof["invocation"]
+    proof_outcome = stored_proof["outcome"]
     if expected_invocation is not None and proof_invocation != expected_invocation:
         await _report(IntegrityAssessment.COMPROMISED)
         return stored_proof, False, f"Invocation content mismatch: {proof_invocation!r}"
@@ -553,9 +486,9 @@ async def pre_challenge_dependencies(
       2. Verify local hash integrity (invocation_hash / outcome_hash)
       3. Verify hashes against the ATP Exchange
       4. Report IntegrityAssessment (verified / compromised)
-      5. Append a verified ``ProofData`` object to ``agent_dependencies``
-         (``self._atp_dependencies`` injected by @atp_agent) so that the
-         agent's proof commit automatically references this as a dependency.
+      5. Append a ``Dependency`` carrying the integrity evaluation to
+         ``agent_dependencies`` (``self._atp_dependencies`` injected by
+         @atp_agent) so that the agent's Proof declares it (spec §8.2).
 
     Dependency entries without ``challenge_url`` are silently skipped — they
     are recorded as known dependencies but cannot be challenged at call time
@@ -583,32 +516,17 @@ async def pre_challenge_dependencies(
                 task_id=dep.task_id,
             )
             if verified and proof_dict:
-                task_data = proof_dict["proof_data"]["task"]
-                ts_raw = task_data.get("timestamp")
-                if isinstance(ts_raw, str):
-                    try:
-                        ts = datetime.fromisoformat(ts_raw)
-                    except ValueError:
-                        ts = datetime.now(UTC)
-                elif isinstance(ts_raw, datetime):
-                    ts = ts_raw
-                else:
-                    ts = datetime.now(UTC)
-
                 agent_dependencies.append(
-                    ProofData(
-                        task=ProofDataTask(
-                            system_uri=task_data["system_uri"],
-                            system_type=task_data.get("system_type", "agent"),
-                            task_id=task_data["task_id"],
-                            invocation=task_data["invocation"],
-                            invocation_hash=task_data["invocation_hash"],
-                            outcome=task_data["outcome"],
-                            outcome_hash=task_data["outcome_hash"],
-                            timestamp=ts,
-                            trust_level=ATPTrustLevel.VERIFIED,
-                        ),
-                        dependencies=[],
+                    Dependency(
+                        system_uri=proof_dict["atp_metadata"]["system_uri"],
+                        task_id=proof_dict["atp_metadata"]["task_id"],
+                        evaluations=[
+                            DependencyEvaluation(
+                                evaluation_type=AssessmentDimension.INTEGRITY.value,
+                                evaluation_result=IntegrityAssessment.VERIFIED.value,
+                                evaluated_at=datetime.now(UTC),
+                            )
+                        ],
                     )
                 )
                 logger.info(

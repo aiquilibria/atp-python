@@ -22,12 +22,7 @@ from atp.core.exceptions import (
     ATPRegistrationError,
     ATPVerificationError,
 )
-from atp.core.hashing import (
-    canonical_timestamp,
-    compute_dependencies_hash,
-    compute_proof_hash,
-    hash_with_prefix,
-)
+from atp.core.hashing import canonical_timestamp, compute_proof_hash, hash_with_prefix
 from atp.core.models import (
     DEFAULT_CLASSIFICATION,
     AssessmentDimension,
@@ -37,12 +32,13 @@ from atp.core.models import (
     CommitResponse,
     CommitStatus,
     IntegrityAssessment,
+    Proof,
     ProofSketch,
-    StoredProof,
     System,
     SystemRegistration,
 )
 from atp.core.proof import build_outcome, is_valid_task_id
+from atp.core.verification import check_proof_hashes, compare_with_sketch
 
 logger = logging.getLogger(__name__)
 
@@ -685,17 +681,18 @@ class ATPClient:
         task_id: str,
         verify: bool = True,
         assessor_task_id: str | None = None,
-    ) -> tuple[StoredProof, bool, str]:
+    ) -> tuple[Proof, bool, str]:
         """
         Challenge an ATP-compliant agent to provide proof for a task and verify it.
 
         Sends a JSON-RPC challenge (including this agent's identity for accountability),
-        receives the ``StoredProof``, then transparently verifies it against the ATP
-        Exchange in a single call.  Callers just inspect the returned ``(verified, message)``
+        receives the full Proof (spec §5.1), then verifies it against the ATP
+        Exchange in a single call — hashing the received objects exactly as received.  Callers just inspect the returned ``(verified, message)``
         — they never need to touch raw hashes or proof fields.
 
-        After verification, the client automatically reports an integrity assessment
-        (``verified`` or ``compromised``) to the ATP Exchange. The assessment is
+        After a definite verdict, the client automatically reports an integrity
+        assessment (``verified`` or ``compromised``) to the ATP Exchange; nothing is
+        reported when the Exchange could not be consulted. The assessment is
         fire-and-forget: a failure to report does NOT cause ``challenge()`` to raise.
 
         Args:
@@ -708,7 +705,7 @@ class ATPClient:
                 an ``atp_task`` context.
 
         Returns:
-            ``(stored_proof, verified, message)`` — always a 3-tuple.
+            ``(proof, verified, message)`` — always a 3-tuple.
             ``verified`` is ``True`` only when hashes match the Exchange record.
 
         Raises:
@@ -811,61 +808,52 @@ class ATPClient:
                 if "result" not in data:
                     raise ATPQueryError("Invalid JSON-RPC response: missing 'result' field")
 
-                # Parse StoredProof from result
+                # The result is the full Proof of spec §5.1. Verification hashes the
+                # raw JSON as received; the parsed model is what the caller gets back.
+                raw_proof = data["result"]
                 try:
-                    result_data = data["result"]
-                    stored_proof = StoredProof.model_validate(result_data)
+                    proof = Proof.model_validate(raw_proof)
                 except Exception as e:
-                    logger.error(f"❌ Failed to parse StoredProof: {e}", exc_info=True)
-                    logger.error(f"❌ Result data: {data.get('result')}")
+                    logger.error(f"Failed to parse Proof: {e}")
                     raise ATPQueryError(f"Invalid proof structure from agent: {e}") from e
 
                 logger.info(f"✓ Challenge successful for task {task_id}")
-                task = stored_proof.proof_data.task
-                logger.debug(f"  Invocation hash: {task.invocation_hash}")
-                logger.debug(f"  Outcome hash:    {task.outcome_hash}")
-                logger.debug(f"  Trust level:     {task.trust_level.value}")
 
                 # If verification disabled, return proof only
                 if not verify:
                     logger.warning(
                         "Verification disabled - proof not validated against ATP Exchange"
                     )
-                    return stored_proof, False, "Verification skipped"
+                    return proof, False, "Verification skipped"
 
-                # Verify proof against ATP Exchange (default behavior)
-                try:
-                    result_proof, verified, message = await self._verify(stored_proof)
-                except Exception as e:
-                    logger.error(f"Verification failed: {e}")
-                    raise
+                verified, message, definite = await self._verify_raw(raw_proof)
 
-                # Auto-report integrity assessment — fire-and-forget.
+                # Auto-report a definite integrity verdict — fire-and-forget.
                 # A failure to report does NOT cause challenge() to raise.
-                try:
-                    proof_task = stored_proof.proof_data.task
-                    assessed_system_id = proof_task.system_uri.rstrip("/").rsplit("/", 1)[-1]
-                    await self.report_assessment(
-                        assessed_system_id=assessed_system_id,
-                        assessed_task_id=proof_task.task_id,
-                        dimension=AssessmentDimension.INTEGRITY,
-                        assessment=(
-                            IntegrityAssessment.VERIFIED
-                            if verified
-                            else IntegrityAssessment.COMPROMISED
-                        ),
-                        assessed_at=datetime.now(UTC),
-                        assessor_task_id=assessor_task_id,
-                    )
-                    logger.info(
-                        f"Integrity assessment reported: "
-                        f"{'verified' if verified else 'compromised'} "
-                        f"for {assessed_system_id}/{proof_task.task_id}"
-                    )
-                except Exception as e:
-                    logger.warning(f"Failed to report integrity assessment (non-fatal): {e}")
+                if definite:
+                    assessed_system_id = proof.atp_metadata.system_uri.rstrip("/").rsplit("/", 1)[-1]
+                    try:
+                        await self.report_assessment(
+                            assessed_system_id=assessed_system_id,
+                            assessed_task_id=proof.task_id,
+                            dimension=AssessmentDimension.INTEGRITY,
+                            assessment=(
+                                IntegrityAssessment.VERIFIED
+                                if verified
+                                else IntegrityAssessment.COMPROMISED
+                            ),
+                            assessed_at=datetime.now(UTC),
+                            assessor_task_id=assessor_task_id,
+                        )
+                        logger.info(
+                            f"Integrity assessment reported: "
+                            f"{'verified' if verified else 'compromised'} "
+                            f"for {assessed_system_id}/{proof.task_id}"
+                        )
+                    except Exception as e:
+                        logger.warning(f"Failed to report integrity assessment (non-fatal): {e}")
 
-                return result_proof, verified, message
+                return proof, verified, message
 
         except httpx.RequestError as e:
             raise ATPNetworkError(f"Network error during challenge: {e}")
@@ -1020,79 +1008,54 @@ class ATPClient:
         except (KeyError, ValueError) as e:
             raise ATPQueryError(f"Invalid response from backend: {e}")
 
-    async def _verify(
-        self,
-        stored_proof: StoredProof,
-    ) -> tuple[StoredProof, bool, str]:
+    async def _verify(self, proof: dict[str, Any]) -> tuple[dict[str, Any], bool, str]:
         """
-        Internal: Verify a challenged proof against ATP Exchange (ATP v0.2.0).
-
-        Step 1 — Local integrity: recompute invocation_hash and outcome_hash from
-        the full content in the stored proof and confirm they match.
-
-        Step 2 — Exchange consistency: fetch the proof sketch committed to the
-        Exchange and confirm the invocation, outcome, and dependencies hashes
-        match it (spec §9.2).
-
-        Step 3 — Catalog status: confirm the commit is not in a failed state.
+        Internal: verify a received full Proof (raw JSON) against the Exchange.
 
         Returns:
-            tuple: (stored_proof, verified, message)
+            tuple: (proof, verified, message)
         """
+        verified, message, _ = await self._verify_raw(proof)
+        return proof, verified, message
+
+    async def _verify_raw(self, proof: Any) -> tuple[bool, str, bool]:
+        """
+        Spec §9.2 integrity check of a received Proof, hashed exactly as received.
+
+        Step 1 — the received invocation, outcome, and dependencies must match the
+        Proof's own hashes (no network round-trip).
+        Step 2 — those hashes must match the Proof Sketch committed at the Exchange.
+        Step 3 — the commit must be confirmed.
+
+        Returns:
+            ``(verified, message, definite)`` — ``definite`` is False when the
+            Exchange could not be consulted, so no verdict should be recorded.
+        """
+        ok, message = check_proof_hashes(proof)
+        if not ok:
+            return False, message, True
         try:
-            task = stored_proof.proof_data.task
-            proof_task_id = task.task_id
-            proof_inv_hash = task.invocation_hash
-            proof_out_hash = task.outcome_hash
-            # Extract system_id from the trailing path segment of system_uri
+            meta = proof["atp_metadata"]
+            task_id = meta["task_id"]
             # e.g. "https://exchange.example.com/systems/sys_abc123" → "sys_abc123"
-            system_id = task.system_uri.rstrip("/").rsplit("/", 1)[-1]
-        except Exception as e:
-            logger.error(f"Error extracting proof data: {e}")
-            return stored_proof, False, f"Invalid proof structure: {e}"
+            system_id = meta["system_uri"].rstrip("/").rsplit("/", 1)[-1]
+        except (KeyError, TypeError, AttributeError) as e:
+            return False, f"Invalid proof structure: {e}", True
 
-        # Step 1: Verify hash integrity — content must match the declared hashes
-        computed_inv_hash = hash_with_prefix(task.invocation)
-        computed_out_hash = hash_with_prefix(task.outcome)
-
-        if computed_inv_hash != proof_inv_hash:
-            return stored_proof, False, "Proof invocation hash mismatch (proof is invalid)"
-
-        if computed_out_hash != proof_out_hash:
-            return stored_proof, False, "Proof outcome hash mismatch (proof is invalid)"
-
-        # Step 2: Verify against ATP Exchange — hashes must match the committed sketch
         try:
-            commit = await self.get_commit_by_system_and_task(system_id, proof_task_id)
-            exchange_inv_hash = commit.proof_sketch.cryptography.invocation_hash
-            exchange_out_hash = commit.proof_sketch.cryptography.outcome_hash
-
-            if exchange_inv_hash != proof_inv_hash:
-                return stored_proof, False, "Invocation hash doesn't match ATP Exchange"
-
-            if exchange_out_hash != proof_out_hash:
-                return stored_proof, False, "Outcome hash doesn't match ATP Exchange"
-
-            # Spec §9.2 steps 5–6 (skipped for legacy sketches without the hash).
-            exchange_deps_hash = getattr(commit.proof_sketch.cryptography, "dependencies_hash", None)
-            if exchange_deps_hash is not None:
-                try:
-                    proof_deps_hash = compute_dependencies_hash(stored_proof.proof_data.dependencies)
-                except ValueError as e:
-                    return stored_proof, False, f"Invalid dependency entry in proof: {e}"
-                if proof_deps_hash != exchange_deps_hash:
-                    return stored_proof, False, "Dependencies hash doesn't match ATP Exchange"
-
+            commit = await self.get_commit_by_system_and_task(system_id, task_id)
         except Exception as e:
-            logger.error(f"Exchange verification exception: {e}", exc_info=True)
-            return stored_proof, False, f"Failed to verify with ATP Exchange: {e}"
+            logger.error(f"Exchange verification exception: {e}")
+            return False, f"Failed to verify with ATP Exchange: {e}", False
 
-        # Step 3: Check commit status — should always be "confirmed"
+        ok, message = compare_with_sketch(proof, commit.proof_sketch)
+        if not ok:
+            return False, message, True
+
         status = commit.status.value
         if status == "confirmed":
-            return stored_proof, True, "✅ Verified and confirmed"
-        else:
-            return stored_proof, False, f"Commit in unexpected state: {status}"
+            return True, "✅ Verified and confirmed", True
+        return False, f"Commit in unexpected state: {status}", False
 
     async def get_exchange_public_key(self) -> str:
         """

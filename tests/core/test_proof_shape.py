@@ -15,12 +15,15 @@ from atp.core.models import (
     Cryptography,
     Dependency,
     DependencyEvaluation,
-    ProofData,
-    ProofDataTask,
     ProofSketch,
-    StoredProof,
 )
-from atp.core.proof import build_invocation, build_outcome, is_valid_task_id, new_task_id
+from atp.core.proof import (
+    build_invocation,
+    build_outcome,
+    build_proof,
+    is_valid_task_id,
+    new_task_id,
+)
 
 TASK_ID = "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a"
 DEP_TASK_ID = "0b6d2e91-4c8f-4c1a-9e57-3f2a8d1b7c44"
@@ -156,30 +159,76 @@ class TestProofSketchSerialization:
         assert sketch.model_dump(mode="json")["dependencies"] == []
 
 
-class TestStoredProofSerialization:
-    def test_stored_proof_timestamps_and_dependencies(self):
-        now = datetime(2026, 2, 7, 10, 30, 5, 900000, tzinfo=UTC)
-        stored = StoredProof(
-            proof_data=ProofData(
-                task=ProofDataTask(
-                    system_uri="https://exchange.example.com/systems/a1b2b3",
-                    task_id=TASK_ID,
-                    invocation={},
-                    invocation_hash="sha256:" + "a" * 64,
-                    outcome={},
-                    outcome_hash="sha256:" + "b" * 64,
-                    timestamp=datetime(2026, 2, 7, 10, 30, 0, 123000, tzinfo=UTC),
-                ),
-                dependencies=[_request_context_dependency()],
-            ),
-            created_at=now,
-            expires_at=now + timedelta(days=90),
+class TestProofSerialization:
+    def test_full_proof_shape(self):
+        created = datetime(2026, 2, 7, 10, 30, 5, 900000, tzinfo=UTC)
+        proof = build_proof(
+            system_uri="https://exchange.example.com/systems/a1b2b3",
+            task_id=TASK_ID,
+            invocation=build_invocation("q"),
+            outcome=build_outcome("a"),
+            classification=DEFAULT_CLASSIFICATION,
+            dependencies=[_request_context_dependency()],
+            timestamp=datetime(2026, 2, 7, 10, 30, 0, 123000, tzinfo=UTC),
+            created_at=created,
+            ttl_seconds=90 * 86400,
         )
-        data = stored.model_dump(mode="json")
-        assert data["created_at"] == "2026-02-07T10:30:05.9Z"
-        assert data["expires_at"] == "2026-05-08T10:30:05.9Z"
-        assert data["proof_data"]["task"]["timestamp"] == "2026-02-07T10:30:00.123Z"
-        assert data["proof_data"]["dependencies"] == [EXPECTED_ENTRY]
+        data = proof.model_dump(mode="json")
+        assert list(data) == [
+            "atp_metadata",
+            "invocation",
+            "outcome",
+            "dependencies",
+            "cryptography",
+            "timestamp",
+            "storage",
+        ]
+        assert data["timestamp"] == "2026-02-07T10:30:00.123Z"
+        assert data["storage"] == {
+            "created_at": "2026-02-07T10:30:05.9Z",
+            "ttl_days": 90,
+            "expires_at": "2026-05-08T10:30:05.9Z",
+        }
+        assert data["dependencies"] == [EXPECTED_ENTRY]
+        assert data["cryptography"]["dependencies_hash"] == VECTOR_DEPS_HASH
+
+    def test_sketch_is_the_proof_without_content(self):
+        proof = build_proof(
+            system_uri="https://exchange.example.com/systems/a1b2b3",
+            task_id=TASK_ID,
+            invocation=build_invocation("q"),
+            outcome=build_outcome("a"),
+            ttl_seconds=3600,
+        )
+        sketch = proof.to_sketch().model_dump(mode="json")
+        full = proof.model_dump(mode="json")
+        assert set(sketch) == {"atp_metadata", "dependencies", "cryptography", "timestamp"}
+        for key in sketch:
+            assert sketch[key] == full[key]
+
+    def test_extra_members_are_recorded_and_hashed(self):
+        outcome = build_outcome("a")
+        outcome["result"]["artifacts"] = {"chart": "c1"}
+        proof = build_proof(
+            system_uri="https://x/systems/s",
+            task_id=TASK_ID,
+            invocation=build_invocation("q", source="schedule", method="scheduled"),
+            outcome=outcome,
+            ttl_seconds=3600,
+        )
+        data = proof.model_dump(mode="json")
+        assert data["outcome"]["result"]["artifacts"] == {"chart": "c1"}
+        assert data["cryptography"]["outcome_hash"] == hash_with_prefix(data["outcome"])
+
+    def test_build_proof_requires_uuid4(self):
+        with pytest.raises(ValueError, match="version 4 UUID"):
+            build_proof(
+                system_uri="https://x/systems/s",
+                task_id="task_456",
+                invocation={},
+                outcome={},
+                ttl_seconds=60,
+            )
 
 
 class TestInvocationOutcomeShape:

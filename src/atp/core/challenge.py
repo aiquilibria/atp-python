@@ -39,7 +39,7 @@ from atp.core.exceptions import (
     ATPQueryError,
     ATPStorageError,
 )
-from atp.core.models import StoredProof, System
+from atp.core.models import Proof, System
 from atp.core.storage import ProofStore
 
 logger = logging.getLogger(__name__)
@@ -62,14 +62,9 @@ INTERNAL_ERROR = -32603
 ChallengePolicy = Callable[[System, dict[str, Any]], bool | Awaitable[bool]]
 
 
-def challenge_result(stored_proof: StoredProof) -> dict[str, Any]:
-    """
-    Return the authorized challenge result for a stored proof (spec §12.2).
-
-    The result is the full proof record — ``proof_data``, ``created_at``, and
-    ``expires_at`` — without SDK-internal bookkeeping such as ``trust_level``.
-    """
-    return stored_proof.model_dump(mode="json", exclude={"proof_data": {"task": {"trust_level"}}})
+def challenge_result(proof: Proof) -> dict[str, Any]:
+    """Return the authorized challenge result: the full Proof of spec §5.1 (§12.2)."""
+    return proof.model_dump(mode="json")
 
 
 def _error(request_id: Any, code: int, message: str, reason: str | None = None) -> dict[str, Any]:

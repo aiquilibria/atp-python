@@ -38,7 +38,6 @@ from atp.core.models import (
     ATPIdentity,
     ATPMetadata,
     ATPSystemIdentity,
-    ATPTrustLevel,
     Capability,
     Commit,
     CommitResponse,
@@ -49,22 +48,24 @@ from atp.core.models import (
     DependencyEvaluation,
     IntegrityAssessment,
     Ontology,
-    ProofData,
-    ProofDataTask,
+    Proof,
     ProofSketch,
+    ProofStorage,
     QualityAssessment,
-    StoredProof,
     System,
     SystemRegistration,
 )
 from atp.core.proof import (
+    TRIGGER_SOURCES,
     build_invocation,
     build_outcome,
+    build_proof,
     is_valid_task_id,
     new_task_id,
 )
 from atp.core.storage import InMemoryProofStore, ProofStore, SQLiteProofStore
 from atp.core.utils import ATPResponseWrapper, ATPTaskContext, atp_response, atp_task
+from atp.core.verification import verify_outcome, verify_proof
 
 __all__ = [
     # Client
@@ -108,10 +109,8 @@ __all__ = [
     # Models — full proof (stored locally for challenge-response)
     "ATPIdentity",
     "ATPSystemIdentity",
-    "ATPTrustLevel",
-    "ProofData",
-    "ProofDataTask",
-    "StoredProof",
+    "Proof",
+    "ProofStorage",
     # Models — assessments
     "AssessmentDimension",
     "AssessmentRecord",
@@ -131,8 +130,13 @@ __all__ = [
     "InMemoryProofStore",
     "SQLiteProofStore",
     # Proof content
+    "TRIGGER_SOURCES",
     "build_invocation",
     "build_outcome",
+    "build_proof",
+    # Verification
+    "verify_outcome",
+    "verify_proof",
     "is_valid_task_id",
     "new_task_id",
     # Utilities

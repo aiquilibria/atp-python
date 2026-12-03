@@ -75,19 +75,23 @@ class TestATPTaskContext:
             # Check proof was stored
             stored = await proof_store.get(task.atp_task_id)
             assert stored is not None
-            assert stored.proof_data.task.invocation["input"]["query"] == "test query"
-            assert stored.proof_data.task.outcome["result"]["response"] == "test response"
+            assert stored.invocation["input"]["query"] == "test query"
+            assert stored.outcome["result"]["response"] == "test response"
             # Spec v0.2.1 §5.1 shapes
-            assert stored.proof_data.task.invocation == {
+            assert stored.invocation == {
                 "method": "query",
                 "trigger": {"source": "user_api"},
                 "input": {"query": "test query"},
             }
-            assert stored.proof_data.task.outcome == {
+            assert stored.outcome == {
                 "result": {"response": "test response", "actions": []},
                 "status": "success",
                 "error": None,
             }
+            # The committed sketch is the Proof without its content (spec §5.2)
+            sketch = mock_commit.call_args.kwargs["proof_sketch"]
+            assert sketch.model_dump(mode="json") == stored.to_sketch().model_dump(mode="json")
+            assert task.proof is not None and task.outcome == stored.outcome
 
             # Check commit was attempted
             assert mock_commit.called

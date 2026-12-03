@@ -6,7 +6,7 @@ This enables consistent integration patterns across different agent frameworks.
 """
 
 from abc import ABC, abstractmethod
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 # Avoid circular imports
@@ -15,23 +15,14 @@ if TYPE_CHECKING:
 
 from atp.core import (
     ATPClient,
-    ATPMetadata,
-    ATPTrustLevel,
     Capability,
-    Cryptography,
     InMemoryProofStore,
-    ProofData,
-    ProofDataTask,
-    ProofSketch,
-    StoredProof,
     SystemRegistration,
-    hash_with_prefix,
 )
 from atp.core.challenge import ChallengeHandler, ChallengePolicy, challenge_result
 from atp.core.exceptions import ATPProofNotFoundError
-from atp.core.hashing import compute_dependencies_hash
-from atp.core.models import DEFAULT_CLASSIFICATION, SPEC_URI, SPEC_VERSION
-from atp.core.proof import build_invocation, build_outcome, require_valid_task_id
+from atp.core.models import DEFAULT_CLASSIFICATION
+from atp.core.proof import build_invocation, build_outcome, build_proof, require_valid_task_id
 
 
 class FrameworkAdapter(ABC):
@@ -74,44 +65,30 @@ class FrameworkAdapter(ABC):
                 return registration
 
             async def on_task_complete(self, task_id, query, response):
-                # Build proof sketch (hashes only — never send content to Exchange)
-                invocation = build_invocation(query)   # atp.core.proof
-                outcome = build_outcome(response)
-                proof_sketch = ProofSketch(
-                    atp_metadata=ATPMetadata(...),
-                    cryptography=Cryptography(
-                        invocation_hash=hash_with_prefix(invocation),
-                        outcome_hash=hash_with_prefix(outcome),
-                    ),
-                    timestamp=datetime.now(UTC),
+                # Full Proof (spec §5.1) — atp.core.proof builders
+                proof = build_proof(
+                    system_uri=...,
+                    task_id=task_id,
+                    invocation=build_invocation(query),
+                    outcome=build_outcome(response),
+                    ttl_seconds=self.config.proof_ttl_seconds,
                 )
 
-                # Store full proof locally for challenge-response
-                proof_data = ProofData(
-                    task=ProofDataTask(
-                        system_uri=...,
-                        task_id=task_id,
-                        invocation=invocation,
-                        invocation_hash=proof_sketch.cryptography.invocation_hash,
-                        outcome=outcome,
-                        outcome_hash=proof_sketch.cryptography.outcome_hash,
-                        timestamp=proof_sketch.timestamp,
-                    )
-                )
-                await self.proof_store.save(StoredProof(..., proof_data=proof_data))
+                # Store the full proof locally for challenge-response
+                await self.proof_store.save(proof)
 
-                # Commit proof sketch to exchange
+                # Commit only the Proof Sketch (hashes) to the Exchange
                 await self.client.create_commit(
                     system_id=self.system_id,
                     task_id=task_id,
-                    proof_sketch=proof_sketch,
+                    proof_sketch=proof.to_sketch(),
                 )
 
             async def on_challenge(self, task_id):
-                stored_proof = await self.proof_store.get(task_id)
-                if not stored_proof:
+                proof = await self.proof_store.get(task_id)
+                if not proof:
                     raise ProofNotFoundError(f"No proof for task {task_id}")
-                return challenge_result(stored_proof)
+                return challenge_result(proof)
 
     To serve the JSON-RPC ``atp.challenge`` endpoint itself (challenger validation
     against the Exchange and the spec §12.2 error codes), use
@@ -137,9 +114,9 @@ class FrameworkAdapter(ABC):
         Framework adapters should:
         1. Build the invocation dict from query/task input (``build_invocation``)
         2. Build the outcome dict from response/task output (``build_outcome``)
-        3. Create a ProofSketch using hash_with_prefix() for both hashes
-        4. Store the full ProofData locally (with content, for challenge-response)
-        5. Commit the ProofSketch (hashes only) to the Exchange
+        3. Assemble the full Proof with ``build_proof()`` (computes the hashes)
+        4. Store the Proof locally (with content, for challenge-response)
+        5. Commit ``proof.to_sketch()`` (hashes only) to the Exchange
         """
         pass
 
@@ -296,68 +273,30 @@ class MinimalAdapter(FrameworkAdapter):
         exchange_url = self.config.exchange_url or "http://localhost:8080"
         system_uri = self._system_uri or f"{exchange_url}/systems/{self.system_id}"
 
-        # --- Build canonical invocation and outcome dicts ---
-        invocation = build_invocation(query)
         outcome = build_outcome(response)
         if artifacts is not None:
+            # An extra member, recorded and hashed with the outcome (spec §5.1).
             outcome["result"]["artifacts"] = artifacts
 
-        # --- Compute hashes (sha256: prefix required by v0.2.0) ---
-        invocation_hash = hash_with_prefix(invocation)
-        outcome_hash = hash_with_prefix(outcome)
-        dependencies_hash = compute_dependencies_hash([])
-
-        resolved_classification = classification or DEFAULT_CLASSIFICATION
-        system_type = self.client._system_types.get(self.system_id, "agent")
-
-        # --- Build proof sketch (committed to Exchange — no content) ---
-        proof_sketch = ProofSketch(
-            atp_metadata=ATPMetadata(
-                spec_version=SPEC_VERSION,
-                spec_uri=SPEC_URI,
-                system_uri=system_uri,
-                system_type=system_type,
-                task_id=task_id,
-                classification=resolved_classification,
-            ),
-            cryptography=Cryptography(
-                algorithm="SHA-256",
-                invocation_hash=invocation_hash,
-                outcome_hash=outcome_hash,
-                dependencies_hash=dependencies_hash,
-            ),
+        proof = build_proof(
+            system_uri=system_uri,
+            system_type=self.client._system_types.get(self.system_id, "agent"),
+            task_id=task_id,
+            invocation=build_invocation(query),
+            outcome=outcome,
+            classification=classification or DEFAULT_CLASSIFICATION,
             timestamp=now,
-        )
-
-        # --- Build full proof data (stored locally for challenge-response) ---
-        proof_data = ProofData(
-            task=ProofDataTask(
-                system_uri=system_uri,
-                system_type=system_type,
-                task_id=task_id,
-                invocation=invocation,
-                invocation_hash=invocation_hash,
-                outcome=outcome,
-                outcome_hash=outcome_hash,
-                timestamp=now,
-                trust_level=ATPTrustLevel.UNVERIFIED,
-            ),
-        )
-
-        stored_proof = StoredProof(
-            proof_data=proof_data,
-            created_at=now,
-            expires_at=now + timedelta(seconds=self.config.proof_ttl_seconds),
+            ttl_seconds=self.config.proof_ttl_seconds,
         )
 
         # Store locally (full proof with content)
-        await self.proof_store.save(stored_proof)
+        await self.proof_store.save(proof)
 
         # Commit proof sketch to exchange (hashes only)
         commit = await self.client.create_commit(
             system_id=self.system_id,
             task_id=task_id,
-            proof_sketch=proof_sketch,
+            proof_sketch=proof.to_sketch(),
         )
 
         return {
@@ -373,12 +312,12 @@ class MinimalAdapter(FrameworkAdapter):
         Performs no challenger validation; serve the endpoint with
         ``handle_challenge`` instead.
         """
-        stored_proof = await self.proof_store.get(task_id)
+        proof = await self.proof_store.get(task_id)
 
-        if not stored_proof:
+        if not proof:
             raise ATPProofNotFoundError(f"No proof found for task {task_id}")
 
-        return challenge_result(stored_proof)
+        return challenge_result(proof)
 
     async def handle_challenge(self, request: Any) -> dict[str, Any] | None:
         """

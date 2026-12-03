@@ -108,9 +108,10 @@ See [`examples`](https://github.com/aiquilibria/atp-examples) for a complete Fas
 | Module | Purpose |
 |--------|---------|
 | `atp.core.client` | `ATPClient` — registration, commits, challenges, verification, assessments |
-| `atp.core.models` | `ProofSketch`, `ProofData`, `Dependency`, `AssessmentRecord`, … (spec §5, §9) |
+| `atp.core.models` | `Proof`, `ProofSketch`, `Dependency`, `AssessmentRecord`, … (spec §5, §9) |
 | `atp.core.hashing` | RFC 8785 canonical JSON, canonical timestamps, SHA-256 hashing (spec §5.3, §5.5) |
-| `atp.core.proof` | Invocation / outcome builders and version 4 task ids (spec §5.1, §10) |
+| `atp.core.proof` | `build_proof`, invocation / outcome builders, version 4 task ids (spec §5.1, §10) |
+| `atp.core.verification` | Integrity checks that hash received objects as received (spec §5.1, §9.2) |
 | `atp.core.challenge` | `ChallengeHandler` — target side of `atp.challenge` (spec §12.2) |
 | `atp.core.countersignature` | Exchange commit countersignature verification (spec §11.4) |
 | `atp.core.storage` | `SQLiteProofStore` / `InMemoryProofStore` with TTL retention |

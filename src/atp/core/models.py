@@ -41,21 +41,6 @@ class CommitStatus(StrEnum):
     FAILED = "failed"
 
 
-class ATPTrustLevel(StrEnum):
-    """
-    Trust level used in challenge-response verification.
-
-    Not part of v0.2 proof sketches (those use the Assessment system), and never
-    sent in a challenge response (spec §12.2). Used internally when an agent
-    verifies a challenged proof.
-    """
-
-    TRUSTED = "Trusted"  # Not yet verified
-    VERIFIED = "Verified"  # Verified against ATP exchange
-    UNTRUSTED = "Untrusted"  # Verification failed (tampering detected)
-    UNVERIFIED = "Unverified"  # Placeholder before Phase 5 Assessment
-
-
 # ---------------------------------------------------------------------------
 # ATP v0.2.0 Proof Sketch Types (committed to Exchange)
 # ---------------------------------------------------------------------------
@@ -422,6 +407,8 @@ class System(BaseModel):
         capabilities: Declared capabilities (ATP v0.2.0)
         extensions: Protocol extensions (e.g., Sigstore credentials)
         created_at: Registration timestamp
+        url: Registered challenge endpoint, if any
+        proof_ttl_seconds: Registered proof retention window, if declared
     """
 
     system_id: str
@@ -430,6 +417,8 @@ class System(BaseModel):
     capabilities: list[Capability] = Field(default_factory=list)
     extensions: dict[str, Any] = Field(default_factory=dict)
     created_at: CanonicalDatetime
+    url: str | None = None
+    proof_ttl_seconds: int | None = None
 
     @classmethod
     def from_api_response(cls, data: dict[str, Any]) -> "System":
@@ -445,6 +434,8 @@ class System(BaseModel):
             capabilities=[Capability.model_validate(c) for c in data.get("capabilities", [])],
             extensions=data.get("extensions") or data.get("identity_ext") or {},
             created_at=datetime.fromisoformat(data["created_at"]),
+            url=data.get("url"),
+            proof_ttl_seconds=data.get("proof_ttl_seconds"),
         )
 
 
@@ -472,70 +463,64 @@ class ATPIdentity(BaseModel):
 ATPSystemIdentity = ATPIdentity
 
 
-class ProofDataTask(BaseModel):
-    """
-    Full task data with content for challenge-response (agent stores locally).
+class ProofStorage(BaseModel):
+    """Local retention metadata of a full Proof (spec §5.1 ``storage``)."""
 
-    This is the content-bearing version of ATPMetadata + Cryptography.
-    Agents store this locally and return it in response to atp.challenge.
+    created_at: CanonicalDatetime
+    ttl_days: int
+    expires_at: CanonicalDatetime
+
+
+class Proof(BaseModel):
+    """
+    Full Proof — the complete record of a Task execution (spec v0.2.1 §5.1).
+
+    Kept locally by the executing system and returned, as is, as the result of an
+    authorized ``atp.challenge`` (§12.2). Never sent to the Exchange, which
+    receives only the Proof Sketch (``to_sketch()``).
+
+    ``invocation`` and ``outcome`` are the records the system declares; the
+    hashes in ``cryptography`` cover them exactly as recorded, every member
+    included (§5.1). ``dependencies`` serialize with the closed §8.4 members.
 
     Attributes:
-        system_uri: Full system URI
-        system_type: System type
-        task_id: Task identifier
-        invocation: Full invocation content (method, trigger, input)
-        invocation_hash: sha256: prefixed hash of canonical invocation JSON
-        outcome: Full outcome content (response, status, actions)
-        outcome_hash: sha256: prefixed hash of canonical outcome JSON
-        timestamp: Task completion timestamp
-        trust_level: Internal trust level after verification (local bookkeeping;
-            excluded from challenge responses, spec §12.2)
+        atp_metadata: Identity, task_id, and classification
+        invocation: Recorded invocation (``method``, ``trigger.source``, ``input``, …)
+        outcome: Recorded outcome (``result``, ``status``, ``error``, …)
+        dependencies: Declared dependencies
+        cryptography: The three hashes
+        timestamp: When the task completed
+        storage: Local retention window
     """
 
-    system_uri: str
-    system_type: str = "agent"
-    task_id: str
+    atp_metadata: ATPMetadata
     invocation: dict[str, Any]
-    invocation_hash: str
     outcome: dict[str, Any]
-    outcome_hash: str
-    timestamp: CanonicalDatetime
-    trust_level: ATPTrustLevel = ATPTrustLevel.UNVERIFIED
-
-
-class ProofData(BaseModel):
-    """
-    Full proof with content for challenge-response (spec v0.2 §12.2).
-
-    Agents store this locally and return it when challenged.
-    The Exchange never receives or stores this — it stores only ProofSketches.
-
-    Attributes:
-        task: Full task data with invocation and outcome content
-        dependencies: Flat list of dependency references
-    """
-
-    task: ProofDataTask
     dependencies: list[Dependency] = Field(default_factory=list)
+    cryptography: Cryptography
+    timestamp: CanonicalDatetime
+    storage: ProofStorage
 
     @field_serializer("dependencies")
     def _dependencies(self, deps: list[Dependency]) -> list[dict[str, Any]]:
         return _serialize_proof_dependencies(deps)
 
+    @property
+    def task_id(self) -> str:
+        return self.atp_metadata.task_id
 
-class StoredProof(BaseModel):
-    """
-    Stored proof with TTL metadata for local proof management.
+    @property
+    def expires_at(self) -> datetime:
+        return self.storage.expires_at
 
-    Attributes:
-        proof_data: Full proof with content (stored by agent for challenge-response)
-        created_at: When the proof was stored
-        expires_at: When the proof should be deleted (based on TTL)
-    """
-
-    proof_data: ProofData
-    created_at: CanonicalDatetime
-    expires_at: CanonicalDatetime
+    def to_sketch(self) -> ProofSketch:
+        """Return the Proof Sketch committed to the Exchange (spec §5.2)."""
+        return ProofSketch(
+            atp_metadata=self.atp_metadata.model_copy(deep=True),
+            dependencies=[d.model_copy(deep=True) for d in self.dependencies],
+            cryptography=self.cryptography.model_copy(),
+            timestamp=self.timestamp,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -684,7 +669,7 @@ class ATPRequestMeta(BaseModel):
         # Recipient (@atp_agent pre-processing hook):
         #   1. Parses atp_metadata.dependencies from inbound request/message
         #   2. For each dep with challenge_url set: challenges + verifies proof
-        #   3. Appends verified ProofData to self._atp_dependencies
+        #   3. Appends a Dependency with the integrity evaluation to self._atp_dependencies
         #   4. Calls execute()/ainvoke() — domain logic sees no ATP calls
     """
 
