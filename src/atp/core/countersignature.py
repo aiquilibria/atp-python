@@ -1,5 +1,12 @@
 """
-ATP Commit Countersignature — spec v0.3 §11.4
+ATP commit signatures — spec v0.3 §11.4, §11.6
+
+**System commit signature (§11.6).** A commit request carries the committing
+system's signature over its ``proof_hash``: the UTF-8 encoding of
+``"atp-commit|" + proof_hash``, signed with a registered key and sent as
+``"system_signature": {"kid": "<DID>#<kid>", "alg": "ML-DSA-65", "sig": "<base64url>"}``.
+
+**Exchange countersignature (§11.4).**
 
 The Exchange countersigns every accepted commit. The signed message is the UTF-8
 encoding of::
@@ -21,9 +28,45 @@ from typing import Any
 
 from atp.core.exceptions import ATPKeyError
 from atp.core.identity import RegisteredKey
-from atp.core.keys import ML_DSA_65, b64url_decode
+from atp.core.keys import ML_DSA_65, SigningKey, b64url_decode, signature_object
 
 COUNTERSIGNATURE_ALGORITHM = ML_DSA_65
+COMMIT_SIGNATURE_PREFIX = "atp-commit|"
+
+
+def commit_signature_message(proof_hash: str) -> bytes:
+    """The message a system signs for its commit (spec §11.6)."""
+    return (COMMIT_SIGNATURE_PREFIX + proof_hash).encode("utf-8")
+
+
+def sign_commit(key: SigningKey, did: str, proof_hash: str) -> dict[str, str]:
+    """The ``system_signature`` of a commit request (spec §11.6); ``kid`` is a DID URL."""
+    return signature_object(key, commit_signature_message(proof_hash), kid=f"{did}#{key.kid}")
+
+
+def verify_commit_signature(
+    signature: Any, proof_hash: str, keys: list[RegisteredKey], at: datetime
+) -> bool:
+    """
+    True when ``signature`` is a valid ``system_signature`` over ``proof_hash`` by the
+    key its ``kid`` names among ``keys`` (the system's key history), valid at ``at``
+    (the Exchange's receipt time, spec §11.6).
+    """
+    if not isinstance(signature, dict):
+        return False
+    alg, kid, sig = signature.get("alg"), signature.get("kid"), signature.get("sig")
+    if not isinstance(kid, str) or not isinstance(sig, str):
+        return False
+    kid = kid.rsplit("#", 1)[-1]
+    try:
+        sig_bytes = b64url_decode(sig)
+    except ATPKeyError:
+        return False
+    message = commit_signature_message(proof_hash)
+    return any(
+        k.kid == kid and k.alg == alg and k.valid_at(at) and k.key.verify(sig_bytes, message)
+        for k in keys
+    )
 
 
 def countersignature_message(

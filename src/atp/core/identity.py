@@ -27,7 +27,8 @@ from typing import Any, Protocol
 from urllib.parse import quote, unquote, urlsplit
 
 from atp.core.exceptions import ATPKeyError, ATPNotFoundError, ATPUnrecognizedExchangeError
-from atp.core.keys import VerifyingKey, b64url_decode
+from atp.core.hashing import canonical_json
+from atp.core.keys import SigningKey, VerifyingKey, b64url_decode, b64url_encode
 
 DID_WEB_PREFIX = "did:web:"
 
@@ -236,6 +237,62 @@ def keys_valid_at(
 
 
 # ---------------------------------------------------------------------------
+# Proof of possession (registration and key rotation)
+# ---------------------------------------------------------------------------
+
+
+def key_proof_message(request: dict[str, Any]) -> bytes:
+    """The message each key signs: the canonical JSON of ``request`` without ``key_proof``."""
+    body = {k: v for k, v in request.items() if k != "key_proof"}
+    return canonical_json(body).encode("utf-8")
+
+
+def sign_key_proof(request: dict[str, Any], keys: list[SigningKey]) -> list[dict[str, str]]:
+    """
+    The ``key_proof`` of a registration (spec §4.5) or key addition (§4.6): a
+    signature by each of ``keys`` over the canonical JSON (RFC 8785) of ``request``
+    without ``key_proof``, as ``[{"kid": …, "sig": <base64url>}]``.
+    """
+    message = key_proof_message(request)
+    return [{"kid": k.kid, "sig": b64url_encode(k.sign(message))} for k in keys]
+
+
+def verify_key_proof(request: dict[str, Any], keys: dict[str, VerifyingKey]) -> bool:
+    """
+    True when ``request["key_proof"]`` carries a valid signature by every key of
+    ``keys`` (``kid`` → key) over the request without ``key_proof``.
+    """
+    proofs = request.get("key_proof")
+    if not isinstance(proofs, list) or not keys:
+        return False
+    message = key_proof_message(request)
+    signed: set[str] = set()
+    for proof in proofs:
+        if not isinstance(proof, dict):
+            return False
+        kid, sig = proof.get("kid"), proof.get("sig")
+        key = keys.get(kid) if isinstance(kid, str) else None
+        if key is None or not isinstance(sig, str):
+            return False
+        try:
+            if not key.verify(b64url_decode(sig), message):
+                return False
+        except ATPKeyError:
+            return False
+        signed.add(kid)  # type: ignore[arg-type]
+    return signed == set(keys)
+
+
+def registration_keys(request: dict[str, Any]) -> dict[str, VerifyingKey]:
+    """The ``keys`` of a registration request, ``kid`` → key."""
+    entries = request.get("keys")
+    if not isinstance(entries, list) or not entries:
+        raise ATPKeyError("A registration MUST include keys (spec §4.5)")
+    parsed = [parse_key_entry(e) for e in entries]
+    return {k.kid: k.key for k in parsed}
+
+
+# ---------------------------------------------------------------------------
 # Resolution
 # ---------------------------------------------------------------------------
 
@@ -384,12 +441,16 @@ __all__ = [
     "build_did_document",
     "did_document_url",
     "did_from_system_uri",
+    "key_proof_message",
     "keys_valid_at",
     "parse_did_document",
     "parse_key_entry",
     "parse_key_list",
+    "registration_keys",
     "resolve_keys_valid_at",
     "same_principal",
+    "sign_key_proof",
     "split_did_url",
     "system_uri_from_did",
+    "verify_key_proof",
 ]

@@ -13,7 +13,7 @@ from uuid import UUID
 import httpx
 
 from atp.core.config import ATPConfig
-from atp.core.countersignature import verify_countersignature
+from atp.core.countersignature import sign_commit, verify_countersignature
 from atp.core.exceptions import (
     ATPAuthError,
     ATPChallengeError,
@@ -26,7 +26,13 @@ from atp.core.exceptions import (
     ATPVerificationError,
 )
 from atp.core.hashing import canonical_timestamp, compute_proof_hash
-from atp.core.identity import RegisteredKey, parse_key_list
+from atp.core.identity import (
+    RegisteredKey,
+    did_from_system_uri,
+    parse_key_list,
+    sign_key_proof,
+)
+from atp.core.keys import SigningKey
 from atp.core.models import (
     DEFAULT_CLASSIFICATION,
     AssessmentDimension,
@@ -104,6 +110,8 @@ class ATPClient:
         # from the client's exchange_url e.g. when behind a reverse proxy).
         self._system_uris: dict[str, str] = {}  # system_id -> system_uri
         self._system_types: dict[str, str] = {}  # system_id -> type ("agent"/"construct"/…)
+        # The registered signing key (spec §4.6); defaults to config.signing_key.
+        self._signing_key: SigningKey | None = config.signing_key
 
     async def __aenter__(self):
         """Async context manager entry."""
@@ -151,6 +159,40 @@ class ATPClient:
             self._client_loop = current_loop
         return self._http_client
 
+    @property
+    def signing_key(self) -> SigningKey | None:
+        """The system's registered signing key (spec §4.6)."""
+        return self._signing_key
+
+    @property
+    def system_id(self) -> str | None:
+        """The id of the (first) system registered through this client."""
+        return next(iter(self._registered_systems.values()), None)
+
+    @property
+    def system_uri(self) -> str | None:
+        """The System URI of the (first) system registered through this client."""
+        system_id = self.system_id
+        if system_id is None:
+            return None
+        return self._system_uris.get(system_id, f"{self.config.exchange_url}/systems/{system_id}")
+
+    @property
+    def did(self) -> str | None:
+        """The did:web DID of the (first) registered system (spec §4.6)."""
+        uri = self.system_uri
+        return did_from_system_uri(uri) if uri else None
+
+    def exchange_base_uri(self) -> str:
+        """
+        The base of the Exchange's System URIs (``{base}/systems/{id}``): taken from
+        a System URI the Exchange returned, else ``config.exchange_url``.
+        """
+        for uri in self._system_uris.values():
+            if "/systems/" in uri:
+                return uri.rsplit("/systems/", 1)[0]
+        return (self.config.exchange_url or "").rstrip("/")
+
     async def register_system(
         self,
         name: str,
@@ -159,6 +201,7 @@ class ATPClient:
         extensions: dict | None = None,
         url: str | None = None,
         proof_ttl_seconds: int | None = None,
+        keys: list[SigningKey] | None = None,
     ) -> SystemRegistration:
         """
         Register a system (agent or construct) with the ATP Exchange.
@@ -182,13 +225,19 @@ class ATPClient:
                 ``config.proof_ttl_seconds``. A system MUST retain each Proof at
                 least for the value it registers (spec §5.1), so a value above the
                 local retention is refused.
+            keys: The system's signing keys (spec §4.5, §4.6); defaults to
+                ``[config.signing_key]``. The request lists each public key in
+                ``keys`` and proves possession with a ``key_proof``: a signature by
+                each key over the canonical JSON of the request without
+                ``key_proof``. The first key signs commits and requests.
 
         Returns:
-            SystemRegistration with system_uri, url_verified, and metadata
+            SystemRegistration with system_uri, did, url_verified, and metadata
 
         Raises:
-            ATPRegistrationError: If registration fails, or the registered
-                retention exceeds the local retention (spec §5.1)
+            ATPRegistrationError: If registration fails, no signing key is
+                configured (spec §4.5), or the registered retention exceeds the
+                local retention (spec §5.1)
             ATPNetworkError: If network communication fails
             ATPAuthError: If API key authentication fails
 
@@ -229,6 +278,17 @@ class ATPClient:
                 "at least for the value it registers (spec §5.1)"
             )
 
+        # Spec §4.5: a registration MUST include keys and a key_proof.
+        signing_keys = list(keys) if keys else ([self._signing_key] if self._signing_key else [])
+        if not signing_keys:
+            raise ATPRegistrationError(
+                "A registration must include a signing key (spec §4.5): pass keys= or "
+                "configure ATPConfig(signing_key=SigningKey.generate())"
+            )
+        if len({k.kid for k in signing_keys}) != len(signing_keys):
+            raise ATPRegistrationError("Signing keys need distinct kids")
+        self._signing_key = signing_keys[0]
+
         # Check if already registered in this session
         if name in self._registered_systems:
             logger.info(
@@ -236,9 +296,13 @@ class ATPClient:
             )
             # Return cached registration (approximation since we don't cache full details)
             system_id = self._registered_systems[name]
+            system_uri = self._system_uris.get(
+                system_id, f"{self.config.exchange_url}/systems/{system_id}"
+            )
             return SystemRegistration(
-                system_uri=f"{self.config.exchange_url}/systems/{system_id}",
+                system_uri=system_uri,
                 system_id=system_id,
+                did=did_from_system_uri(system_uri),
                 registered_at=datetime.now(),  # Approximation
                 status="active",
                 capabilities_registered=len(capabilities) if capabilities else 0,
@@ -265,6 +329,8 @@ class ATPClient:
             payload["url"] = url
         if proof_ttl_seconds is not None:
             payload["proof_ttl_seconds"] = proof_ttl_seconds
+        payload["keys"] = [k.registration_entry() for k in signing_keys]
+        payload["key_proof"] = sign_key_proof(payload, signing_keys)
 
         try:
             logger.info(f"Registering system '{name}' as {system_type}...")
@@ -288,6 +354,7 @@ class ATPClient:
             registration = SystemRegistration(
                 system_uri=data["system_uri"],
                 system_id=data["system_id"],
+                did=data.get("did") or did_from_system_uri(data["system_uri"]),
                 registered_at=datetime.fromisoformat(data["registered_at"]),
                 status=data["status"],
                 capabilities_registered=data["capabilities_registered"],
@@ -331,6 +398,8 @@ class ATPClient:
         challenge-response.
 
         The client automatically:
+        0. Signs ``"atp-commit|" + proof_hash`` with the registered key and sends
+           it as ``system_signature`` (spec §11.6).
         1. Overwrites ``proof_sketch.atp_metadata.system_uri`` with the
            authoritative value ``{exchange_url}/systems/{system_id}`` so that
            the Exchange can validate the proof_hash.
@@ -395,11 +464,20 @@ class ATPClient:
             proof_sketch.timestamp,
         )
 
+        # Spec §11.6: the system signs "atp-commit|" + proof_hash with a registered key.
+        if self._signing_key is None:
+            raise ATPCommitError(
+                "A commit must carry the system's signature (spec §11.6); configure "
+                "ATPConfig(signing_key=...) with the key registered for this system"
+            )
         payload = {
             "system_id": system_id,
             "task_id": task_id,
             "proof": proof_sketch.model_dump(mode="json"),
             "proof_hash": proof_hash,
+            "system_signature": sign_commit(
+                self._signing_key, did_from_system_uri(system_uri), proof_hash
+            ),
         }
 
         try:
@@ -1175,6 +1253,103 @@ class ATPClient:
         if status == "confirmed":
             return True, "✅ Verified and confirmed", True
         return False, f"Commit in unexpected state: {status}", False
+
+    async def get_key_history(self, system_id: str) -> list[RegisteredKey]:
+        """
+        Get the key history of a system (spec §4.6, ``GET /systems/{id}/keys``):
+        every key it registered, with ``valid_from``, ``valid_until``, and
+        ``revoked_at`` times.
+
+        Raises:
+            ATPNotFoundError: If the system is not registered
+            ATPQueryError: If the query fails or a key is malformed
+            ATPNetworkError: If network communication fails
+        """
+        data = await self._get_json(f"/api/v1/systems/{system_id}/keys", f"System {system_id}")
+        try:
+            return parse_key_list(data)
+        except ValueError as e:
+            raise ATPQueryError(f"Invalid key history from backend: {e}")
+
+    async def get_did_document(self, system_id: str) -> dict[str, Any]:
+        """
+        Get the DID document of a system (spec §4.6, ``GET /systems/{id}/did.json``),
+        which lists the keys currently valid. Parse its keys with
+        ``atp.core.identity.parse_did_document``.
+        """
+        data = await self._get_json(f"/api/v1/systems/{system_id}/did.json", f"System {system_id}")
+        if not isinstance(data, dict):
+            raise ATPQueryError("Invalid DID document from backend")
+        return data
+
+    async def add_key(
+        self,
+        new_key: SigningKey,
+        *,
+        signed_by: SigningKey | None = None,
+        system_id: str | None = None,
+    ) -> dict[str, Any]:
+        """
+        Register an additional key (spec §4.6, ``POST /systems/{id}/keys``).
+
+        The request lists the new key as registration does (``keys``) and carries a
+        ``key_proof`` by the new key and by a currently valid key (``signed_by``,
+        default the current signing key), each over the canonical JSON of the
+        request without ``key_proof``. On success the new key becomes this client's
+        signing key.
+
+        Returns:
+            The Exchange's response body
+
+        Raises:
+            ATPRegistrationError: If no current key is available or the Exchange refuses
+            ATPNetworkError: If network communication fails
+            ATPAuthError: If API key authentication fails
+        """
+        system_id = system_id or self.system_id
+        current = signed_by or self._signing_key
+        if system_id is None or current is None:
+            raise ATPRegistrationError(
+                "Adding a key needs a registered system and a currently valid key"
+            )
+        if new_key.kid == current.kid:
+            raise ATPRegistrationError("The new key needs a kid of its own")
+        payload: dict[str, Any] = {"keys": [new_key.registration_entry()]}
+        payload["key_proof"] = sign_key_proof(payload, [new_key, current])
+        client = self._get_client()
+        try:
+            response = await client.post(f"/api/v1/systems/{system_id}/keys", json=payload)
+        except httpx.RequestError as e:
+            raise ATPNetworkError(f"Network error adding a key: {e}")
+        if response.status_code == 401:
+            raise ATPAuthError("Invalid API key")
+        if response.status_code not in (200, 201):
+            raise ATPRegistrationError(
+                f"Adding a key failed with status {response.status_code}: {response.text}"
+            )
+        self._signing_key = new_key
+        try:
+            data = response.json() if response.content else {}
+        except ValueError:
+            data = {}
+        return data if isinstance(data, dict) else {"keys": data}
+
+    async def _get_json(self, path: str, what: str) -> Any:
+        client = self._get_client()
+        try:
+            response = await client.get(path)
+        except httpx.RequestError as e:
+            raise ATPNetworkError(f"Network error querying {path}: {e}")
+        if response.status_code == 401:
+            raise ATPAuthError("Invalid API key")
+        if response.status_code == 404:
+            raise ATPNotFoundError(f"{what} not found")
+        if response.status_code != 200:
+            raise ATPQueryError(f"Query {path} failed with status {response.status_code}")
+        try:
+            return response.json()
+        except ValueError as e:
+            raise ATPQueryError(f"Invalid response from backend: {e}")
 
     async def get_exchange_keys(self) -> list[RegisteredKey]:
         """

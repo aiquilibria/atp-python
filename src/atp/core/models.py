@@ -251,6 +251,7 @@ class SystemRegistration(BaseModel):
     Attributes:
         system_uri: Full URI of the registered system
         system_id: Unique system identifier hash
+        did: The system's did:web DID (spec §4.6)
         registered_at: Registration timestamp
         status: Registration status (always "active" for new registrations)
         capabilities_registered: Count of capabilities declared
@@ -263,6 +264,7 @@ class SystemRegistration(BaseModel):
 
     system_uri: str
     system_id: str
+    did: str | None = None
     registered_at: CanonicalDatetime
     status: str
     capabilities_registered: int

@@ -4,12 +4,14 @@ ATP Configuration Management
 Handles configuration from environment variables and direct parameters.
 """
 
+import json
 import logging
 import os
 
 from dotenv import load_dotenv
 
-from atp.core.exceptions import ATPConfigError
+from atp.core.exceptions import ATPConfigError, ATPKeyError
+from atp.core.keys import SigningKey
 
 # Load environment variables from .env file if present
 load_dotenv()
@@ -32,6 +34,7 @@ class ATPConfig:
         proof_cleanup_interval: int | None = None,
         proof_storage_required: bool = True,
         proof_db_path: str | None = None,
+        signing_key: SigningKey | None = None,
     ):
         """
         Initialize ATP configuration.
@@ -49,6 +52,12 @@ class ATPConfig:
             proof_db_path: Filesystem path for the SQLite proof database used by
                 SQLiteProofStore. Defaults to ATP_PROOF_DB_PATH env var or
                 ~/.atp/proofs.db. The parent directory is created automatically.
+            signing_key: The system's registered signing key (spec §4.6), used for
+                registration ``key_proof``, system commit signatures, and signed
+                requests. Defaults to the private JOSE AKP JWK in the
+                ATP_SIGNING_KEY env var (``{"kty": "AKP", "alg": "ML-DSA-65",
+                "kid": …, "priv": …}``). Generate one with ``SigningKey.generate()``
+                and keep it: the private key never leaves the system's control.
         """
         # Load from environment variables if not provided
         self.api_key = api_key or os.getenv("ATP_API_KEY")
@@ -83,6 +92,8 @@ class ATPConfig:
             proof_db_path or os.getenv("ATP_PROOF_DB_PATH") or "~/.atp/proofs.db"
         )
 
+        self.signing_key = signing_key or _signing_key_from_env()
+
         # Validate required fields
         if not self.api_key:
             raise ATPConfigError(
@@ -97,3 +108,14 @@ class ATPConfig:
             )
 
         logger.info(f"ATP configured with exchange: {self.exchange_url}")
+
+
+def _signing_key_from_env() -> SigningKey | None:
+    """The signing key in ATP_SIGNING_KEY (a private JOSE AKP JWK), if set."""
+    raw = os.getenv("ATP_SIGNING_KEY")
+    if not raw:
+        return None
+    try:
+        return SigningKey.from_jwk(json.loads(raw))
+    except (ValueError, ATPKeyError) as e:
+        raise ATPConfigError(f"ATP_SIGNING_KEY is not a private JOSE AKP JWK: {e}") from e
