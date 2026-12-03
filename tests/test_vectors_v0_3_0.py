@@ -67,10 +67,23 @@ def test_key_from_seed_and_jwk(name):
 def test_registration_key_proof():
     reg = VECTORS["registration"]
     request = {**reg["request_without_key_proof"], "key_proof": reg["key_proof"]}
-    assert key_proof_message(request).decode() == reg["canonical"]
+    assert key_proof_message(request).decode() == reg["message"]
+    assert reg["message"] == "atp-key-proof|" + reg["canonical"]
     assert verify_key_proof(request, registration_keys(request))
     tampered = {**request, "url": "https://elsewhere.example.com"}
     assert not verify_key_proof(tampered, registration_keys(request))
+
+
+def test_key_change_key_proof():
+    change = VECTORS["key_change"]
+    request = {**change["request_without_key_proof"], "key_proof": change["key_proof"]}
+    assert key_proof_message(request).decode() == change["message"]
+    keys = {
+        "k1": VerifyingKey.from_jwk(KEYS["agent"]["jwk"]),
+        "k2": VerifyingKey.from_jwk(change["new_key"]["jwk"]),
+    }
+    assert verify_key_proof(request, keys)
+    assert not verify_key_proof({**request, "retire": []}, keys)
 
 
 def test_system_commit_signature():
