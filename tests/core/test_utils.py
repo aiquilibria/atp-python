@@ -131,7 +131,9 @@ class TestATPTaskContext:
     async def test_explicit_error_with_partial_result(self, atp_client, proof_store):
         with patch.object(atp_client, "create_commit", new=AsyncMock()) as mock_commit:
             async with atp_task(atp_client, proof_store, "test query") as task:
-                task.set_error("upstream_timeout", "Lab analyzer timed out", {"response": "partial"})
+                task.set_error(
+                    "upstream_timeout", "Lab analyzer timed out", {"response": "partial"}
+                )
             assert mock_commit.called
             assert task.outcome == {
                 "status": "error",

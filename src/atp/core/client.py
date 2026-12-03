@@ -675,8 +675,7 @@ class ATPClient:
         """
         if not isinstance(outcome, dict):
             raise TypeError(
-                "verify_response needs the recorded outcome object (spec §7.3), "
-                "not response text"
+                "verify_response needs the recorded outcome object (spec §7.3), not response text"
             )
         try:
             commit = await self.get_commit(commit_id)
@@ -912,7 +911,9 @@ class ATPClient:
                 # Auto-report a definite integrity verdict — fire-and-forget.
                 # A failure to report does NOT cause challenge() to raise.
                 if definite:
-                    assessed_system_id = proof.atp_metadata.system_uri.rstrip("/").rsplit("/", 1)[-1]
+                    assessed_system_id = proof.atp_metadata.system_uri.rstrip("/").rsplit("/", 1)[
+                        -1
+                    ]
                     try:
                         await self.report_assessment(
                             assessed_system_id=assessed_system_id,
@@ -977,9 +978,7 @@ class ATPClient:
             return None
         if system.proof_ttl_seconds is None:
             return None
-        retention_ends = commit.proof_sketch.timestamp + timedelta(
-            seconds=system.proof_ttl_seconds
-        )
+        retention_ends = commit.proof_sketch.timestamp + timedelta(seconds=system.proof_ttl_seconds)
         return datetime.now(UTC) < retention_ends
 
     async def report_assessment(

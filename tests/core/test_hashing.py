@@ -196,8 +196,12 @@ class TestComputeDependenciesHash:
             task_id="550e8400-e29b-41d4-a716-446655440000",
         )
         expected_json = json.dumps(
-            [{"system_uri": "https://exchange.example.com/systems/sys_abc",
-              "task_id": "550e8400-e29b-41d4-a716-446655440000"}],
+            [
+                {
+                    "system_uri": "https://exchange.example.com/systems/sys_abc",
+                    "task_id": "550e8400-e29b-41d4-a716-446655440000",
+                }
+            ],
             separators=(",", ":"),
         )
         expected = "sha256:" + hashlib.sha256(expected_json.encode()).hexdigest()
@@ -245,9 +249,7 @@ class TestComputeDependenciesHash:
     def test_accepts_dict_form(self):
         """compute_dependencies_hash also accepts plain dicts (useful for testing)."""
         dep_dict = {"system_uri": "https://exchange.example.com/systems/sys_x", "task_id": "t1"}
-        dep_obj = Dependency(
-            system_uri="https://exchange.example.com/systems/sys_x", task_id="t1"
-        )
+        dep_obj = Dependency(system_uri="https://exchange.example.com/systems/sys_x", task_id="t1")
         assert compute_dependencies_hash([dep_dict]) == compute_dependencies_hash([dep_obj])
 
     def test_multiple_deps_order_matters(self):
@@ -358,7 +360,6 @@ class TestComputeProofHash:
         assert isinstance(result, str)
         assert len(result) == 64
 
-
     def test_proof_sketch_form_uses_cryptography_dependencies_hash(self):
         """ProofSketch convenience form reads dependencies_hash from cryptography."""
         from atp.core.models import (
@@ -414,4 +415,3 @@ class TestComputeProofHash:
                     missing,
                     ts,
                 )
-

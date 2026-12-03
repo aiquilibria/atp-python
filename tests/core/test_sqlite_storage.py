@@ -139,7 +139,9 @@ async def test_proof_overwrite(proof_store):
 async def test_persistence_across_instances(config, tmp_path):
     db_path = str(tmp_path / "persist.db")
     store1 = SQLiteProofStore(config, db_path=db_path)
-    await store1.save(make_proof(task_id="persist", response="hello", expires_in=timedelta(hours=1)))
+    await store1.save(
+        make_proof(task_id="persist", response="hello", expires_in=timedelta(hours=1))
+    )
     await store1.stop()
 
     store2 = SQLiteProofStore(config, db_path=db_path)
@@ -241,7 +243,10 @@ async def test_sdk_0_2_0_record_is_returned_as_recorded(proof_store, db_path):
     }
     assert "classification" not in record["atp_metadata"]
     assert record["timestamp"] == task["timestamp"]
-    assert record["storage"] == {"created_at": legacy["created_at"], "expires_at": legacy["expires_at"]}
+    assert record["storage"] == {
+        "created_at": legacy["created_at"],
+        "expires_at": legacy["expires_at"],
+    }
 
     # The parsed view loads too.
     proof = await proof_store.get(LEGACY_TASK)
@@ -293,7 +298,10 @@ async def test_sdk_0_2_0_record_verifies_against_its_original_hashes(config, pro
             "method": "atp.challenge",
             "params": {
                 "task_id": LEGACY_TASK,
-                "challenger": {"system_id": "c9", "atp_exchange_url": "https://exchange.example.com"},
+                "challenger": {
+                    "system_id": "c9",
+                    "atp_exchange_url": "https://exchange.example.com",
+                },
             },
             "id": 1,
         }

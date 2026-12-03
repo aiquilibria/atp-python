@@ -250,9 +250,7 @@ async def test_absent_proof_past_its_window_at_exchange_is_32002(store, exchange
 
 
 async def test_absent_proof_within_its_window_is_32001(store, exchange):
-    exchange.get_commit_by_system_and_task = AsyncMock(
-        return_value=_own_commit(datetime.now(UTC))
-    )
+    exchange.get_commit_by_system_and_task = AsyncMock(return_value=_own_commit(datetime.now(UTC)))
     handler = ChallengeHandler(store, exchange, system_id="a1b2b3")
     response = await handler.handle(_request(task_id=OTHER_TASK))
     assert response["error"]["code"] == -32001
@@ -322,7 +320,10 @@ async def test_minimal_adapter_commits_failed_task(config):
     )
     try:
         result = await adapter.on_task_failed(TASK_ID, "q", "tool_error", "Calculator crashed")
-        expected = {"status": "error", "error": {"code": "tool_error", "message": "Calculator crashed"}}
+        expected = {
+            "status": "error",
+            "error": {"code": "tool_error", "message": "Calculator crashed"},
+        }
         assert result["outcome"] == expected
         record = await adapter.proof_store.get_record(TASK_ID)
         assert record["outcome"] == expected

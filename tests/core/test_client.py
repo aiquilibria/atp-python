@@ -130,9 +130,7 @@ class TestATPClientRegistration:
             mock_http_client.post = AsyncMock(return_value=mock_response)
             mock_get_client.return_value = mock_http_client
 
-            registration = await atp_client.register_system(
-                name="TestAgent", system_type="agent"
-            )
+            registration = await atp_client.register_system(name="TestAgent", system_type="agent")
 
             assert registration.system_uri == "http://test.example.com/systems/test-system-id"
             assert registration.system_id == "test-system-id"
@@ -154,7 +152,9 @@ class TestATPClientRegistration:
         }
         mock_http_client = AsyncMock()
         mock_http_client.post = AsyncMock(return_value=mock_response)
-        return patch.object(atp_client, "_get_client", return_value=mock_http_client), mock_http_client
+        return patch.object(
+            atp_client, "_get_client", return_value=mock_http_client
+        ), mock_http_client
 
     @pytest.mark.asyncio
     async def test_registers_local_retention_by_default(self, atp_client):
@@ -283,9 +283,7 @@ class TestATPClientRegistration:
     async def test_registration_network_error(self, atp_client):
         with patch.object(atp_client, "_get_client") as mock_get_client:
             mock_http_client = AsyncMock()
-            mock_http_client.post = AsyncMock(
-                side_effect=httpx.RequestError("Network error")
-            )
+            mock_http_client.post = AsyncMock(side_effect=httpx.RequestError("Network error"))
             mock_get_client.return_value = mock_http_client
 
             with pytest.raises(ATPNetworkError, match="Network error"):
@@ -399,8 +397,8 @@ class TestATPClientCommit:
             payload = mock_http_client.post.call_args[1]["json"]
             assert payload["system_id"] == "sys"
             assert payload["task_id"] == TASK_ID
-            assert "proof" in payload        # the serialized ProofSketch
-            assert "proof_hash" in payload   # the ephemeral proof hash
+            assert "proof" in payload  # the serialized ProofSketch
+            assert "proof_hash" in payload  # the ephemeral proof hash
             assert "atp_metadata" in payload["proof"]
             assert "cryptography" in payload["proof"]
             assert "timestamp" in payload["proof"]
@@ -431,7 +429,9 @@ class TestATPClientCommit:
     async def test_commit_rejects_task_id_mismatch(self, atp_client, proof_sketch):
         other = "0b6d2e91-4c8f-4c1a-9e57-3f2a8d1b7c44"
         with pytest.raises(ATPCommitError, match="does not equal"):
-            await atp_client.create_commit(system_id="sys", task_id=other, proof_sketch=proof_sketch)
+            await atp_client.create_commit(
+                system_id="sys", task_id=other, proof_sketch=proof_sketch
+            )
 
     @pytest.mark.asyncio
     async def test_commit_auth_error(self, atp_client, proof_sketch):
@@ -473,9 +473,7 @@ class TestATPClientCommit:
     async def test_commit_network_error(self, atp_client, proof_sketch):
         with patch.object(atp_client, "_get_client") as mock_get_client:
             mock_http_client = AsyncMock()
-            mock_http_client.post = AsyncMock(
-                side_effect=httpx.RequestError("Network error")
-            )
+            mock_http_client.post = AsyncMock(side_effect=httpx.RequestError("Network error"))
             mock_get_client.return_value = mock_http_client
 
             with pytest.raises(ATPNetworkError, match="Network error"):
@@ -554,9 +552,7 @@ class TestATPClientClassification:
             mock_http.post = AsyncMock(return_value=self._ok_response())
             mock_get_client.return_value = mock_http
 
-            await atp_client.create_commit(
-                system_id="sys-id", task_id=TASK_ID, proof_sketch=sketch
-            )
+            await atp_client.create_commit(system_id="sys-id", task_id=TASK_ID, proof_sketch=sketch)
 
         # After create_commit(), classification should be DEFAULT_CLASSIFICATION
         assert sketch.atp_metadata.classification is not None
@@ -584,14 +580,15 @@ class TestATPClientClassification:
             mock_http.post = AsyncMock(return_value=self._ok_response())
             mock_get_client.return_value = mock_http
 
-            await atp_client.create_commit(
-                system_id="sys-id", task_id=TASK_ID, proof_sketch=sketch
-            )
+            await atp_client.create_commit(system_id="sys-id", task_id=TASK_ID, proof_sketch=sketch)
 
         assert sketch.atp_metadata.classification is not None
         assert sketch.atp_metadata.classification == custom
         assert sketch.atp_metadata.classification.ontology.occupation == "29-1141.00"
-        assert "document-question-answering" in sketch.atp_metadata.classification.ontology.capabilities
+        assert (
+            "document-question-answering"
+            in sketch.atp_metadata.classification.ontology.capabilities
+        )
 
     @pytest.mark.asyncio
     async def test_classification_included_in_proof_payload(self, atp_client):
@@ -610,9 +607,7 @@ class TestATPClientClassification:
             mock_http.post = AsyncMock(return_value=self._ok_response())
             mock_get_client.return_value = mock_http
 
-            await atp_client.create_commit(
-                system_id="sys-id", task_id=TASK_ID, proof_sketch=sketch
-            )
+            await atp_client.create_commit(system_id="sys-id", task_id=TASK_ID, proof_sketch=sketch)
 
             payload = mock_http.post.call_args[1]["json"]
             classification_data = payload["proof"]["atp_metadata"]["classification"]
@@ -630,9 +625,7 @@ class TestATPClientClassification:
             mock_http.post = AsyncMock(return_value=self._ok_response())
             mock_get_client.return_value = mock_http
 
-            await atp_client.create_commit(
-                system_id="sys-id", task_id=TASK_ID, proof_sketch=sketch
-            )
+            await atp_client.create_commit(system_id="sys-id", task_id=TASK_ID, proof_sketch=sketch)
 
             payload = mock_http.post.call_args[1]["json"]
             classification_data = payload["proof"]["atp_metadata"]["classification"]

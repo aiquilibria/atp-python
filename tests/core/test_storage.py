@@ -113,7 +113,9 @@ async def test_concurrent_access(proof_store):
 
 @pytest.mark.asyncio
 async def test_ttl_configuration():
-    config = ATPConfig(api_key="test-key", exchange_url="http://localhost:8080", proof_ttl_seconds=3600)
+    config = ATPConfig(
+        api_key="test-key", exchange_url="http://localhost:8080", proof_ttl_seconds=3600
+    )
     store = InMemoryProofStore(config)
     now = datetime.now(UTC)
     proof = make_proof(expires_in=timedelta(seconds=3600), now=now)

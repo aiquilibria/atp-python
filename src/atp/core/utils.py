@@ -92,9 +92,7 @@ class ATPTaskContext:
         """Set the response for this task."""
         self.response = str(response) if not isinstance(response, str) else response
 
-    def set_error(
-        self, code: str, message: str, result: dict[str, Any] | None = None
-    ) -> None:
+    def set_error(self, code: str, message: str, result: dict[str, Any] | None = None) -> None:
         """
         Record this task as failed (spec §5.1): the outcome becomes
         ``{status: "error", error: {code, message}}`` (with ``result`` for partial
