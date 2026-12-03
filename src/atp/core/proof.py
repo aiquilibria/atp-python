@@ -22,6 +22,7 @@ from atp.core.models import (
     Proof,
     ProofStorage,
 )
+from atp.core.parts import validate_parts
 
 # Free string (spec §5.1); RECOMMENDED values are listed in TRIGGER_SOURCES.
 DEFAULT_TRIGGER_SOURCE = "user_api"
@@ -37,6 +38,7 @@ def build_invocation(
     authenticated: bool | None = None,
     context: dict[str, Any] | None = None,
     parameters: dict[str, Any] | None = None,
+    parts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """
     Build a Proof ``invocation`` object (spec §5.1, §5.4).
@@ -52,6 +54,8 @@ def build_invocation(
         authenticated: Whether the requester was authenticated.
         context: Input context, if any.
         parameters: Input parameters, if any.
+        parts: Content parts (spec §5.6), in order — see ``atp.core.parts``.
+            Validated; the order is recorded and hashed.
     """
     trigger: dict[str, Any] = {"source": source}
     if requester_system_uri is not None:
@@ -63,6 +67,9 @@ def build_invocation(
         task_input["context"] = context
     if parameters is not None:
         task_input["parameters"] = parameters
+    if parts is not None:
+        validate_parts(parts)
+        task_input["parts"] = list(parts)
     return {"method": method, "trigger": trigger, "input": task_input}
 
 
