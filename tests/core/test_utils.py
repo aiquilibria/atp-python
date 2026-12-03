@@ -76,7 +76,18 @@ class TestATPTaskContext:
             stored = await proof_store.get(task.atp_task_id)
             assert stored is not None
             assert stored.proof_data.task.invocation["input"]["query"] == "test query"
-            assert stored.proof_data.task.outcome["response"]["text"] == "test response"
+            assert stored.proof_data.task.outcome["result"]["response"] == "test response"
+            # Spec v0.2.1 §5.1 shapes
+            assert stored.proof_data.task.invocation == {
+                "method": "query",
+                "trigger": {"source": "user_api"},
+                "input": {"query": "test query"},
+            }
+            assert stored.proof_data.task.outcome == {
+                "result": {"response": "test response", "actions": []},
+                "status": "success",
+                "error": None,
+            }
 
             # Check commit was attempted
             assert mock_commit.called

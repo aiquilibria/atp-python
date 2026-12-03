@@ -6,7 +6,6 @@ and proof lifecycle management.
 """
 
 import logging
-import uuid
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
@@ -34,6 +33,7 @@ from atp.core.models import (
     ProofSketch,
     StoredProof,
 )
+from atp.core.proof import build_invocation, build_outcome, new_task_id
 from atp.core.storage import ProofStore
 
 logger = logging.getLogger(__name__)
@@ -77,7 +77,7 @@ class ATPTaskContext:
         self.proof_store = proof_store
         self.query = query
         self.config = config or client.config
-        self.atp_task_id = str(uuid.uuid4())
+        self.atp_task_id = new_task_id()
         self.response: str | None = None
         self._committed = False
         # ATP v0.2.0: task classification — defaults to question-answering when not set.
@@ -153,17 +153,8 @@ class ATPTaskContext:
         system_type = self.client._system_types.get(system_id, "agent")
 
         # Build canonical invocation / outcome dicts
-        invocation: dict[str, Any] = {
-            "method": "query",
-            "trigger": {"type": "user_message"},
-            "input": {"query": self.query},
-        }
-        outcome: dict[str, Any] = {
-            "response": {"text": self.response},
-            "status": "success",
-            "actions": [],
-            "error": None,
-        }
+        invocation = build_invocation(self.query)
+        outcome = build_outcome(self.response)
 
         invocation_hash = hash_with_prefix(invocation)
         outcome_hash = hash_with_prefix(outcome)

@@ -24,13 +24,12 @@ from atp.core.models import ATPTrustLevel, ProofData, ProofDataTask, StoredProof
 def _make_stored_proof(response_text: str = "4") -> StoredProof:
     inv = {
         "method": "query",
-        "trigger": {"type": "user_message"},
+        "trigger": {"source": "user_api"},
         "input": {"query": "What is 2+2?"},
     }
     out = {
-        "response": {"text": response_text},
+        "result": {"response": response_text, "actions": []},
         "status": "success",
-        "actions": [],
         "error": None,
     }
     task = ProofDataTask(
@@ -70,7 +69,7 @@ def _mock_commit(inv_hash: str, out_hash: str, status: str = "confirmed"):
 @pytest.mark.asyncio
 async def test_tampered_outcome_fails_before_any_network_call():
     proof = _make_stored_proof()
-    proof.proof_data.task.outcome["response"]["text"] = "5"  # tamper after commit
+    proof.proof_data.task.outcome["result"]["response"] = "5"  # tamper after commit
     client = _client()
     client.get_commit_by_system_and_task = AsyncMock(
         side_effect=AssertionError("local mismatch must short-circuit")

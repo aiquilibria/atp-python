@@ -1,10 +1,11 @@
 """Wire-shape tests for Proof and Proof Sketch serialization (spec v0.2.1 §5.1, §5.3, §8.4)."""
 
+import uuid
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
-from atp.core.hashing import compute_dependencies_hash, dependency_to_proof_entry
+from atp.core.hashing import compute_dependencies_hash, dependency_to_proof_entry, hash_with_prefix
 from atp.core.models import (
     DEFAULT_CLASSIFICATION,
     ONTOLOGY_URI,
@@ -19,6 +20,7 @@ from atp.core.models import (
     ProofSketch,
     StoredProof,
 )
+from atp.core.proof import build_invocation, build_outcome, is_valid_task_id, new_task_id
 
 TASK_ID = "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a"
 DEP_TASK_ID = "0b6d2e91-4c8f-4c1a-9e57-3f2a8d1b7c44"
@@ -178,3 +180,56 @@ class TestStoredProofSerialization:
         assert data["expires_at"] == "2026-05-08T10:30:05.9Z"
         assert data["proof_data"]["task"]["timestamp"] == "2026-02-07T10:30:00.123Z"
         assert data["proof_data"]["dependencies"] == [EXPECTED_ENTRY]
+
+
+class TestInvocationOutcomeShape:
+    # vectors_v0.2.1.json, canonical_json["invocation"] and ["outcome"]
+    INVOCATION_HASH = "sha256:e005c5534cb8a7938126f3f124c8a91392e7460b563477178ad4ea119731b38c"
+    OUTCOME_HASH = "sha256:16249332061032857f6bb41db8e63dd8d4318b911fb3dc514ee4708a6e8ca8e7"
+
+    def test_build_invocation_matches_vector(self):
+        invocation = build_invocation(
+            "Résumé of <patient> & labs?",
+            source="user_api",
+            requester_system_uri="https://exchange.example.com/systems/xyz",
+            authenticated=True,
+            context={},
+            parameters={"temperature": 0.7, "max_tokens": 512},
+        )
+        assert hash_with_prefix(invocation) == self.INVOCATION_HASH
+
+    def test_build_outcome_matches_vector(self):
+        outcome = build_outcome("Diagnosis: “stable”")
+        assert outcome == {
+            "result": {"response": "Diagnosis: “stable”", "actions": []},
+            "status": "success",
+            "error": None,
+        }
+        assert hash_with_prefix(outcome) == self.OUTCOME_HASH
+
+    def test_minimal_invocation(self):
+        assert build_invocation("What is 2+2?") == {
+            "method": "query",
+            "trigger": {"source": "user_api"},
+            "input": {"query": "What is 2+2?"},
+        }
+
+
+class TestTaskIds:
+    def test_new_task_id_is_uuid4(self):
+        tid = new_task_id()
+        assert is_valid_task_id(tid)
+        assert uuid.UUID(tid).version == 4
+
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            "task_456",
+            "",
+            "1F0E6C58-9F3A-4D2B-8C47-5A9E2D7B6C1A",  # not lowercase
+            "1f0e6c589f3a4d2b8c475a9e2d7b6c1a",  # not hyphenated
+            "1f0e6c58-9f3a-1d2b-8c47-5a9e2d7b6c1a",  # version 1
+        ],
+    )
+    def test_invalid_task_ids(self, bad):
+        assert not is_valid_task_id(bad)

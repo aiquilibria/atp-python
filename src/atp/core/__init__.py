@@ -56,6 +56,12 @@ from atp.core.models import (
     System,
     SystemRegistration,
 )
+from atp.core.proof import (
+    build_invocation,
+    build_outcome,
+    is_valid_task_id,
+    new_task_id,
+)
 from atp.core.storage import InMemoryProofStore, ProofStore, SQLiteProofStore
 from atp.core.utils import ATPResponseWrapper, ATPTaskContext, atp_response, atp_task
 
@@ -119,6 +125,11 @@ __all__ = [
     "ProofStore",
     "InMemoryProofStore",
     "SQLiteProofStore",
+    # Proof content
+    "build_invocation",
+    "build_outcome",
+    "is_valid_task_id",
+    "new_task_id",
     # Utilities
     "atp_task",
     "atp_response",

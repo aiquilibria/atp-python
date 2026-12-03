@@ -32,8 +32,8 @@ def _make_proof_data_task(
     """Build a v0.2.0 ProofDataTask from simple query/response strings."""
     from atp.core.hashing import hash_with_prefix
 
-    inv = {"method": "query", "trigger": {"type": "user_message"}, "input": {"query": query}}
-    out = {"response": {"text": response}, "status": "success", "actions": [], "error": None}
+    inv = {"method": "query", "trigger": {"source": "user_api"}, "input": {"query": query}}
+    out = {"result": {"response": response, "actions": []}, "status": "success", "error": None}
     return ProofDataTask(
         system_uri=system_uri,
         system_type=system_type,
@@ -81,7 +81,7 @@ async def test_save_and_get_proof(proof_store, sample_stored_proof):
     assert retrieved is not None
     assert retrieved.proof_data.task.task_id == task_id
     assert retrieved.proof_data.task.invocation["input"]["query"] == "What is 2+2?"
-    assert retrieved.proof_data.task.outcome["response"]["text"] == "4"
+    assert retrieved.proof_data.task.outcome["result"]["response"] == "4"
 
 
 @pytest.mark.asyncio
@@ -227,4 +227,4 @@ async def test_proof_overwrite(proof_store, sample_proof_data):
 
     retrieved = await proof_store.get(task_id)
     assert retrieved is not None
-    assert retrieved.proof_data.task.outcome["response"]["text"] == "second"
+    assert retrieved.proof_data.task.outcome["result"]["response"] == "second"

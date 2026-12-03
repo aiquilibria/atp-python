@@ -36,6 +36,7 @@ from atp.core.models import (
     System,
     SystemRegistration,
 )
+from atp.core.proof import build_outcome
 
 logger = logging.getLogger(__name__)
 
@@ -610,18 +611,19 @@ class ATPClient:
     async def verify_response(
         self,
         commit_id: str | UUID,
-        response_data: str,
+        response_data: str | dict[str, Any],
     ) -> bool:
         """
         Verify that a response matches its committed hash.
 
         Fetches the commit from the Exchange and compares the outcome hash of the
-        provided ``response_data`` against what was committed. The commit is always
+        provided response against what was committed. The commit is always
         already confirmed (Ed25519 exchange signature is synchronous).
 
         Args:
             commit_id: Commit identifier to verify
-            response_data: Response text to verify
+            response_data: The full outcome object (spec §5.1), or the response
+                text of a successful task, which is wrapped with ``build_outcome``
 
         Returns:
             True if response hash matches commit, False otherwise
@@ -635,8 +637,10 @@ class ATPClient:
             # Get commit — status is always "confirmed" immediately
             commit = await self.get_commit(commit_id)
 
-            # Compute hash of provided response using ATP v0.2.0 prefixed format
-            response_hash = hash_with_prefix(response_data)
+            outcome = (
+                build_outcome(response_data) if isinstance(response_data, str) else response_data
+            )
+            response_hash = hash_with_prefix(outcome)
 
             # Compare with outcome_hash in the proof sketch
             committed_hash = commit.proof_sketch.cryptography.outcome_hash

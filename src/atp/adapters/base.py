@@ -30,6 +30,7 @@ from atp.core import (
 from atp.core.exceptions import ATPProofNotFoundError
 from atp.core.hashing import compute_dependencies_hash
 from atp.core.models import DEFAULT_CLASSIFICATION, SPEC_URI, SPEC_VERSION
+from atp.core.proof import build_invocation, build_outcome
 
 
 class FrameworkAdapter(ABC):
@@ -73,8 +74,8 @@ class FrameworkAdapter(ABC):
 
             async def on_task_complete(self, task_id, query, response):
                 # Build proof sketch (hashes only — never send content to Exchange)
-                invocation = {"method": "query", "input": {"query": query}}
-                outcome = {"response": {"text": response}, "status": "success"}
+                invocation = build_invocation(query)   # atp.core.proof
+                outcome = build_outcome(response)
                 proof_sketch = ProofSketch(
                     atp_metadata=ATPMetadata(...),
                     cryptography=Cryptography(
@@ -128,8 +129,8 @@ class FrameworkAdapter(ABC):
         Handle task completion with ATP proof creation and commitment.
 
         Framework adapters should:
-        1. Build the invocation dict from query/task input
-        2. Build the outcome dict from response/task output
+        1. Build the invocation dict from query/task input (``build_invocation``)
+        2. Build the outcome dict from response/task output (``build_outcome``)
         3. Create a ProofSketch using hash_with_prefix() for both hashes
         4. Store the full ProofData locally (with content, for challenge-response)
         5. Commit the ProofSketch (hashes only) to the Exchange
@@ -281,19 +282,10 @@ class MinimalAdapter(FrameworkAdapter):
         system_uri = self._system_uri or f"{exchange_url}/systems/{self.system_id}"
 
         # --- Build canonical invocation and outcome dicts ---
-        invocation: dict[str, Any] = {
-            "method": "query",
-            "trigger": {"type": "user_message"},
-            "input": {"query": query},
-        }
-        outcome: dict[str, Any] = {
-            "response": {"text": response},
-            "status": "success",
-            "actions": [],
-            "error": None,
-        }
+        invocation = build_invocation(query)
+        outcome = build_outcome(response)
         if artifacts is not None:
-            outcome["artifacts"] = artifacts
+            outcome["result"]["artifacts"] = artifacts
 
         # --- Compute hashes (sha256: prefix required by v0.2.0) ---
         invocation_hash = hash_with_prefix(invocation)

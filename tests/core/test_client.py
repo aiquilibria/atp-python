@@ -51,8 +51,8 @@ def atp_client(atp_config):
 def proof_sketch():
     """Build a minimal valid v0.2.0 ProofSketch for testing."""
     ts = datetime(2026, 2, 7, 10, 30, 0, tzinfo=UTC)
-    invocation = {"method": "query", "trigger": {"type": "user_message"}, "input": {"q": "2+2?"}}
-    outcome = {"response": {"text": "4"}, "status": "success", "actions": [], "error": None}
+    invocation = {"method": "query", "trigger": {"source": "user_api"}, "input": {"q": "2+2?"}}
+    outcome = {"result": {"response": "4", "actions": []}, "status": "success", "error": None}
     return ProofSketch(
         atp_metadata=ATPMetadata(
             spec_version="0.2.0",
@@ -440,8 +440,8 @@ class TestATPClientClassification:
 
     def _make_sketch(self, classification=None):
         ts = datetime(2026, 2, 7, 10, 30, 0, tzinfo=UTC)
-        inv = {"method": "query", "trigger": {"type": "user_message"}, "input": {"q": "hi"}}
-        out = {"response": {"text": "hello"}, "status": "success", "actions": [], "error": None}
+        inv = {"method": "query", "trigger": {"source": "user_api"}, "input": {"q": "hi"}}
+        out = {"result": {"response": "hello", "actions": []}, "status": "success", "error": None}
         return ProofSketch(
             atp_metadata=ATPMetadata(
                 spec_version="0.2.0",
