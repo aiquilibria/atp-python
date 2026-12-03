@@ -35,6 +35,12 @@ class ATPQueryError(ATPError):
     pass
 
 
+class ATPNotFoundError(ATPQueryError):
+    """The Exchange answered 404: the requested system or commit does not exist."""
+
+    pass
+
+
 class ATPVerificationError(ATPError):
     """Error during commit verification."""
 

@@ -18,6 +18,7 @@ from atp.core.exceptions import (
     ATPAuthError,
     ATPCommitError,
     ATPNetworkError,
+    ATPNotFoundError,
     ATPQueryError,
     ATPRegistrationError,
     ATPVerificationError,
@@ -446,7 +447,7 @@ class ATPClient:
                 raise ATPAuthError("Invalid API key")
 
             if response.status_code == 404:
-                raise ATPQueryError(f"Commit {commit_id_str} not found")
+                raise ATPNotFoundError(f"Commit {commit_id_str} not found")
 
             if response.status_code != 200:
                 error_detail = (
@@ -558,7 +559,7 @@ class ATPClient:
                 raise ATPAuthError("Invalid API key")
 
             if response.status_code == 404:
-                raise ATPQueryError(
+                raise ATPNotFoundError(
                     f"No commit found for system_id={system_id}, task_id={task_id_str}"
                 )
 
@@ -605,7 +606,7 @@ class ATPClient:
                 raise ATPAuthError("Invalid API key")
 
             if response.status_code == 404:
-                raise ATPQueryError(f"System {system_id} not found")
+                raise ATPNotFoundError(f"System {system_id} not found")
 
             if response.status_code != 200:
                 error_detail = (

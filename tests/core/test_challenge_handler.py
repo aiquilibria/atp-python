@@ -8,7 +8,7 @@ import pytest
 
 from atp.adapters.base import MinimalAdapter
 from atp.core import ATPClient, ATPConfig, ChallengeHandler, InMemoryProofStore
-from atp.core.exceptions import ATPNetworkError, ATPQueryError
+from atp.core.exceptions import ATPNetworkError, ATPNotFoundError, ATPQueryError
 from atp.core.hashing import hash_with_prefix
 from atp.core.models import DEFAULT_CLASSIFICATION, Dependency, Proof, System
 from atp.core.proof import build_invocation, build_outcome, build_proof
@@ -159,23 +159,23 @@ async def test_missing_identity_is_32003(handler, exchange, challenger):
 
 
 async def test_unregistered_challenger_is_32003(handler, exchange):
-    exchange.get_system = AsyncMock(side_effect=ATPQueryError("System c9d8e7 not found"))
+    exchange.get_system = AsyncMock(side_effect=ATPNotFoundError("System c9d8e7 not found"))
     response = await handler.handle(_request())
     assert response["error"]["code"] == -32003
     assert "not registered" in response["error"]["data"]["reason"]
 
 
 async def test_unregistered_challenger_cannot_probe_task_existence(handler, exchange):
-    exchange.get_system = AsyncMock(side_effect=ATPQueryError("not found"))
+    exchange.get_system = AsyncMock(side_effect=ATPNotFoundError("not found"))
     known = await handler.handle(_request())
     unknown = await handler.handle(_request(task_id="0b6d2e91-4c8f-4c1a-9e57-3f2a8d1b7c44"))
     assert known["error"] == unknown["error"]
 
 
-async def test_foreign_exchange_is_32003(handler, exchange):
+async def test_foreign_exchange_is_32004(handler, exchange):
     challenger = {**CHALLENGER, "atp_exchange_url": "https://other-exchange.example.org"}
     response = await handler.handle(_request(challenger=challenger))
-    assert response["error"]["code"] == -32003
+    assert response["error"]["code"] == -32004
     exchange.get_system.assert_not_awaited()
 
 
@@ -194,11 +194,63 @@ async def test_policy_can_bar_registered_challenger(store, exchange):
     assert "policy" in response["error"]["data"]["reason"]
 
 
-async def test_exchange_unavailable_is_internal_error(handler, exchange):
-    exchange.get_system = AsyncMock(side_effect=ATPNetworkError("down"))
+@pytest.mark.parametrize(
+    "failure",
+    [ATPNetworkError("down"), ATPQueryError("Query failed with status 502")],
+    ids=["network", "exchange-error"],
+)
+async def test_exchange_unavailable_is_32005(handler, exchange, failure):
+    exchange.get_system = AsyncMock(side_effect=failure)
     response = await handler.handle(_request())
-    assert response["error"]["code"] == -32603
+    assert response["error"]["code"] == -32005
     assert "result" not in response
+
+
+# -32002 vs -32001 after the Proof is gone (spec §12.2)
+
+OTHER_TASK = "7c3b2a10-5e4d-4f6a-b8c9-1d2e3f4a5b6c"
+
+
+async def test_expired_proof_deleted_by_store_is_still_32002(store, handler):
+    await store.save(_stored_proof(task_id=OTHER_TASK, ttl=timedelta(seconds=-1)))
+    first = await handler.handle(_request(task_id=OTHER_TASK))  # store deletes it here
+    assert first["error"]["code"] == -32002
+    assert OTHER_TASK not in await store.list()
+    again = await handler.handle(_request(task_id=OTHER_TASK))  # answered from the tombstone
+    assert again["error"]["code"] == -32002
+
+
+def _own_commit(timestamp: datetime):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(proof_sketch=SimpleNamespace(timestamp=timestamp))
+
+
+async def test_absent_proof_past_its_window_at_exchange_is_32002(store, exchange):
+    exchange.get_commit_by_system_and_task = AsyncMock(
+        return_value=_own_commit(datetime.now(UTC) - timedelta(days=400))
+    )
+    handler = ChallengeHandler(store, exchange, system_id="a1b2b3")
+    response = await handler.handle(_request(task_id=OTHER_TASK))
+    assert response["error"]["code"] == -32002
+    exchange.get_commit_by_system_and_task.assert_awaited_once_with("a1b2b3", OTHER_TASK)
+
+
+async def test_absent_proof_within_its_window_is_32001(store, exchange):
+    exchange.get_commit_by_system_and_task = AsyncMock(
+        return_value=_own_commit(datetime.now(UTC))
+    )
+    handler = ChallengeHandler(store, exchange, system_id="a1b2b3")
+    response = await handler.handle(_request(task_id=OTHER_TASK))
+    assert response["error"]["code"] == -32001
+
+
+async def test_never_committed_is_32001(store, exchange):
+    exchange._registered_systems = {"me": "a1b2b3"}  # system id taken from the client
+    exchange.get_commit_by_system_and_task = AsyncMock(side_effect=ATPNotFoundError("no commit"))
+    response = await ChallengeHandler(store, exchange).handle(_request(task_id=OTHER_TASK))
+    assert response["error"]["code"] == -32001
+    exchange.get_commit_by_system_and_task.assert_awaited_once_with("a1b2b3", OTHER_TASK)
 
 
 @pytest.mark.parametrize(

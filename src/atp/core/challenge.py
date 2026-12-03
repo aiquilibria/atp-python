@@ -19,24 +19,30 @@ JSON-RPC error objects:
 ``-32001`` Proof not found for the requested ``task_id``
 ``-32002`` Proof retention window (TTL) has expired
 ``-32003`` Challenge denied — identity missing, unregistered, or barred
+``-32004`` Challenge denied — challenger's Exchange not recognized
+``-32005`` Challenger validation unavailable — Exchange unreachable (transient)
 =========  ===============================================================
 
 plus the standard ``-32700``, ``-32600``, ``-32601``, ``-32602``, and ``-32603``.
+
+An expired Proof stays distinguishable from one that never existed after it is
+deleted: the store's tombstone answers first, and otherwise the handler looks up
+its own commit for the ``task_id`` at the Exchange and compares the retention
+window (sketch ``timestamp`` + ``proof_ttl_seconds``).
 """
 
 import inspect
 import json
 import logging
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from atp.core.client import ATPClient
 from atp.core.exceptions import (
-    ATPAuthError,
-    ATPNetworkError,
+    ATPError,
+    ATPNotFoundError,
     ATPProofExpiredError,
-    ATPQueryError,
     ATPStorageError,
 )
 from atp.core.models import Proof, System
@@ -50,6 +56,8 @@ CHALLENGE_METHOD = "atp.challenge"
 PROOF_NOT_FOUND = -32001
 PROOF_EXPIRED = -32002
 CHALLENGE_DENIED = -32003
+EXCHANGE_NOT_RECOGNIZED = -32004
+VALIDATION_UNAVAILABLE = -32005
 
 # JSON-RPC 2.0
 PARSE_ERROR = -32700
@@ -89,6 +97,9 @@ class ChallengeHandler:
         policy: Optional challenge policy. Called with the challenger's
             registration and the presented identity; returning ``False``
             denies the challenge with ``-32003``. May be async.
+        system_id: This system's id at the Exchange, used to look up its own
+            commit when a Proof is absent locally. Defaults to the first
+            system registered through ``exchange``.
     """
 
     def __init__(
@@ -97,10 +108,12 @@ class ChallengeHandler:
         exchange: ATPClient,
         *,
         policy: ChallengePolicy | None = None,
+        system_id: str | None = None,
     ):
         self.proof_store = proof_store
         self.exchange = exchange
         self.policy = policy
+        self.system_id = system_id
 
     async def handle(self, request: Any) -> dict[str, Any] | None:
         """
@@ -154,15 +167,45 @@ class ChallengeHandler:
             logger.error(f"Challenge for task {task_id}: proof store error: {e}")
             return _error(request_id, INTERNAL_ERROR, "Internal error")
 
-        if stored_proof is None:
-            return _error(request_id, PROOF_NOT_FOUND, "Proof not found", "not_found")
-        if stored_proof.expires_at < datetime.now(UTC):
+        if stored_proof is not None and stored_proof.expires_at < datetime.now(UTC):
             return _error(request_id, PROOF_EXPIRED, "Proof expired", "ttl_expired")
+        if stored_proof is None:
+            if await self._expired(task_id):
+                return _error(request_id, PROOF_EXPIRED, "Proof expired", "ttl_expired")
+            return _error(request_id, PROOF_NOT_FOUND, "Proof not found", "not_found")
 
         return {"jsonrpc": "2.0", "result": challenge_result(stored_proof), "id": request_id}
 
+    async def _expired(self, task_id: str) -> bool:
+        """
+        True when an absent Proof existed and its retention window has ended
+        (spec §12.2): from the store's tombstone, else from this system's own
+        commit at the Exchange (sketch timestamp + proof_ttl_seconds).
+        """
+        try:
+            if await self.proof_store.expired_at(task_id) is not None:
+                return True
+        except ATPStorageError as e:
+            logger.warning(f"Tombstone lookup for task {task_id} failed: {e}")
+
+        system_id = self.system_id or next(iter(self.exchange._registered_systems.values()), None)
+        if not system_id:
+            return False
+        try:
+            commit = await self.exchange.get_commit_by_system_and_task(system_id, task_id)
+        except ATPError:
+            return False  # never committed (or undeterminable): not found
+        ttl = timedelta(seconds=self.exchange.config.proof_ttl_seconds)
+        if commit.proof_sketch.timestamp + ttl <= datetime.now(UTC):
+            return True
+        logger.error(
+            f"Task {task_id} is committed and within its retention window, "
+            "but its Proof is missing from the local store"
+        )
+        return False
+
     async def _authorize(self, request_id: Any, challenger: Any) -> dict[str, Any] | None:
-        """Return a ``-32003`` (or ``-32603``) error response, or ``None`` if authorized."""
+        """Return a ``-32003``/``-32004``/``-32005`` error response, or ``None`` if authorized."""
         if not isinstance(challenger, dict):
             return _error(
                 request_id, CHALLENGE_DENIED, "Challenge denied", "challenger identity missing"
@@ -178,20 +221,25 @@ class ChallengeHandler:
         if presented_exchange and not _same_exchange(presented_exchange, own_exchange):
             return _error(
                 request_id,
-                CHALLENGE_DENIED,
+                EXCHANGE_NOT_RECOGNIZED,
                 "Challenge denied",
-                "challenger is registered with an Exchange this system does not trust",
+                "challenger's atp_exchange_url is not an Exchange this system recognizes",
             )
 
         try:
             system = await self.exchange.get_system(system_id)
-        except ATPQueryError:
+        except ATPNotFoundError:
             return _error(
                 request_id, CHALLENGE_DENIED, "Challenge denied", "challenger not registered"
             )
-        except (ATPNetworkError, ATPAuthError) as e:
+        except ATPError as e:
             logger.error(f"Challenger lookup for {system_id} failed: {e}")
-            return _error(request_id, INTERNAL_ERROR, "Internal error", "exchange unavailable")
+            return _error(
+                request_id,
+                VALIDATION_UNAVAILABLE,
+                "Challenger validation unavailable",
+                "exchange unreachable; retry with backoff",
+            )
 
         if self.policy is not None:
             allowed = self.policy(system, challenger)
@@ -206,6 +254,8 @@ class ChallengeHandler:
 
 __all__ = [
     "CHALLENGE_DENIED",
+    "EXCHANGE_NOT_RECOGNIZED",
+    "VALIDATION_UNAVAILABLE",
     "CHALLENGE_METHOD",
     "ChallengeHandler",
     "ChallengePolicy",

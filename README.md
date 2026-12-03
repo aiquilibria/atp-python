@@ -87,7 +87,8 @@ proof, verified, message = await client.challenge(
 
 Serving the challenge side is one route: mount `ChallengeHandler` at your registered `url`. It
 validates the challenger against the Exchange, returns the stored proof, and answers denials with
-the spec's JSON-RPC error codes (`-32001` not found, `-32002` expired, `-32003` denied):
+the spec's JSON-RPC error codes (`-32001` not found, `-32002` expired — also after the Proof is
+deleted, `-32003` denied, `-32004` unrecognized Exchange, `-32005` Exchange unreachable):
 
 ```python
 from atp import ChallengeHandler
