@@ -29,7 +29,7 @@ from atp.core import (
 )
 from atp.core.exceptions import ATPProofNotFoundError
 from atp.core.hashing import compute_dependencies_hash
-from atp.core.models import DEFAULT_CLASSIFICATION
+from atp.core.models import DEFAULT_CLASSIFICATION, SPEC_URI, SPEC_VERSION
 
 
 class FrameworkAdapter(ABC):
@@ -306,8 +306,8 @@ class MinimalAdapter(FrameworkAdapter):
         # --- Build proof sketch (committed to Exchange — no content) ---
         proof_sketch = ProofSketch(
             atp_metadata=ATPMetadata(
-                spec_version="0.2.0",
-                spec_uri="https://agenttrustprotocol.org/spec/v0.2",
+                spec_version=SPEC_VERSION,
+                spec_uri=SPEC_URI,
                 system_uri=system_uri,
                 system_type=system_type,
                 task_id=task_id,

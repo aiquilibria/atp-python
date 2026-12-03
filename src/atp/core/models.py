@@ -1,15 +1,32 @@
 """
 ATP Data Models
 
-Data structures for ATP proofs and commits — ATP v0.2.0.
+Data structures for ATP proofs and commits — ATP spec v0.2 (v0.2.1).
 """
 
 from datetime import datetime
 from enum import StrEnum
-from typing import Any
+from typing import Annotated, Any
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, Field, PlainSerializer, field_serializer
+
+from atp.core.hashing import canonical_timestamp, dependency_to_proof_entry
+
+# ---------------------------------------------------------------------------
+# Protocol versions
+# ---------------------------------------------------------------------------
+
+SPEC_VERSION = "0.2.1"
+SPEC_URI = "https://agenttrustprotocol.org/spec/v0.2"
+ONTOLOGY_VERSION = "0.2.0"
+ONTOLOGY_URI = "https://agenttrustprotocol.org/ontology/v0.2.0"
+
+# A datetime that serializes to JSON in the canonical timestamp form (spec §5.3):
+# UTC, ``Z`` suffix, at most microseconds, trailing fractional zeros stripped.
+CanonicalDatetime = Annotated[
+    datetime, PlainSerializer(canonical_timestamp, return_type=str, when_used="json")
+]
 
 
 class CommitStatus(StrEnum):
@@ -28,8 +45,9 @@ class ATPTrustLevel(StrEnum):
     """
     Trust level used in challenge-response verification.
 
-    Not part of v0.2.0 proof sketches (those use the Assessment system).
-    Used internally when an agent verifies a challenged proof.
+    Not part of v0.2 proof sketches (those use the Assessment system), and never
+    sent in a challenge response (spec §12.2). Used internally when an agent
+    verifies a challenged proof.
     """
 
     TRUSTED = "Trusted"  # Not yet verified
@@ -45,14 +63,14 @@ class ATPTrustLevel(StrEnum):
 
 class Ontology(BaseModel):
     """
-    ATP task classification ontology (ATP Spec v0.2.0 Section 6).
+    ATP task classification ontology (spec v0.2 §6).
 
     Attributes:
-        ontology_version: Ontology schema version (e.g. "0.1.0")
+        ontology_version: Ontology version (e.g. "0.2.0"; see ``ONTOLOGY_VERSION``)
         ontology_uri: URI identifying the ontology (required when classification present)
         occupation: O*NET SOC code (format: XX-XXXX.XX, e.g. "29-1141.00")
-        work_activities: List of work activity slugs
-        capabilities: List of capability IDs from onet.capabilities
+        work_activities: O*NET work activity element identifiers (e.g. "4.A.4.a.5")
+        capabilities: Capability identifiers from the ATP registry (spec §6.2)
     """
 
     ontology_version: str | None = None
@@ -60,8 +78,6 @@ class Ontology(BaseModel):
     occupation: str | None = None
     work_activities: list[str] = Field(default_factory=list)
     capabilities: list[str] = Field(default_factory=list)
-
-    model_config = ConfigDict(json_encoders={datetime: lambda v: v.isoformat()})
 
 
 class Capability(BaseModel):
@@ -79,8 +95,6 @@ class Capability(BaseModel):
     description: str | None = None
     ontology: Ontology
 
-    model_config = ConfigDict(json_encoders={datetime: lambda v: v.isoformat()})
-
 
 # ---------------------------------------------------------------------------
 # Default classification — used when callers do not supply one.
@@ -93,7 +107,8 @@ class Capability(BaseModel):
 DEFAULT_CLASSIFICATION = Capability(
     description="General question-answering task (SDK default)",
     ontology=Ontology(
-        ontology_uri="https://agenttrustprotocol.org/ontology/v0.2.0",
+        ontology_version=ONTOLOGY_VERSION,
+        ontology_uri=ONTOLOGY_URI,
         capabilities=["question-answering"],
     ),
 )
@@ -101,10 +116,10 @@ DEFAULT_CLASSIFICATION = Capability(
 
 class ATPMetadata(BaseModel):
     """
-    ATP protocol metadata for a proof sketch (ATP v0.2.0).
+    ATP protocol metadata for a proof sketch (spec v0.2 §5.1).
 
     Attributes:
-        spec_version: ATP spec version (e.g. "0.2.0")
+        spec_version: ATP spec version (defaults to ``SPEC_VERSION``, "0.2.1")
         spec_uri: URI of the spec document
         system_uri: Full URI of the system: {exchange_base_url}/systems/{system_id}
         system_type: "agent", "toolbox", or "construct"
@@ -114,16 +129,14 @@ class ATPMetadata(BaseModel):
             ``DEFAULT_CLASSIFICATION`` (``question-answering``) automatically.
     """
 
-    spec_version: str
-    spec_uri: str | None = None
+    spec_version: str = SPEC_VERSION
+    spec_uri: str | None = SPEC_URI
     system_uri: str
     system_type: str
     task_id: str
     # Classification is REQUIRED for all commits as of ATP v0.2.0 Exchange enforcement.
     # ATPClient.create_commit() substitutes DEFAULT_CLASSIFICATION when this is None.
     classification: Capability | None = None
-
-    model_config = ConfigDict(json_encoders={datetime: lambda v: v.isoformat()})
 
 
 class DependencyEvaluation(BaseModel):
@@ -132,9 +145,7 @@ class DependencyEvaluation(BaseModel):
     evaluation_type: str
     evaluation_policy: str | None = None
     evaluation_result: str
-    evaluated_at: datetime
-
-    model_config = ConfigDict(json_encoders={datetime: lambda v: v.isoformat()})
+    evaluated_at: CanonicalDatetime
 
 
 class Dependency(BaseModel):
@@ -144,8 +155,10 @@ class Dependency(BaseModel):
     Dual purpose — same model used in both contexts:
 
     1. **ProofSketch.dependencies** (committed to Exchange):
-       Records which upstream tasks this proof depended on.
-       ``challenge_url`` is ``None`` here — it is not needed after the fact.
+       Records which upstream tasks this proof depended on. Serialized with
+       exactly the spec §8.4 members (``system_uri``, ``task_id``, and
+       ``evaluations`` when non-empty); request-context members
+       (``challenge_url``, ``reason``) are dropped.
 
     2. **ATPRequestMeta.dependencies** (carried in requests):
        Tells the *receiving* agent which upstream proofs it should challenge
@@ -157,16 +170,24 @@ class Dependency(BaseModel):
             Optional in request context — recipient learns it from the proof.
         task_id: Task ID of the dependency
         challenge_url: HTTP base URL of the upstream agent for JSON-RPC
-            challenge-response.  Set in request context; ``None`` in proofs.
+            challenge-response.  Request context only; never carried into a Proof.
+        reason: Why the dependency is declared.  Request context only (spec §7.2).
         evaluations: Optional assessments of this dependency (proof context)
     """
 
     system_uri: str | None = None  # optional in request context; required in proof context
     task_id: str
-    challenge_url: str | None = None  # request context only; None in ProofSketch.dependencies
+    challenge_url: str | None = None  # request context only (spec §7.2)
+    reason: str | None = None  # request context only (spec §7.2)
     evaluations: list[DependencyEvaluation] = Field(default_factory=list)
 
-    model_config = ConfigDict(json_encoders={datetime: lambda v: v.isoformat()})
+    def to_proof_entry(self) -> dict[str, Any]:
+        """Return this dependency as carried in a Proof (spec §8.4, omit-empty)."""
+        return dependency_to_proof_entry(self)
+
+
+def _serialize_proof_dependencies(deps: list[Dependency]) -> list[dict[str, Any]]:
+    return [dependency_to_proof_entry(d) for d in deps]
 
 
 class Cryptography(BaseModel):
@@ -191,12 +212,10 @@ class Cryptography(BaseModel):
     outcome_hash: str  # "sha256:" + 64 lowercase hex chars
     dependencies_hash: str | None = None  # "sha256:" + 64 lowercase hex chars
 
-    model_config = ConfigDict(json_encoders={datetime: lambda v: v.isoformat()})
-
 
 class ProofSketch(BaseModel):
     """
-    Privacy-preserving proof committed to the ATP Exchange (ATP v0.2.0).
+    Privacy-preserving proof committed to the ATP Exchange (spec v0.2 §5.2).
 
     Contains all proof metadata and cryptographic hashes but excludes the actual
     invocation input and outcome response, which remain locally with the agent
@@ -206,15 +225,17 @@ class ProofSketch(BaseModel):
         atp_metadata: Identity and classification metadata
         dependencies: Flat list of dependency task references (non-recursive)
         cryptography: Invocation and outcome hashes
-        timestamp: When the task was completed (UTC, RFC3339Nano)
+        timestamp: When the task was completed (serialized in canonical timestamp form)
     """
 
     atp_metadata: ATPMetadata
     dependencies: list[Dependency] = Field(default_factory=list)
     cryptography: Cryptography
-    timestamp: datetime
+    timestamp: CanonicalDatetime
 
-    model_config = ConfigDict(json_encoders={datetime: lambda v: v.isoformat()})
+    @field_serializer("dependencies")
+    def _dependencies(self, deps: list[Dependency]) -> list[dict[str, Any]]:
+        return _serialize_proof_dependencies(deps)
 
 
 # ---------------------------------------------------------------------------
@@ -241,7 +262,7 @@ class SystemRegistration(BaseModel):
 
     system_uri: str
     system_id: str
-    registered_at: datetime
+    registered_at: CanonicalDatetime
     status: str
     capabilities_registered: int
     url: str | None = None
@@ -275,8 +296,8 @@ class CommitResponse(BaseModel):
     task_id: str
     status: str
     signature: str | None = None
-    cataloged_at: datetime | None = None
-    created_at: datetime
+    cataloged_at: CanonicalDatetime | None = None
+    created_at: CanonicalDatetime
     message: str
     extensions: dict[str, Any] = Field(default_factory=dict)  # catalog field removed
 
@@ -312,12 +333,12 @@ class Commit(BaseModel):
     proof_sketch: ProofSketch
     status: CommitStatus
     signature: str | None = None
-    cataloged_at: datetime | None = None
-    created_at: datetime
+    cataloged_at: CanonicalDatetime | None = None
+    created_at: CanonicalDatetime
 
     # Flat blockchain anchor fields — null until the batch worker runs (~1-2 min after creation)
     blockchain_signature: str | None = None
-    blockchain_confirmed_at: datetime | None = None
+    blockchain_confirmed_at: CanonicalDatetime | None = None
     blockchain_provider: str | None = None
     blockchain_catalog_url: str | None = None
 
@@ -399,7 +420,7 @@ class System(BaseModel):
     name: str
     capabilities: list[Capability] = Field(default_factory=list)
     extensions: dict[str, Any] = Field(default_factory=dict)
-    created_at: datetime
+    created_at: CanonicalDatetime
 
     @classmethod
     def from_api_response(cls, data: dict[str, Any]) -> "System":
@@ -437,8 +458,6 @@ class ATPIdentity(BaseModel):
     system_name: str = ""
     extensions: dict[str, Any] = Field(default_factory=dict)
 
-    model_config = ConfigDict(json_encoders={datetime: lambda v: v.isoformat()})
-
 
 # Alias for backwards compatibility in challenge code
 ATPSystemIdentity = ATPIdentity
@@ -460,7 +479,8 @@ class ProofDataTask(BaseModel):
         outcome: Full outcome content (response, status, actions)
         outcome_hash: sha256: prefixed hash of canonical outcome JSON
         timestamp: Task completion timestamp
-        trust_level: Internal trust level after verification
+        trust_level: Internal trust level after verification (local bookkeeping;
+            excluded from challenge responses, spec §12.2)
     """
 
     system_uri: str
@@ -470,15 +490,13 @@ class ProofDataTask(BaseModel):
     invocation_hash: str
     outcome: dict[str, Any]
     outcome_hash: str
-    timestamp: datetime
+    timestamp: CanonicalDatetime
     trust_level: ATPTrustLevel = ATPTrustLevel.UNVERIFIED
-
-    model_config = ConfigDict(json_encoders={datetime: lambda v: v.isoformat()})
 
 
 class ProofData(BaseModel):
     """
-    Full proof with content for challenge-response (ATP v0.2.0).
+    Full proof with content for challenge-response (spec v0.2 §12.2).
 
     Agents store this locally and return it when challenged.
     The Exchange never receives or stores this — it stores only ProofSketches.
@@ -491,7 +509,9 @@ class ProofData(BaseModel):
     task: ProofDataTask
     dependencies: list[Dependency] = Field(default_factory=list)
 
-    model_config = ConfigDict(json_encoders={datetime: lambda v: v.isoformat()})
+    @field_serializer("dependencies")
+    def _dependencies(self, deps: list[Dependency]) -> list[dict[str, Any]]:
+        return _serialize_proof_dependencies(deps)
 
 
 class StoredProof(BaseModel):
@@ -505,14 +525,12 @@ class StoredProof(BaseModel):
     """
 
     proof_data: ProofData
-    created_at: datetime
-    expires_at: datetime
-
-    model_config = ConfigDict(json_encoders={datetime: lambda v: v.isoformat()})
+    created_at: CanonicalDatetime
+    expires_at: CanonicalDatetime
 
 
 # ---------------------------------------------------------------------------
-# Assessment Models (ATP Spec v0.1.0 Section 10)
+# Assessment Models (spec v0.2 §9)
 # ---------------------------------------------------------------------------
 
 
@@ -576,10 +594,8 @@ class AssessmentRecord(BaseModel):
     assessed_task_id: str
     dimension: AssessmentDimension
     assessment: str  # one of the per-dimension verdict strings
-    assessed_at: datetime
-    created_at: datetime
-
-    model_config = ConfigDict(json_encoders={datetime: lambda v: v.isoformat()})
+    assessed_at: CanonicalDatetime
+    created_at: CanonicalDatetime
 
     @classmethod
     def from_api_response(cls, data: dict[str, Any]) -> "AssessmentRecord":

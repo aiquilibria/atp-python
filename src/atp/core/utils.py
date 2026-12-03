@@ -19,6 +19,8 @@ from atp.core.config import ATPConfig
 from atp.core.hashing import compute_dependencies_hash, hash_with_prefix
 from atp.core.models import (
     DEFAULT_CLASSIFICATION,
+    SPEC_URI,
+    SPEC_VERSION,
     AssessmentDimension,
     ATPMetadata,
     ATPTrustLevel,
@@ -170,8 +172,8 @@ class ATPTaskContext:
         # --- ProofSketch (committed to Exchange — hashes only) ---
         proof_sketch = ProofSketch(
             atp_metadata=ATPMetadata(
-                spec_version="0.2.0",
-                spec_uri="https://agenttrustprotocol.org/spec/v0.2",
+                spec_version=SPEC_VERSION,
+                spec_uri=SPEC_URI,
                 system_uri=system_uri,
                 system_type=system_type,
                 task_id=self.atp_task_id,

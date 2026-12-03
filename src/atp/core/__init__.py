@@ -1,5 +1,5 @@
 """
-ATP Core Module — ATP v0.1.0
+ATP Core Module — ATP spec v0.2 (v0.2.1)
 
 Framework-agnostic implementation of the Agent Trust Protocol.
 """
@@ -16,14 +16,21 @@ from atp.core.exceptions import (
     ATPVerificationError,
 )
 from atp.core.hashing import (
+    canonical_json,
+    canonical_timestamp,
     compute_data_hash,
     compute_dependencies_hash,
     compute_proof_hash,
+    dependency_to_proof_entry,
     hash_with_prefix,
 )
 from atp.core.models import (
     DEFAULT_CLASSIFICATION,
     NEUTRAL_BY_DIMENSION,
+    ONTOLOGY_URI,
+    ONTOLOGY_VERSION,
+    SPEC_URI,
+    SPEC_VERSION,
     AssessmentDimension,
     AssessmentRecord,
     AssessmentsResponse,
@@ -65,10 +72,18 @@ __all__ = [
     "ATPQueryError",
     "ATPRegistrationError",
     "ATPVerificationError",
+    # Protocol versions
+    "SPEC_VERSION",
+    "SPEC_URI",
+    "ONTOLOGY_VERSION",
+    "ONTOLOGY_URI",
     # Hashing
+    "canonical_json",
+    "canonical_timestamp",
     "compute_data_hash",
     "compute_dependencies_hash",
     "compute_proof_hash",
+    "dependency_to_proof_entry",
     "hash_with_prefix",
     # Models — proof sketch (committed to Exchange)
     "ATPMetadata",

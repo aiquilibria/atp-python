@@ -21,7 +21,7 @@ from atp.core.exceptions import (
     ATPRegistrationError,
     ATPVerificationError,
 )
-from atp.core.hashing import compute_proof_hash, hash_with_prefix
+from atp.core.hashing import canonical_timestamp, compute_proof_hash, hash_with_prefix
 from atp.core.models import (
     DEFAULT_CLASSIFICATION,
     AssessmentDimension,
@@ -903,7 +903,7 @@ class ATPClient:
             "assessed_task_id": assessed_task_id,
             "dimension": getattr(dimension, "value", dimension),
             "assessment": getattr(assessment, "value", assessment),
-            "assessed_at": assessed_at.isoformat(),
+            "assessed_at": canonical_timestamp(assessed_at),
         }
         if assessor_task_id is not None:
             payload["assessor_task_id"] = assessor_task_id
