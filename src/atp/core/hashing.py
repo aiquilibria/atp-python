@@ -6,16 +6,21 @@ and the ephemeral proof hash used by the Exchange for signing and blockchain anc
 
 Public API
 ----------
+- ``canonical_json(data)``            → RFC 8785 (JCS) canonical serialization (spec §5.3)
+- ``canonical_timestamp(value)``      → canonical timestamp form (spec §5.3)
 - ``hash_with_prefix(data)``          → ``"sha256:<hex>"``  — use for invocation / outcome hashes
 - ``compute_data_hash(data)``         → ``"<hex>"``         — plain hex, kept for internal use
 - ``compute_dependencies_hash(deps)`` → ``"sha256:<hex>"``  — canonical hash of dependencies list
-- ``compute_proof_hash(...)``         → ``"<hex>"``         — ephemeral proof hash
+- ``dependency_to_proof_entry(dep)``  → dependency entry as carried in a Proof (spec §8.4)
+- ``compute_proof_hash(...)``         → ``"<hex>"``         — ephemeral proof hash (spec §5.5)
 """
 
 import hashlib
-import json
+import re
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, overload
+
+import rfc8785
 
 if TYPE_CHECKING:
     from atp.core.models import Dependency, DependencyEvaluation, ProofSketch
@@ -31,12 +36,75 @@ def compute_sha256(data: str) -> str:
     return hashlib.sha256(data.encode("utf-8")).hexdigest()
 
 
+def canonical_json(data: Any) -> str:
+    """
+    Serialize ``data`` with the JSON Canonicalization Scheme (RFC 8785), per ATP §5.3.
+
+    Object members are sorted by the UTF-16 code units of their names at every
+    nesting level, there is no insignificant whitespace, strings carry only the
+    escapes JSON requires (non-ASCII characters and ``<``, ``>``, ``&`` appear
+    unescaped), and numbers take the ECMAScript shortest round-trip form
+    (``1.0`` serializes as ``1``).
+
+    Returns:
+        The canonical serialization as a ``str``; hash its UTF-8 encoding.
+
+    Raises:
+        rfc8785.CanonicalizationError: If ``data`` holds a value JSON cannot
+            represent (e.g. NaN, an integer beyond the IEEE 754 safe range,
+            or a non-JSON type).
+    """
+    return rfc8785.dumps(data).decode("utf-8")
+
+
+_TIMESTAMP_RE = re.compile(r"^(?P<head>.*?)(?:\.(?P<frac>\d+))?(?P<zone>[Zz]|[+-]\d{2}:\d{2})$")
+
+
+def canonical_timestamp(value: "datetime | str") -> str:
+    """
+    Render a timestamp in the ATP canonical timestamp form (spec §5.3).
+
+    RFC 3339 in UTC with the ``Z`` suffix, at most microsecond precision
+    (finer precision is truncated), trailing fractional-second zeros stripped,
+    and no decimal point when no fractional digits remain::
+
+        2026-02-07T10:30:00.12Z
+        2026-02-07T10:30:00Z
+
+    Args:
+        value: A ``datetime`` (naive values are taken to be UTC) or an RFC 3339
+            string with a ``Z`` or numeric offset.
+
+    Returns:
+        The canonical timestamp string.
+    """
+    if isinstance(value, str):
+        m = _TIMESTAMP_RE.match(value.strip())
+        if m is None:
+            raise ValueError(f"Not an RFC 3339 timestamp with a zone: {value!r}")
+        frac = (m.group("frac") or "")[:6]
+        zone = m.group("zone")
+        zone = "+00:00" if zone in ("Z", "z") else zone
+        text = m.group("head") + ("." + frac.ljust(6, "0") if frac else "") + zone
+        dt = datetime.fromisoformat(text)
+    else:
+        dt = value
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    dt = dt.astimezone(UTC)
+    out = dt.strftime("%Y-%m-%dT%H:%M:%S")
+    if dt.microsecond:
+        out += "." + f"{dt.microsecond:06d}".rstrip("0")
+    return out + "Z"
+
+
 def compute_data_hash(data: Any) -> str:
     """
     Compute SHA-256 of arbitrary data using canonical JSON serialization.
 
-    Uses sorted keys and compact separators so that key order never affects
-    the resulting hash.
+    Strings are hashed as their raw UTF-8 bytes. JSON values (objects, arrays,
+    numbers, booleans, null) are hashed over their RFC 8785 canonical form
+    (ATP §5.3), so key order and number spelling never affect the result.
 
     Returns:
         64-char lowercase hex digest (no prefix).
@@ -44,14 +112,13 @@ def compute_data_hash(data: Any) -> str:
     Examples::
 
         hash1 = compute_data_hash({"a": 1, "b": 2})
-        hash2 = compute_data_hash({"b": 2, "a": 1})
+        hash2 = compute_data_hash({"b": 2, "a": 1.0})
         assert hash1 == hash2
     """
     if isinstance(data, str):
         return compute_sha256(data)
-    elif isinstance(data, (dict, list)):
-        normalized = json.dumps(data, sort_keys=True, separators=(",", ":"))
-        return compute_sha256(normalized)
+    elif data is None or isinstance(data, (dict, list, tuple, bool, int, float)):
+        return compute_sha256(canonical_json(data))
     else:
         return compute_sha256(str(data))
 
@@ -88,77 +155,57 @@ def hash_with_prefix(data: Any) -> str:
 # ---------------------------------------------------------------------------
 # Dependencies hash
 #
-# ATP §5.3 requires canonical JSON serialization: object keys sorted
-# alphabetically at all nesting levels, no insignificant whitespace, UTF-8
-# encoding.  This ensures hash values are byte-for-byte reproducible across
-# all agents and SDK implementations regardless of language or library.
+# ATP §8.4 fixes the members of a dependency entry in a Proof: ``system_uri``,
+# ``task_id``, and (when non-empty) ``evaluations``; each evaluation carries
+# ``evaluation_type``, ``evaluation_result``, ``evaluated_at``, and (when set)
+# ``evaluation_policy``.  Request-context members such as ``challenge_url`` and
+# ``reason`` (§7.2) are never carried into the Proof.
 #
-# Omitempty rules (per spec):
-#   - "evaluations" key omitted when the list is empty
-#   - "evaluation_policy" key omitted when None/empty
+# Omit-empty rules (§5.3):
+#   - "evaluations" omitted when the list is empty
+#   - "evaluation_policy" omitted when None/empty
 # ---------------------------------------------------------------------------
 
 
-def _format_datetime_rfc3339nano(dt: datetime) -> str:
-    """
-    Format a datetime per ATP §5.3 canonical timestamp requirements.
-
-    ATP §5.3 requires timestamps to be serialized as ISO 8601 / RFC 3339 UTC
-    with:
-    - ``Z`` suffix (not ``+00:00``)
-    - Fractional seconds with trailing zeros stripped
-
-    This function produces up to microsecond precision (6 significant digits
-    maximum), which is sufficient for all practical ATP timestamp values.
-    """
-    # Normalize to UTC without tzinfo offset so strftime produces bare values
-    if dt.tzinfo is not None:
-        dt = dt.astimezone(UTC).replace(tzinfo=None)
-
-    us = dt.microsecond
-    if us == 0:
-        return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-    frac = f"{us:06d}".rstrip("0")
-    return dt.strftime(f"%Y-%m-%dT%H:%M:%S.{frac}Z")
+def _get(obj: Any, name: str) -> Any:
+    return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
 
 
 def _dep_eval_to_canonical(ev: "DependencyEvaluation | dict[str, Any]") -> dict[str, Any]:
-    """
-    Serialize a DependencyEvaluation to canonical form per ATP §5.3.
-
-    ``evaluation_policy`` is omitted when empty/None (ATP omitempty rule).
-    """
-    if isinstance(ev, dict):
-        d: dict[str, Any] = {"evaluation_type": ev["evaluation_type"]}
-        if ev.get("evaluation_policy"):
-            d["evaluation_policy"] = ev["evaluation_policy"]
-        d["evaluation_result"] = ev["evaluation_result"]
-        d["evaluated_at"] = ev["evaluated_at"]
-    else:
-        d = {"evaluation_type": ev.evaluation_type}
-        if ev.evaluation_policy:
-            d["evaluation_policy"] = ev.evaluation_policy
-        d["evaluation_result"] = ev.evaluation_result
-        d["evaluated_at"] = _format_datetime_rfc3339nano(ev.evaluated_at)
+    """Serialize one evaluation to its Proof form (spec §8.4, omit-empty per §5.3)."""
+    d: dict[str, Any] = {
+        "evaluation_type": _get(ev, "evaluation_type"),
+        "evaluation_result": _get(ev, "evaluation_result"),
+        "evaluated_at": canonical_timestamp(_get(ev, "evaluated_at")),
+    }
+    policy = _get(ev, "evaluation_policy")
+    if policy:
+        d["evaluation_policy"] = policy
     return d
 
 
-def _dep_to_canonical(dep: "Dependency | dict[str, Any]") -> dict[str, Any]:
+def dependency_to_proof_entry(dep: "Dependency | dict[str, Any]") -> dict[str, Any]:
     """
-    Serialize a Dependency to canonical form per ATP §5.3.
+    Serialize a dependency to the entry carried in a Proof (spec §8.4).
 
-    ``evaluations`` is omitted when the list is empty (ATP omitempty rule).
+    Emits exactly ``system_uri``, ``task_id``, and ``evaluations`` (omitted when
+    empty); request-context members such as ``challenge_url`` and ``reason``
+    are dropped.
+
+    Raises:
+        ValueError: If ``system_uri`` or ``task_id`` is missing — both are
+            required in a Proof, even though ``system_uri`` is optional in
+            request context.
     """
-    if isinstance(dep, dict):
-        d: dict[str, Any] = {
-            "system_uri": dep["system_uri"],
-            "task_id": dep["task_id"],
-        }
-        evals: list = dep.get("evaluations") or []
-    else:
-        d = {"system_uri": dep.system_uri, "task_id": dep.task_id}
-        evals = dep.evaluations or []
-
+    system_uri = _get(dep, "system_uri")
+    task_id = _get(dep, "task_id")
+    if not system_uri or not task_id:
+        raise ValueError(
+            "A dependency entry in a Proof requires system_uri and task_id "
+            f"(got system_uri={system_uri!r}, task_id={task_id!r})"
+        )
+    d: dict[str, Any] = {"system_uri": system_uri, "task_id": task_id}
+    evals = _get(dep, "evaluations") or []
     if evals:
         d["evaluations"] = [_dep_eval_to_canonical(ev) for ev in evals]
     return d
@@ -170,9 +217,9 @@ def compute_dependencies_hash(
     """
     Compute the canonical SHA-256 hash of the dependencies list (ATP §5.3).
 
-    Keys are sorted alphabetically at every nesting level and empty collections
-    are omitted, producing a canonical form that is byte-for-byte reproducible
-    across all ATP-compliant implementations.
+    Each entry is reduced to its §8.4 Proof form (``dependency_to_proof_entry``)
+    and the list is serialized with RFC 8785, producing output that is
+    byte-for-byte reproducible across all ATP-compliant implementations.
 
     An empty or ``None`` dependencies list always hashes the literal ``"[]"``
     string:
@@ -191,14 +238,8 @@ def compute_dependencies_hash(
     Returns:
         ``"sha256:" + 64-char lowercase hex digest``
     """
-    if not dependencies:
-        dependencies = []
-    canonical = json.dumps(
-        [_dep_to_canonical(d) for d in dependencies],
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    entries = [dependency_to_proof_entry(d) for d in (dependencies or [])]
+    return "sha256:" + compute_sha256(canonical_json(entries))
 
 
 # ---------------------------------------------------------------------------
@@ -217,7 +258,7 @@ def compute_proof_hash(
     invocation_hash: str,
     outcome_hash: str,
     dependencies_hash: "str | None",
-    timestamp: datetime,
+    timestamp: "datetime | str",
 ) -> str: ...
 
 
@@ -227,10 +268,10 @@ def compute_proof_hash(  # type: ignore[misc]
     invocation_hash: str | None = None,
     outcome_hash: str | None = None,
     dependencies_hash: str | None = None,
-    timestamp: datetime | None = None,
+    timestamp: "datetime | str | None" = None,
 ) -> str:
     """
-    Compute the ephemeral proof hash.
+    Compute the ephemeral proof hash (spec §5.5).
 
     Accepts either a ``ProofSketch`` object (convenience form) or individual
     string/datetime arguments::
@@ -284,10 +325,10 @@ def _compute_proof_hash_parts(
     invocation_hash: str,
     outcome_hash: str,
     dependencies_hash: str | None,
-    timestamp: datetime,
+    timestamp: "datetime | str",
 ) -> str:
     """
-    Core proof hash computation (ATP §5.3).
+    Core proof hash computation (ATP §5.5).
 
     When ``dependencies_hash`` is non-empty, uses the 5-field formula::
 
@@ -307,19 +348,14 @@ def _compute_proof_hash_parts(
         outcome_hash: ``"sha256:..."`` prefixed hash of the outcome.
         dependencies_hash: ``"sha256:..."`` prefixed hash of the dependencies list,
             or ``None`` / ``""`` for legacy commits.
-        timestamp: Task completion datetime (timezone-aware, UTC preferred).
+        timestamp: Task completion time — a ``datetime`` or RFC 3339 string; it
+            enters the message in canonical timestamp form (§5.3).
 
     Returns:
         64-char lowercase hex digest (**no** ``sha256:`` prefix).
     """
-    # Format timestamp per ATP §5.3: ISO 8601 / RFC 3339 UTC, Z suffix,
-    # fractional seconds with trailing zeros stripped.
-    us = timestamp.microsecond
-    if us == 0:
-        ts_str = timestamp.strftime("%Y-%m-%dT%H:%M:%SZ")
-    else:
-        frac = f"{us:06d}".rstrip("0")
-        ts_str = timestamp.strftime(f"%Y-%m-%dT%H:%M:%S.{frac}Z")
+    # The timestamp enters the message in canonical timestamp form (§5.3).
+    ts_str = canonical_timestamp(timestamp)
 
     if dependencies_hash:
         # New formula — binds identity + AI-BOM + both content hashes + timestamp

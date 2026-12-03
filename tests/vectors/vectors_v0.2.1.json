@@ -1,0 +1,160 @@
+{
+  "spec": "https://agenttrustprotocol.org/spec/v0.2",
+  "spec_version": "0.2.1",
+  "canonical_json": [
+    {
+      "name": "key_order_nested",
+      "input": "{\"b\":1,\"a\":{\"z\":true,\"y\":null,\"x\":[3,2,1]}}",
+      "canonical": "{\"a\":{\"x\":[3,2,1],\"y\":null,\"z\":true},\"b\":1}",
+      "hash": "sha256:e14c82af9f23ac9ed329e4a6685af7ef07cfb49ffc84a0331b926d03f80af8fa"
+    },
+    {
+      "name": "key_order_non_ascii",
+      "input": "{\"é\":1,\"z\":2,\"A\":3,\"a\":4}",
+      "canonical": "{\"A\":3,\"a\":4,\"z\":2,\"é\":1}",
+      "hash": "sha256:5bed303ab65d461fdba6f1f905b2433b6462f29fc129d54498f86ba1aae07df4"
+    },
+    {
+      "name": "strings_unescaped_non_ascii_and_html",
+      "input": "{\"s\":\"café <a&b> ünïcødé ✓\"}",
+      "canonical": "{\"s\":\"café <a&b> ünïcødé ✓\"}",
+      "hash": "sha256:08ee9fa1824a78f55ec770d8ccf8fd27c164cd219a454c6531e25a43b644f18b"
+    },
+    {
+      "name": "strings_required_escapes",
+      "input": "{\"s\":\"quote\\\" backslash\\\\ nl\\n tab\\t ctrl\\u0001 del\\u007f\"}",
+      "canonical": "{\"s\":\"quote\\\" backslash\\\\ nl\\n tab\\t ctrl\\u0001 del\"}",
+      "hash": "sha256:53d29f18d2abf9138e86febf10646bacec512415d80fc6ef6e9c5dcf206f7813"
+    },
+    {
+      "name": "numbers",
+      "input": "{\"int\":100,\"neg\":-7,\"one_point_zero\":1.0,\"half\":0.5,\"small\":1e-7,\"large\":1e21,\"zero\":0}",
+      "canonical": "{\"half\":0.5,\"int\":100,\"large\":1e+21,\"neg\":-7,\"one_point_zero\":1,\"small\":1e-7,\"zero\":0}",
+      "hash": "sha256:2bf28fec2b86ef5700a9f27df25b66c1efd286f92b39265034310d4f208b1b67"
+    },
+    {
+      "name": "whitespace_removed",
+      "input": "{ \"a\" : [ 1 , 2 ] ,\n \"b\" : { } , \"c\" : [ ] }",
+      "canonical": "{\"a\":[1,2],\"b\":{},\"c\":[]}",
+      "hash": "sha256:71f0e29102a2da0a704ececa3e83a21f8e85b3b7d275d003ca8c96f0e5d7183e"
+    },
+    {
+      "name": "invocation",
+      "input": "{\"method\":\"query\",\"trigger\":{\"source\":\"user_api\",\"requester_system_uri\":\"https://exchange.example.com/systems/xyz\",\"authenticated\":true},\"input\":{\"query\":\"Résumé of <patient> & labs?\",\"context\":{},\"parameters\":{\"temperature\":0.7,\"max_tokens\":512}}}",
+      "canonical": "{\"input\":{\"context\":{},\"parameters\":{\"max_tokens\":512,\"temperature\":0.7},\"query\":\"Résumé of <patient> & labs?\"},\"method\":\"query\",\"trigger\":{\"authenticated\":true,\"requester_system_uri\":\"https://exchange.example.com/systems/xyz\",\"source\":\"user_api\"}}",
+      "hash": "sha256:e005c5534cb8a7938126f3f124c8a91392e7460b563477178ad4ea119731b38c"
+    },
+    {
+      "name": "outcome",
+      "input": "{\"result\":{\"response\":\"Diagnosis: “stable”\",\"actions\":[]},\"status\":\"success\",\"error\":null}",
+      "canonical": "{\"error\":null,\"result\":{\"actions\":[],\"response\":\"Diagnosis: “stable”\"},\"status\":\"success\"}",
+      "hash": "sha256:16249332061032857f6bb41db8e63dd8d4318b911fb3dc514ee4708a6e8ca8e7"
+    },
+    {
+      "name": "dependencies_empty",
+      "input": "[]",
+      "canonical": "[]",
+      "hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+    },
+    {
+      "name": "dependencies_with_evaluations",
+      "input": "[{\"system_uri\":\"https://exchange.example.com/systems/lab_analyzer\",\"task_id\":\"0b6d2e91-4c8f-4c1a-9e57-3f2a8d1b7c44\",\"evaluations\":[{\"evaluation_type\":\"integrity\",\"evaluation_result\":\"verified\",\"evaluated_at\":\"2026-02-07T10:30:01.234Z\"},{\"evaluation_type\":\"quality\",\"evaluation_policy\":\"internal-qa-v1\",\"evaluation_result\":\"passed\",\"evaluated_at\":\"2026-02-07T10:30:02Z\"}]}]",
+      "canonical": "[{\"evaluations\":[{\"evaluated_at\":\"2026-02-07T10:30:01.234Z\",\"evaluation_result\":\"verified\",\"evaluation_type\":\"integrity\"},{\"evaluated_at\":\"2026-02-07T10:30:02Z\",\"evaluation_policy\":\"internal-qa-v1\",\"evaluation_result\":\"passed\",\"evaluation_type\":\"quality\"}],\"system_uri\":\"https://exchange.example.com/systems/lab_analyzer\",\"task_id\":\"0b6d2e91-4c8f-4c1a-9e57-3f2a8d1b7c44\"}]",
+      "hash": "sha256:2414665f56566587bf8fa9c7780925b04d0c95aaa1c82ae77e9b7ee986a0f165"
+    }
+  ],
+  "timestamps": [
+    {
+      "input": "2026-02-07T10:30:00.123Z",
+      "canonical": "2026-02-07T10:30:00.123Z"
+    },
+    {
+      "input": "2026-02-07T10:30:00.120000Z",
+      "canonical": "2026-02-07T10:30:00.12Z"
+    },
+    {
+      "input": "2026-02-07T10:30:00.000Z",
+      "canonical": "2026-02-07T10:30:00Z"
+    },
+    {
+      "input": "2026-02-07T10:30:00Z",
+      "canonical": "2026-02-07T10:30:00Z"
+    },
+    {
+      "input": "2026-02-07T11:30:00.123456+01:00",
+      "canonical": "2026-02-07T10:30:00.123456Z"
+    },
+    {
+      "input": "2026-02-07T10:30:00.123456789Z",
+      "canonical": "2026-02-07T10:30:00.123456Z"
+    },
+    {
+      "input": "2026-02-07T10:30:00.000001+00:00",
+      "canonical": "2026-02-07T10:30:00.000001Z"
+    }
+  ],
+  "proof_hash": [
+    {
+      "system_uri": "https://exchange.example.com/systems/a1b2b3",
+      "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+      "invocation_hash": "sha256:e005c5534cb8a7938126f3f124c8a91392e7460b563477178ad4ea119731b38c",
+      "outcome_hash": "sha256:16249332061032857f6bb41db8e63dd8d4318b911fb3dc514ee4708a6e8ca8e7",
+      "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      "timestamp": "2026-02-07T10:30:00.123Z",
+      "message": "https://exchange.example.com/systems/a1b2b3|1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a|sha256:e005c5534cb8a7938126f3f124c8a91392e7460b563477178ad4ea119731b38c|sha256:16249332061032857f6bb41db8e63dd8d4318b911fb3dc514ee4708a6e8ca8e7|sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945|2026-02-07T10:30:00.123Z",
+      "proof_hash": "645b27d41ebf1c4379682227512c863438ef8c7c7daf0959e7223ddf2d206c07"
+    },
+    {
+      "system_uri": "https://exchange.example.com/systems/a1b2b3",
+      "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+      "invocation_hash": "sha256:e005c5534cb8a7938126f3f124c8a91392e7460b563477178ad4ea119731b38c",
+      "outcome_hash": "sha256:16249332061032857f6bb41db8e63dd8d4318b911fb3dc514ee4708a6e8ca8e7",
+      "dependencies_hash": "sha256:2414665f56566587bf8fa9c7780925b04d0c95aaa1c82ae77e9b7ee986a0f165",
+      "timestamp": "2026-02-07T11:30:00.120000+01:00",
+      "message": "https://exchange.example.com/systems/a1b2b3|1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a|sha256:e005c5534cb8a7938126f3f124c8a91392e7460b563477178ad4ea119731b38c|sha256:16249332061032857f6bb41db8e63dd8d4318b911fb3dc514ee4708a6e8ca8e7|sha256:2414665f56566587bf8fa9c7780925b04d0c95aaa1c82ae77e9b7ee986a0f165|2026-02-07T10:30:00.12Z",
+      "proof_hash": "3899d200a627f42b9d1c77d717674ba1ee71b30bc2fe4a2e01f428dc7eb00450"
+    }
+  ],
+  "countersignature": {
+    "algorithm": "Ed25519",
+    "private_key_seed_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "public_key_hex": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+    "cases": [
+      {
+        "commit_id": "5d1c2b3a-7e8f-4a9b-8c0d-1e2f3a4b5c6d",
+        "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+        "system_id": "a1b2b3",
+        "proof_hash": "645b27d41ebf1c4379682227512c863438ef8c7c7daf0959e7223ddf2d206c07",
+        "cataloged_at": "2026-02-07T10:30:00.41Z",
+        "message": "5d1c2b3a-7e8f-4a9b-8c0d-1e2f3a4b5c6d|1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a|a1b2b3|645b27d41ebf1c4379682227512c863438ef8c7c7daf0959e7223ddf2d206c07|2026-02-07T10:30:00.41Z",
+        "signature": "5yZkC2XxDVFk37kf4fY7sPNXDzPrhXWPgF12XYUmREBPp9qC25UkyDoh4c233db6q9XmueCLX4j2BuvWcgh2puvF"
+      },
+      {
+        "commit_id": "5d1c2b3a-7e8f-4a9b-8c0d-1e2f3a4b5c6d",
+        "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+        "system_id": "a1b2b3",
+        "proof_hash": "3899d200a627f42b9d1c77d717674ba1ee71b30bc2fe4a2e01f428dc7eb00450",
+        "cataloged_at": "2026-02-07T10:30:00Z",
+        "message": "5d1c2b3a-7e8f-4a9b-8c0d-1e2f3a4b5c6d|1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a|a1b2b3|3899d200a627f42b9d1c77d717674ba1ee71b30bc2fe4a2e01f428dc7eb00450|2026-02-07T10:30:00Z",
+        "signature": "2LKznUZ8RbGk2kFW6WuwznKPp3KvojccD9e7PjLKnVTDqAMedxoVZZA54yFarDjmsoyzpNx45wZVkn9ak8RZ87px"
+      }
+    ],
+    "negative": [
+      {
+        "name": "tampered_proof_hash",
+        "mutate": "proof_hash",
+        "expect": "invalid"
+      },
+      {
+        "name": "tampered_cataloged_at",
+        "mutate": "cataloged_at",
+        "expect": "invalid"
+      },
+      {
+        "name": "wrong_public_key",
+        "mutate": "public_key",
+        "expect": "invalid"
+      }
+    ]
+  }
+}
