@@ -71,7 +71,12 @@ ChallengePolicy = Callable[[System, dict[str, Any]], bool | Awaitable[bool]]
 
 
 def challenge_result(proof: Proof) -> dict[str, Any]:
-    """Return the authorized challenge result: the full Proof of spec §5.1 (§12.2)."""
+    """
+    Serialize a newly built Proof as a challenge result (spec §5.1, §12.2).
+
+    For a stored Proof use ``ProofStore.get_record`` instead, which returns the
+    Proof exactly as recorded.
+    """
     return proof.model_dump(mode="json")
 
 
@@ -160,21 +165,20 @@ class ChallengeHandler:
             return denial
 
         try:
-            stored_proof = await self.proof_store.get(task_id)
+            # Returned exactly as recorded — never re-serialized or rewritten (§12.2).
+            record = await self.proof_store.get_record(task_id)
         except ATPProofExpiredError:
             return _error(request_id, PROOF_EXPIRED, "Proof expired", "ttl_expired")
         except ATPStorageError as e:
             logger.error(f"Challenge for task {task_id}: proof store error: {e}")
             return _error(request_id, INTERNAL_ERROR, "Internal error")
 
-        if stored_proof is not None and stored_proof.expires_at < datetime.now(UTC):
-            return _error(request_id, PROOF_EXPIRED, "Proof expired", "ttl_expired")
-        if stored_proof is None:
+        if record is None:
             if await self._expired(task_id):
                 return _error(request_id, PROOF_EXPIRED, "Proof expired", "ttl_expired")
             return _error(request_id, PROOF_NOT_FOUND, "Proof not found", "not_found")
 
-        return {"jsonrpc": "2.0", "result": challenge_result(stored_proof), "id": request_id}
+        return {"jsonrpc": "2.0", "result": record, "id": request_id}
 
     async def _expired(self, task_id: str) -> bool:
         """
@@ -216,9 +220,17 @@ class ChallengeHandler:
                 request_id, CHALLENGE_DENIED, "Challenge denied", "challenger system_id missing"
             )
 
-        own_exchange = self.exchange.config.exchange_url or ""
         presented_exchange = challenger.get("atp_exchange_url")
-        if presented_exchange and not _same_exchange(presented_exchange, own_exchange):
+        if not isinstance(presented_exchange, str) or not presented_exchange:
+            # A missing atp_exchange_url is a missing identity (§12.2).
+            return _error(
+                request_id,
+                CHALLENGE_DENIED,
+                "Challenge denied",
+                "challenger atp_exchange_url missing",
+            )
+        own_exchange = self.exchange.config.exchange_url or ""
+        if not _same_exchange(presented_exchange, own_exchange):
             return _error(
                 request_id,
                 EXCHANGE_NOT_RECOGNIZED,

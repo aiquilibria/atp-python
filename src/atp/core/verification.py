@@ -18,7 +18,10 @@ def check_proof_hashes(proof: Any) -> tuple[bool, str]:
     Check a received full Proof against its own declared hashes (§9.2, locally).
 
     Hashes ``invocation``, ``outcome``, and ``dependencies`` as received and
-    compares them with ``cryptography``.
+    compares them with the hashes ``cryptography`` declares. A declared
+    ``dependencies_hash`` may be absent (local records written by SDK 0.2.0
+    never stored one); ``compare_with_sketch`` still checks the dependencies
+    against the committed sketch.
 
     Returns:
         ``(ok, message)``
@@ -43,14 +46,16 @@ def check_proof_hashes(proof: Any) -> tuple[bool, str]:
             computed = hash_with_prefix(proof[member])
         except Exception as e:  # not representable as canonical JSON
             return False, f"Proof {label} cannot be canonicalized: {e}"
-        if computed != crypto.get(f"{member}_hash"):
+        declared = crypto.get(f"{member}_hash")
+        if (declared is not None or member != "dependencies") and computed != declared:
             return False, f"Proof {label} hash mismatch (proof is invalid)"
     return True, "Proof hashes are consistent"
 
 
 def compare_with_sketch(proof: dict[str, Any], sketch: ProofSketch) -> tuple[bool, str]:
     """
-    Compare a received Proof's hashes with the committed Proof Sketch (§9.2).
+    Compare the hashes of a received Proof's objects, computed as received, with
+    the committed Proof Sketch (§9.2 steps 1–6).
 
     Call after ``check_proof_hashes`` has passed.
 
@@ -60,13 +65,12 @@ def compare_with_sketch(proof: dict[str, Any], sketch: ProofSketch) -> tuple[boo
     meta = proof.get("atp_metadata") or {}
     if isinstance(meta, dict) and meta.get("task_id") not in (None, sketch.atp_metadata.task_id):
         return False, "Task id doesn't match ATP Exchange"
-    crypto = proof["cryptography"]
     committed = sketch.cryptography
-    if crypto.get("invocation_hash") != committed.invocation_hash:
+    if hash_with_prefix(proof["invocation"]) != committed.invocation_hash:
         return False, "Invocation hash doesn't match ATP Exchange"
-    if crypto.get("outcome_hash") != committed.outcome_hash:
+    if hash_with_prefix(proof["outcome"]) != committed.outcome_hash:
         return False, "Outcome hash doesn't match ATP Exchange"
-    if crypto.get("dependencies_hash") != committed.dependencies_hash:
+    if hash_with_prefix(proof["dependencies"]) != committed.dependencies_hash:
         return False, "Dependencies hash doesn't match ATP Exchange"
     return True, "Proof matches the committed Proof Sketch"
 

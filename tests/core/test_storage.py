@@ -65,7 +65,7 @@ async def test_list_proofs(proof_store):
 @pytest.mark.asyncio
 async def test_expired_proof_not_returned_and_tombstoned(proof_store):
     expired = make_proof(expires_in=timedelta(seconds=-60))
-    proof_store.proofs[expired.task_id] = expired
+    await proof_store.save(expired)
     with pytest.raises(ATPProofExpiredError):
         await proof_store.get(expired.task_id)
     # Deleted, but remembered as expired (spec §12.2: -32002, not -32001).
@@ -77,7 +77,7 @@ async def test_expired_proof_not_returned_and_tombstoned(proof_store):
 @pytest.mark.asyncio
 async def test_saving_again_clears_tombstone(proof_store):
     expired = make_proof(expires_in=timedelta(seconds=-60))
-    proof_store.proofs[expired.task_id] = expired
+    await proof_store.save(expired)
     with pytest.raises(ATPProofExpiredError):
         await proof_store.get(expired.task_id)
     await proof_store.save(make_proof(task_id=expired.task_id))
@@ -86,8 +86,8 @@ async def test_saving_again_clears_tombstone(proof_store):
 
 @pytest.mark.asyncio
 async def test_garbage_collection(proof_store):
-    proof_store.proofs["valid"] = make_proof(task_id="valid")
-    proof_store.proofs["expired"] = make_proof(task_id="expired", expires_in=timedelta(seconds=-60))
+    await proof_store.save(make_proof(task_id="valid"))
+    await proof_store.save(make_proof(task_id="expired", expires_in=timedelta(seconds=-60)))
     assert await proof_store.get("valid") is not None
     with pytest.raises(ATPProofExpiredError):
         await proof_store.get("expired")

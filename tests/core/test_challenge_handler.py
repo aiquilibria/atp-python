@@ -179,6 +179,19 @@ async def test_foreign_exchange_is_32004(handler, exchange):
     exchange.get_system.assert_not_awaited()
 
 
+async def test_missing_exchange_url_is_missing_identity_32003(handler, exchange):
+    challenger = {k: v for k, v in CHALLENGER.items() if k != "atp_exchange_url"}
+    response = await handler.handle(_request(challenger=challenger))
+    assert response["error"]["code"] == -32003
+    assert "atp_exchange_url" in response["error"]["data"]["reason"]
+    exchange.get_system.assert_not_awaited()
+
+
+async def test_result_is_the_record_as_stored(handler, store):
+    response = await handler.handle(_request())
+    assert response["result"] == await store.get_record(TASK_ID)
+
+
 async def test_exchange_url_trailing_slash_is_tolerated(handler):
     challenger = {**CHALLENGER, "atp_exchange_url": EXCHANGE + "/"}
     response = await handler.handle(_request(challenger=challenger))

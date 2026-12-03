@@ -257,7 +257,7 @@ def compute_proof_hash(
     task_id: str,
     invocation_hash: str,
     outcome_hash: str,
-    dependencies_hash: str,
+    dependencies_hash: str | None,
     timestamp: "datetime | str",
 ) -> str: ...
 

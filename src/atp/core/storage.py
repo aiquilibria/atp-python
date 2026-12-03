@@ -4,12 +4,18 @@ ATP Proof Storage
 Local storage of full Proofs (spec v0.2.1 §5.1) for challenge-response.
 Follows A2A's TaskStore pattern with abstract base class and implementations.
 
+Stores keep each Proof as the JSON record written when the Task executed and
+return that record unchanged (``get_record``): a target answers a Challenge with
+the Proof exactly as recorded and never rewrites it (§12.2). ``get`` parses the
+record into a ``Proof`` for local use.
+
 When a Proof is deleted because its retention window ended, the store keeps a
 tombstone (task_id, expires_at) so that a later Challenge can be answered with
 ``-32002`` (expired) rather than ``-32001`` (never existed), as §12.2 requires.
 """
 
 import asyncio
+import copy
 import json
 import logging
 from abc import ABC, abstractmethod
@@ -21,8 +27,7 @@ import aiosqlite
 
 from atp.core.config import ATPConfig
 from atp.core.exceptions import ATPProofExpiredError, ATPStorageError
-from atp.core.hashing import compute_dependencies_hash
-from atp.core.models import ATPMetadata, Cryptography, Proof, ProofStorage
+from atp.core.models import Proof
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +56,16 @@ class ProofStore(ABC):
     async def list(self) -> list[str]:
         """List all stored proof task_ids."""
 
+    async def get_record(self, task_id: str) -> dict[str, Any] | None:
+        """
+        Return the Proof exactly as recorded (JSON), for a Challenge response.
+
+        Raises ``ATPProofExpiredError`` once expired. The built-in stores return
+        the stored record unchanged; this default serializes ``get()``.
+        """
+        proof = await self.get(task_id)
+        return proof.model_dump(mode="json") if proof is not None else None
+
     async def expired_at(self, task_id: str) -> datetime | None:
         """
         Return the expiry of a Proof deleted when its retention window ended,
@@ -61,43 +76,42 @@ class ProofStore(ABC):
         return None
 
 
-def proof_from_record(data: dict[str, Any]) -> Proof:
+def record_layout(data: dict[str, Any]) -> dict[str, Any]:
     """
-    Parse a stored record into a ``Proof``.
+    Map a stored record onto the §5.1 Proof layout without changing what was recorded.
 
-    Accepts the §5.1 Proof and, for stores written by SDK 0.2.0, the earlier
-    ``{proof_data: {task, dependencies}, created_at, expires_at}`` record. An
-    earlier record carries no classification; its dependencies hash is
-    recomputed from its dependency entries.
+    A §5.1 record is returned as is. A record written by SDK 0.2.0
+    (``{proof_data: {task, dependencies}, created_at, expires_at}``) has its
+    container rearranged only: ``invocation``, ``outcome``, ``dependencies``, the
+    recorded hashes, and every recorded value pass through untouched. Nothing is
+    recomputed and nothing is added — in particular no classification and no
+    ``dependencies_hash``, which such records never stored (§12.2).
     """
     if "proof_data" not in data:
-        return Proof.model_validate(data)
+        return data
     task = data["proof_data"]["task"]
-    deps = data["proof_data"].get("dependencies") or []
-    created_at = datetime.fromisoformat(data["created_at"])
-    expires_at = datetime.fromisoformat(data["expires_at"])
-    return Proof(
-        atp_metadata=ATPMetadata(
-            spec_version="0.2.0",
-            system_uri=task["system_uri"],
-            system_type=task.get("system_type", "agent"),
-            task_id=task["task_id"],
-        ),
-        invocation=task["invocation"],
-        outcome=task["outcome"],
-        dependencies=deps,
-        cryptography=Cryptography(
-            invocation_hash=task["invocation_hash"],
-            outcome_hash=task["outcome_hash"],
-            dependencies_hash=compute_dependencies_hash(deps),
-        ),
-        timestamp=task["timestamp"],
-        storage=ProofStorage(
-            created_at=created_at,
-            ttl_days=int((expires_at - created_at).total_seconds()) // 86400,
-            expires_at=expires_at,
-        ),
-    )
+    meta = {k: task[k] for k in ("system_uri", "system_type", "task_id") if k in task}
+    crypto = {k: task[k] for k in ("invocation_hash", "outcome_hash") if k in task}
+    storage = {k: data[k] for k in ("created_at", "expires_at") if k in data}
+    return {
+        "atp_metadata": meta,
+        "invocation": task["invocation"],
+        "outcome": task["outcome"],
+        "dependencies": data["proof_data"].get("dependencies", []),
+        "cryptography": crypto,
+        "timestamp": task["timestamp"],
+        "storage": storage,
+    }
+
+
+def proof_from_record(data: dict[str, Any]) -> Proof:
+    """Parse a stored record (§5.1, or SDK 0.2.0 via ``record_layout``) into a ``Proof``."""
+    return Proof.model_validate(record_layout(data))
+
+
+def _record_expires_at(record: dict[str, Any]) -> datetime:
+    expires_at = datetime.fromisoformat(record["storage"]["expires_at"].replace("Z", "+00:00"))
+    return expires_at if expires_at.tzinfo else expires_at.replace(tzinfo=UTC)
 
 
 class InMemoryProofStore(ProofStore):
@@ -123,7 +137,8 @@ class InMemoryProofStore(ProofStore):
         Args:
             config: ATP configuration with TTL settings
         """
-        self.proofs: dict[str, Proof] = {}
+        # task_id -> the Proof as recorded (JSON), returned unchanged
+        self.proofs: dict[str, dict[str, Any]] = {}
         self.tombstones: dict[str, datetime] = {}  # task_id -> expires_at
         self.config = config
         self.lock = asyncio.Lock()
@@ -159,8 +174,9 @@ class InMemoryProofStore(ProofStore):
 
             task_id = proof.task_id
 
+            record = proof.model_dump(mode="json")
             async with self.lock:
-                self.proofs[task_id] = proof
+                self.proofs[task_id] = record
                 self.tombstones.pop(task_id, None)
 
             logger.debug(f"Saved proof for task {task_id} (expires: {proof.expires_at})")
@@ -173,40 +189,34 @@ class InMemoryProofStore(ProofStore):
         """
         Retrieve a proof by task_id.
 
-        Checks TTL and automatically deletes expired proofs.
-
-        Args:
-            task_id: Task identifier
-            context: Optional server call context (unused)
-
-        Returns:
-            Proof if found and not expired, None otherwise
+        Checks TTL and automatically deletes expired proofs (keeping a tombstone).
 
         Raises:
             ATPProofExpiredError: If proof is found but expired
             ATPStorageError: If storage operation fails
         """
+        record = await self.get_record(task_id)
+        return proof_from_record(record) if record is not None else None
+
+    async def get_record(self, task_id: str) -> dict[str, Any] | None:
+        """Return the Proof exactly as recorded; raises ``ATPProofExpiredError`` once expired."""
         try:
             async with self.lock:
-                stored_proof = self.proofs.get(task_id)
+                record = self.proofs.get(task_id)
 
-            if not stored_proof:
+            if record is None:
                 return None
 
-            # Check expiration
-            now = datetime.now(UTC)
-            if stored_proof.expires_at < now:
+            expires_at = _record_expires_at(record)
+            if expires_at < datetime.now(UTC):
                 logger.warning(f"Proof for task {task_id} has expired")
                 # Delete expired proof, keeping a tombstone
                 await self.delete(task_id)
                 async with self.lock:
-                    self.tombstones[task_id] = stored_proof.expires_at
-                raise ATPProofExpiredError(
-                    f"Proof for task {task_id} expired at {stored_proof.expires_at}"
-                )
+                    self.tombstones[task_id] = expires_at
+                raise ATPProofExpiredError(f"Proof for task {task_id} expired at {expires_at}")
 
-            logger.debug(f"Retrieved proof for task {task_id}")
-            return stored_proof
+            return copy.deepcopy(record)
 
         except ATPProofExpiredError:
             raise
@@ -463,13 +473,19 @@ class SQLiteProofStore(ProofStore):
             await conn.close()
 
     async def get(self, task_id: str) -> Proof | None:
+        """Retrieve a proof by task_id (parsed from the stored record)."""
+        record = await self.get_record(task_id)
+        return proof_from_record(record) if record is not None else None
+
+    async def get_record(self, task_id: str) -> dict[str, Any] | None:
         """
-        Retrieve a proof by task_id.
+        Return the Proof exactly as recorded, mapped to the §5.1 layout for
+        records written by SDK 0.2.0 (``record_layout``).
 
         Expired proofs are deleted and ``ATPProofExpiredError`` is raised.
 
         Returns:
-            The ``Proof`` if found and not expired; ``None`` if not found.
+            The record if found and not expired; ``None`` if not found.
 
         Raises:
             ATPProofExpiredError: If the proof exists but has passed its TTL.
@@ -503,9 +519,9 @@ class SQLiteProofStore(ProofStore):
                 await self.delete(task_id)
                 raise ATPProofExpiredError(f"Proof for task {task_id} expired at {expires_at}")
 
-            proof = proof_from_record(json.loads(row["proof_json"]))
+            record = record_layout(json.loads(row["proof_json"]))
             logger.debug(f"SQLiteProofStore: retrieved proof for task {task_id}")
-            return proof
+            return record
 
         except (ATPProofExpiredError, ATPStorageError):
             raise

@@ -187,14 +187,16 @@ class Cryptography(BaseModel):
         invocation_hash: sha256: prefixed hash of the recorded invocation
         outcome_hash: sha256: prefixed hash of the recorded outcome
         dependencies_hash: sha256: prefixed hash of the dependencies array
-            (``compute_dependencies_hash``); required — the earlier proof_hash
-            formula without it is retired (spec §5.5)
+            (``compute_dependencies_hash``). Always set on Proofs this SDK
+            creates; absent only in local records written by SDK 0.2.0, which are
+            returned as recorded. ``compute_proof_hash`` rejects a missing value —
+            the formula without it is retired (spec §5.5).
     """
 
     algorithm: str = "SHA-256"
     invocation_hash: str  # "sha256:" + 64 lowercase hex chars
     outcome_hash: str  # "sha256:" + 64 lowercase hex chars
-    dependencies_hash: str  # "sha256:" + 64 lowercase hex chars
+    dependencies_hash: str | None = None  # "sha256:" + 64 lowercase hex chars
 
 
 class ProofSketch(BaseModel):
@@ -464,10 +466,14 @@ ATPSystemIdentity = ATPIdentity
 
 
 class ProofStorage(BaseModel):
-    """Local retention metadata of a full Proof (spec §5.1 ``storage``)."""
+    """
+    Local retention metadata of a full Proof (spec §5.1 ``storage``).
+
+    ``expires_at`` governs retention; ``ttl_days`` is informational.
+    """
 
     created_at: CanonicalDatetime
-    ttl_days: int
+    ttl_days: int | None = None
     expires_at: CanonicalDatetime
 
 

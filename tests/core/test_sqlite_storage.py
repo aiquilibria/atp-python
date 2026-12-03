@@ -7,6 +7,7 @@ instances, reading records written by SDK 0.2.0).
 """
 
 import asyncio
+import hashlib
 import json
 from datetime import UTC, datetime, timedelta
 
@@ -16,7 +17,6 @@ import pytest_asyncio
 
 from atp.core.config import ATPConfig
 from atp.core.exceptions import ATPProofExpiredError
-from atp.core.hashing import hash_with_prefix
 from atp.core.models import Dependency
 from atp.core.storage import SQLiteProofStore
 from tests.core._factory import make_proof
@@ -168,44 +168,142 @@ async def test_db_directory_created_automatically(config, tmp_path):
         await store.stop()
 
 
-@pytest.mark.asyncio
-async def test_reads_records_written_by_sdk_0_2_0(proof_store, db_path):
-    """Rows in the earlier {proof_data: {task}, created_at, expires_at} form still load."""
-    await proof_store.list()  # create the schema
+def _sdk_0_2_0_hash(data) -> str:
+    """The canonicalization SDK 0.2.0 used (sorted keys, compact, ASCII-escaped)."""
+    text = json.dumps(data, sort_keys=True, separators=(",", ":"))
+    return "sha256:" + hashlib.sha256(text.encode()).hexdigest()
+
+
+def _legacy_record(now: datetime, expires: datetime) -> dict:
     inv = {"method": "query", "trigger": {"type": "user_message"}, "input": {"query": "q"}}
     out = {"response": {"text": "a"}, "status": "success", "actions": [], "error": None}
-    now = datetime.now(UTC)
-    expires = now + timedelta(hours=1)
-    legacy = {
+    return {
         "proof_data": {
             "task": {
-                "system_uri": "http://localhost:8080/systems/old",
+                "system_uri": "https://exchange.example.com/systems/old",
                 "system_type": "agent",
-                "task_id": "legacy-task",
+                "task_id": LEGACY_TASK,
                 "invocation": inv,
-                "invocation_hash": hash_with_prefix(inv),
+                "invocation_hash": _sdk_0_2_0_hash(inv),
                 "outcome": out,
-                "outcome_hash": hash_with_prefix(out),
+                "outcome_hash": _sdk_0_2_0_hash(out),
                 "timestamp": now.isoformat(),
                 "trust_level": "Unverified",
             },
-            "dependencies": [],
+            "dependencies": [LEGACY_DEP],
         },
         "created_at": now.isoformat(),
         "expires_at": expires.isoformat(),
     }
+
+
+LEGACY_TASK = "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a"
+LEGACY_DEP = {
+    "system_uri": "https://exchange.example.com/systems/lab",
+    "task_id": "0b6d2e91-4c8f-4c1a-9e57-3f2a8d1b7c44",
+    "evaluations": [
+        {
+            "evaluation_type": "integrity",
+            "evaluation_result": "verified",
+            "evaluated_at": "2026-02-07T10:30:01.234Z",
+        }
+    ],
+}
+
+
+async def _insert_raw(db_path: str, task_id: str, record: dict, expires: datetime) -> None:
     async with aiosqlite.connect(db_path) as conn:
         await conn.execute(
             "INSERT INTO atp_proofs (task_id, proof_json, expires_at) VALUES (?, ?, ?)",
-            ("legacy-task", json.dumps(legacy), expires.isoformat()),
+            (task_id, json.dumps(record), expires.isoformat()),
         )
         await conn.commit()
 
-    proof = await proof_store.get("legacy-task")
-    assert proof is not None
-    # Recorded objects are carried over exactly as recorded, hashes intact.
-    assert proof.invocation == inv and proof.outcome == out
-    assert proof.cryptography.invocation_hash == hash_with_prefix(inv)
-    assert proof.cryptography.outcome_hash == hash_with_prefix(out)
-    assert proof.atp_metadata.system_uri == "http://localhost:8080/systems/old"
-    assert proof.expires_at == expires
+
+@pytest.mark.asyncio
+async def test_sdk_0_2_0_record_is_returned_as_recorded(proof_store, db_path):
+    """Only the container is mapped to §5.1; recorded objects and hashes pass through."""
+    await proof_store.list()  # create the schema
+    now = datetime.now(UTC)
+    expires = now + timedelta(hours=1)
+    legacy = _legacy_record(now, expires)
+    await _insert_raw(db_path, LEGACY_TASK, legacy, expires)
+
+    record = await proof_store.get_record(LEGACY_TASK)
+    task = legacy["proof_data"]["task"]
+    assert record["invocation"] == task["invocation"]
+    assert record["outcome"] == task["outcome"]
+    assert record["dependencies"] == [LEGACY_DEP]
+    # Recorded hash values only: nothing recomputed, nothing added.
+    assert record["cryptography"] == {
+        "invocation_hash": task["invocation_hash"],
+        "outcome_hash": task["outcome_hash"],
+    }
+    assert "classification" not in record["atp_metadata"]
+    assert record["timestamp"] == task["timestamp"]
+    assert record["storage"] == {"created_at": legacy["created_at"], "expires_at": legacy["expires_at"]}
+
+    # The parsed view loads too.
+    proof = await proof_store.get(LEGACY_TASK)
+    assert proof is not None and proof.cryptography.dependencies_hash is None
+
+
+@pytest.mark.asyncio
+async def test_sdk_0_2_0_record_verifies_against_its_original_hashes(config, proof_store, db_path):
+    """A Challenge for a legacy record passes §9.2 against the sketch SDK 0.2.0 committed."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from atp.core import ATPClient, ChallengeHandler
+    from atp.core.models import ProofSketch, System
+
+    await proof_store.list()
+    now = datetime.now(UTC)
+    expires = now + timedelta(hours=1)
+    legacy = _legacy_record(now, expires)
+    await _insert_raw(db_path, LEGACY_TASK, legacy, expires)
+    task = legacy["proof_data"]["task"]
+
+    # The sketch SDK 0.2.0 committed, with its own canonicalization.
+    sketch = ProofSketch.model_validate(
+        {
+            "atp_metadata": {
+                "spec_version": "0.2.0",
+                "system_uri": task["system_uri"],
+                "system_type": "agent",
+                "task_id": LEGACY_TASK,
+            },
+            "dependencies": [LEGACY_DEP],
+            "cryptography": {
+                "invocation_hash": task["invocation_hash"],
+                "outcome_hash": task["outcome_hash"],
+                "dependencies_hash": _sdk_0_2_0_hash([LEGACY_DEP]),
+            },
+            "timestamp": task["timestamp"],
+        }
+    )
+
+    target = ATPClient(ATPConfig(api_key="k", exchange_url="https://exchange.example.com"))
+    target.get_system = AsyncMock(
+        return_value=System(system_id="c9", type="agent", name="c", created_at=now)
+    )
+    response = await ChallengeHandler(proof_store, target).handle(
+        {
+            "jsonrpc": "2.0",
+            "method": "atp.challenge",
+            "params": {
+                "task_id": LEGACY_TASK,
+                "challenger": {"system_id": "c9", "atp_exchange_url": "https://exchange.example.com"},
+            },
+            "id": 1,
+        }
+    )
+    received = json.loads(json.dumps(response["result"]))  # over the wire
+
+    challenger = ATPClient(ATPConfig(api_key="k", exchange_url="https://exchange.example.com"))
+    challenger.get_commit_by_system_and_task = AsyncMock(
+        return_value=SimpleNamespace(proof_sketch=sketch, status=SimpleNamespace(value="confirmed"))
+    )
+    verified, message, definite = await challenger._verify_raw(received)
+    assert verified, message
+    assert definite
