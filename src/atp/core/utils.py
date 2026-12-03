@@ -24,7 +24,13 @@ from atp.core.models import (
     IntegrityAssessment,
     Proof,
 )
-from atp.core.proof import build_invocation, build_outcome, build_proof, new_task_id
+from atp.core.proof import (
+    build_invocation,
+    build_outcome,
+    build_proof,
+    build_response_context,
+    new_task_id,
+)
 from atp.core.storage import ProofStore
 from atp.core.verification import check_proof_hashes, compare_with_sketch
 
@@ -171,6 +177,16 @@ class ATPTaskContext:
         self.outcome = proof.outcome
         self._committed = True
 
+    def response_context(self) -> dict[str, Any]:
+        """
+        The ATP response context for this task (spec §7.3): ``atp_metadata``
+        identifying the responder and task, and the ``outcome`` exactly as
+        recorded in the Proof. Available once the task has committed.
+        """
+        if self.proof is None:
+            raise RuntimeError("The task has not committed; no recorded outcome yet")
+        return build_response_context(self.proof)
+
     async def __aenter__(self):
         self._task_ctx_token = _current_atp_task.set(self)
         return self
@@ -245,7 +261,9 @@ def atp_response(
             return "4"
 
         result = await my_agent(query="What is 2+2?")
-        # {"atp_task_id": "...", "result": "4", "atp_committed": True}
+        # {"atp_task_id": "...", "result": "4", "atp_committed": True,
+        #  "atp_metadata": {"responder_system_uri": ..., "responder_task_id": ...},
+        #  "outcome": {...the recorded outcome...}}
     """
 
     def decorator(func: Callable) -> Callable:
@@ -265,13 +283,17 @@ def atp_response(
 
                 task.set_response(result)
 
-                if response_wrapper:
-                    return {
-                        "atp_task_id": task.atp_task_id,
-                        "result": result,
-                        "atp_committed": task._committed,
-                    }
+            # The task has committed on leaving the context.
+            if not response_wrapper:
                 return result
+            wrapped: dict[str, Any] = {
+                "atp_task_id": task.atp_task_id,
+                "result": result,
+                "atp_committed": task._committed,
+            }
+            if task.proof is not None:
+                wrapped.update(task.response_context())  # atp_metadata + outcome (§7.3)
+            return wrapped
 
         return wrapper
 

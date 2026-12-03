@@ -62,6 +62,7 @@ from atp.core.proof import (
     build_invocation,
     build_outcome,
     build_proof,
+    build_response_context,
     is_valid_task_id,
     new_task_id,
 )
@@ -138,6 +139,7 @@ __all__ = [
     "build_invocation",
     "build_outcome",
     "build_proof",
+    "build_response_context",
     # Verification
     "verify_outcome",
     "verify_proof",

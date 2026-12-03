@@ -144,6 +144,30 @@ def build_proof(
     )
 
 
+def build_response_context(
+    proof: Proof,
+    assessments: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """
+    Build the ATP response context for a completed Task (spec §7.3)::
+
+        {"atp_metadata": {"responder_system_uri": ..., "responder_task_id": ...},
+         "outcome": <the outcome exactly as recorded in the Proof>}
+
+    The requester recomputes ``outcome_hash`` from this ``outcome`` and compares
+    it with the committed Proof Sketch (§8.2 step 4). ``assessments`` may carry a
+    self-reported integrity level only; Quality and Compliance MUST NOT be
+    self-reported.
+    """
+    meta: dict[str, Any] = {
+        "responder_system_uri": proof.atp_metadata.system_uri,
+        "responder_task_id": proof.task_id,
+    }
+    if assessments:
+        meta["assessments"] = assessments
+    return {"atp_metadata": meta, "outcome": proof.outcome}
+
+
 def new_task_id() -> str:
     """Return a fresh task identifier: a random (version 4) UUID, lowercase (spec §10)."""
     return str(uuid.uuid4())

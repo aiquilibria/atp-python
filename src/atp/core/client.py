@@ -25,7 +25,7 @@ from atp.core.exceptions import (
     ATPRegistrationError,
     ATPVerificationError,
 )
-from atp.core.hashing import canonical_timestamp, compute_proof_hash, hash_with_prefix
+from atp.core.hashing import canonical_timestamp, compute_proof_hash
 from atp.core.models import (
     DEFAULT_CLASSIFICATION,
     AssessmentDimension,
@@ -34,14 +34,16 @@ from atp.core.models import (
     Commit,
     CommitResponse,
     CommitStatus,
+    Dependency,
+    DependencyEvaluation,
     IntegrityAssessment,
     Proof,
     ProofSketch,
     System,
     SystemRegistration,
 )
-from atp.core.proof import build_outcome, is_valid_task_id
-from atp.core.verification import check_proof_hashes, compare_with_sketch
+from atp.core.proof import is_valid_task_id
+from atp.core.verification import check_proof_hashes, compare_with_sketch, verify_outcome
 
 logger = logging.getLogger(__name__)
 
@@ -631,52 +633,89 @@ class ATPClient:
     async def verify_response(
         self,
         commit_id: str | UUID,
-        response_data: str | dict[str, Any],
+        outcome: dict[str, Any],
     ) -> bool:
         """
-        Verify that a response matches its committed hash.
+        Verify a received outcome against the commit's ``outcome_hash`` (spec §8.2).
 
-        Fetches the commit from the Exchange and compares the outcome hash of the
-        provided response against what was committed. The commit is always
-        already confirmed (Ed25519 exchange signature is synchronous).
+        ``outcome`` is the recorded outcome object received in the response
+        context (§7.3); it is hashed exactly as received — never rebuilt from
+        response text.
 
         Args:
-            commit_id: Commit identifier to verify
-            response_data: The full outcome object (spec §5.1), or the response
-                text of a successful task, which is wrapped with ``build_outcome``
+            commit_id: Commit identifier to verify against
+            outcome: The ``outcome`` object from the response
 
         Returns:
-            True if response hash matches commit, False otherwise
+            True if the outcome hash matches the commit, False otherwise
 
         Raises:
-            ATPVerificationError: If verification fails
-            ATPQueryError: If commit not found
-            ATPNetworkError: If network communication fails
+            TypeError: If ``outcome`` is not an object
+            ATPVerificationError: If the commit cannot be fetched
         """
-        try:
-            # Get commit — status is always "confirmed" immediately
-            commit = await self.get_commit(commit_id)
-
-            outcome = (
-                build_outcome(response_data) if isinstance(response_data, str) else response_data
+        if not isinstance(outcome, dict):
+            raise TypeError(
+                "verify_response needs the recorded outcome object (spec §7.3), "
+                "not response text"
             )
-            response_hash = hash_with_prefix(outcome)
-
-            # Compare with outcome_hash in the proof sketch
-            committed_hash = commit.proof_sketch.cryptography.outcome_hash
-
-            if response_hash != committed_hash:
-                logger.warning(
-                    f"Response hash mismatch for commit {commit_id}: "
-                    f"expected {committed_hash}, got {response_hash}"
-                )
-                return False
-
-            logger.info(f"Response verified for commit {commit_id}")
-            return True
-
+        try:
+            commit = await self.get_commit(commit_id)
         except (ATPQueryError, ATPNetworkError) as e:
             raise ATPVerificationError(f"Failed to verify response: {e}")
+        verified, message = verify_outcome(outcome, commit.proof_sketch)
+        if verified:
+            logger.info(f"Response verified for commit {commit_id}")
+        else:
+            logger.warning(f"Response for commit {commit_id}: {message}")
+        return verified
+
+    async def verify_response_context(
+        self,
+        response: dict[str, Any],
+    ) -> tuple[bool, str, Dependency | None]:
+        """
+        Inline verification of a delegated Task's response (spec §7.3, §8.2 step 4).
+
+        Reads ``atp_metadata.responder_system_uri``/``responder_task_id`` and the
+        recorded ``outcome`` from the response, fetches the committed Proof
+        Sketch, and compares ``outcome_hash`` with the hash of the outcome as
+        received. A full check of all three hashes uses ``challenge()``.
+
+        Returns:
+            ``(verified, message, dependency)`` — ``dependency`` is the entry to
+            declare in this system's own Proof (§8.2 step 6), carrying the
+            integrity evaluation; ``None`` when no verdict could be reached
+            (malformed context or Exchange unreachable).
+        """
+        meta = response.get("atp_metadata") if isinstance(response, dict) else None
+        if not isinstance(meta, dict):
+            return False, "Response carries no atp_metadata response context", None
+        system_uri = meta.get("responder_system_uri")
+        task_id = meta.get("responder_task_id")
+        if not isinstance(system_uri, str) or not isinstance(task_id, str):
+            return False, "Response context lacks responder_system_uri/responder_task_id", None
+        system_id = system_uri.rstrip("/").rsplit("/", 1)[-1]
+        try:
+            commit = await self.get_commit_by_system_and_task(system_id, task_id)
+        except ATPError as e:
+            return False, f"Failed to verify with ATP Exchange: {e}", None
+        verified, message = verify_outcome(response.get("outcome"), commit.proof_sketch)
+        dependency = Dependency(
+            system_uri=system_uri,
+            task_id=task_id,
+            evaluations=[
+                DependencyEvaluation(
+                    evaluation_type=AssessmentDimension.INTEGRITY.value,
+                    evaluation_result=(
+                        IntegrityAssessment.VERIFIED.value
+                        if verified
+                        else IntegrityAssessment.COMPROMISED.value
+                    ),
+                    evaluated_at=datetime.now(UTC),
+                )
+            ],
+        )
+        return verified, message, dependency
 
     async def challenge(
         self,

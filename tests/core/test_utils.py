@@ -137,6 +137,14 @@ class TestATPResponse:
             assert "result" in result
             assert "atp_committed" in result
             assert result["result"] == "Response to: test question"
+            # §7.3 response context: responder identity and the recorded outcome
+            assert result["atp_committed"] is True
+            stored = await proof_store.get(result["atp_task_id"])
+            assert result["outcome"] == stored.outcome
+            assert result["atp_metadata"] == {
+                "responder_system_uri": "http://test-exchange/systems/test-system-id",
+                "responder_task_id": result["atp_task_id"],
+            }
 
     async def test_decorator_without_wrapper(self, atp_client, proof_store):
         """Test decorator with response_wrapper=False."""

@@ -22,7 +22,13 @@ from atp.core import (
 from atp.core.challenge import ChallengeHandler, ChallengePolicy, challenge_result
 from atp.core.exceptions import ATPProofNotFoundError
 from atp.core.models import DEFAULT_CLASSIFICATION
-from atp.core.proof import build_invocation, build_outcome, build_proof, require_valid_task_id
+from atp.core.proof import (
+    build_invocation,
+    build_outcome,
+    build_proof,
+    build_response_context,
+    require_valid_task_id,
+)
 
 
 class FrameworkAdapter(ABC):
@@ -303,6 +309,8 @@ class MinimalAdapter(FrameworkAdapter):
             "task_id": task_id,
             "commit_id": commit.commit_id,
             "status": commit.status,
+            # Response context for the requester (spec §7.3)
+            **build_response_context(proof),
         }
 
     async def on_challenge(self, task_id: str, **kwargs) -> dict[str, Any]:
