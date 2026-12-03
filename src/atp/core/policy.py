@@ -8,7 +8,7 @@ specification defines them:
 
 =========================  =================================================
 ``["==", sel, value]``     selected value deep-equals ``value``
-``["!=", sel, value]``     ``["not", ["==", sel, value]]``
+``["!=", sel, value]``     selected value does not deep-equal ``value``
 ``["<", sel, n]`` …        ``<``, ``<=``, ``>``, ``>=``: numeric comparison
 ``["like", sel, glob]``    glob match on a string (``*`` wildcard, ``\\*`` literal)
 ``["and", [stmts]]``       every statement holds (empty: true)
@@ -24,6 +24,10 @@ optional suffix ``?``. A missing map key selects ``null``; any other failure to
 resolve makes the statement false (never an error), unless the failing segment is
 optional, which yields ``null``. Integers and floats compare by value; a comparison
 with a non-number is false.
+
+The specification also calls ``!=`` equivalent to ``["not", ["==", …]]``; the two
+readings differ only when the selector cannot be resolved, and this implementation
+follows the validation rule (the statement is false), which fails closed.
 """
 
 import re
@@ -318,7 +322,9 @@ def holds(statement: list[Any], args: Any) -> bool:
     op = statement[0]
     if op in ("==", "!="):
         found = resolve(statement[1], args)
-        same = found is not _FAIL and equal(found, statement[2])
+        if found is _FAIL:
+            return False  # a selector that cannot be resolved makes its statement false
+        same = equal(found, statement[2])
         return same if op == "==" else not same
     if op in _COMPARE:
         found = resolve(statement[1], args)

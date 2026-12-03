@@ -133,6 +133,10 @@ KATIE = {"name": "Katie", "age": 35, "nationalities": ["Canadian", "South Africa
         ([["!=", ".name", "Bob"]], True),
         ([["all", ".name", ["==", ".", "x"]]], False),
         ([["==", ".missing", None]], True),
+        ([["!=", ".missing", 1]], True),
+        ([["!=", ".missing.deeper", 1]], False),
+        ([["not", ["==", ".missing.deeper", 1]]], True),
+        ([["any", ".nationalities[5:9]", ["==", ".", "x"]]], True),
     ],
 )
 def test_operators(policy, expected):
