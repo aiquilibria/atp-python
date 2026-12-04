@@ -7,25 +7,32 @@ Resources:
   the private key never leaves KMS.
 - DynamoDB table (partition key ``pk``, TTL ``expires_at``): Task records with the
   chain head, commit states, and the nonce cache (spec §7.5, §8.5).
-- S3 bucket with Object Lock: Proofs, each retained until its ``expires_at`` (§5.1).
+- S3 bucket with Object Lock in ``COMPLIANCE`` mode: Proofs, each retained until its
+  ``expires_at`` (§5.1); a one-day default retention covers any object written without
+  its date.
 - Secrets Manager: the Exchange API key, and credentials of proxied services under
   ``atp/construct/`` (their values are set by the operator, never in this template).
 - EventBridge Scheduler role: one-time schedules that close Tasks whose agent never
   returns and retry pending commits.
-- Lambda (container image of this repository) with a function URL. The URL needs no
+- Lambda (container image of this repository, ``Dockerfile``: Debian 13 with OpenSSL 3.5,
+  so its TLS 1.3 negotiates X25519MLKEM768 as §7.7 requires) with a function URL. The
+  URL needs no
   AWS authentication: every served call is a signed request whose chain the runtime
   verifies (§7.5, §9.4), and Challenges are signed requests too (§10).
 
 Configure with context (``cdk.json`` or ``-c``): ``atp:exchangeUrl``,
 ``atp:constructName``, ``atp:routes`` (see ``atp.construct.routes_from_config``),
-``atp:proofTtlSeconds``, ``atp:challengeProbability``. Synthesize with ``cdk synth``.
+``atp:proofTtlSeconds``, ``atp:challengeProbability``. Synthesize with ``cdk synth``;
+the stack is environment-agnostic, so synthesis performs no lookups against AWS.
 """
 
 import json
+from pathlib import Path
 
 import aws_cdk as cdk
 from aws_cdk import Duration, RemovalPolicy, Stack
 from aws_cdk import aws_dynamodb as dynamodb
+from aws_cdk import aws_ecr_assets as ecr_assets
 from aws_cdk import aws_iam as iam
 from aws_cdk import aws_kms as kms
 from aws_cdk import aws_lambda as lambda_
@@ -36,6 +43,7 @@ from constructs import Construct
 FUNCTION_NAME = "atp-construct"
 SECRET_PREFIX = "atp/construct/"
 SCHEDULE_PREFIX = "atp-"
+REPO_ROOT = str(Path(__file__).resolve().parents[2])
 
 
 class ConstructStack(Stack):
@@ -43,6 +51,9 @@ class ConstructStack(Stack):
         super().__init__(scope, construct_id, **kwargs)
         ctx = self.node.try_get_context
         proof_ttl = int(ctx("atp:proofTtlSeconds") or 7776000)
+        exchange_url = ctx("atp:exchangeUrl")
+        if not exchange_url:
+            raise ValueError("Set the context value atp:exchangeUrl (cdk.json or -c)")
 
         key = kms.CfnKey(
             self,
@@ -83,6 +94,7 @@ class ConstructStack(Stack):
             "Proofs",
             object_lock_enabled=True,
             versioned=True,
+            object_lock_default_retention=s3.ObjectLockRetention.compliance(Duration.days(1)),
             encryption=s3.BucketEncryption.S3_MANAGED,
             block_public_access=s3.BlockPublicAccess.BLOCK_ALL,
             enforce_ssl=True,
@@ -125,15 +137,16 @@ class ConstructStack(Stack):
             "Runtime",
             function_name=FUNCTION_NAME,
             code=lambda_.DockerImageCode.from_image_asset(
-                "../..",
+                REPO_ROOT,
                 file="deploy/aws/Dockerfile",
-                exclude=[".venv", ".git", "deploy/aws/cdk.out"],
+                platform=ecr_assets.Platform.LINUX_ARM64,
+                ignore_mode=cdk.IgnoreMode.DOCKER,  # the repository's .dockerignore
             ),
             architecture=lambda_.Architecture.ARM_64,
             memory_size=512,
             timeout=Duration.seconds(60),
             environment={
-                "ATP_EXCHANGE_URL": ctx("atp:exchangeUrl"),
+                "ATP_EXCHANGE_URL": exchange_url,
                 "ATP_CONSTRUCT_NAME": ctx("atp:constructName") or "construct",
                 "ATP_API_KEY_SECRET": api_key.secret_name,
                 "ATP_SECRET_PREFIX": SECRET_PREFIX,
@@ -150,13 +163,20 @@ class ConstructStack(Stack):
         )
         url = function.add_function_url(auth_type=lambda_.FunctionUrlAuthType.NONE)
 
-        table.grant_read_write_data(function)
-        proofs.grant_read(function)
+        # Least privilege: exactly the calls of atp.construct.aws, on these resources.
         function.add_to_role_policy(
             iam.PolicyStatement(
-                actions=["s3:PutObject", "s3:PutObjectRetention"],
+                actions=["dynamodb:GetItem", "dynamodb:PutItem"], resources=[table.table_arn]
+            )
+        )
+        function.add_to_role_policy(
+            iam.PolicyStatement(
+                actions=["s3:GetObject", "s3:PutObject", "s3:PutObjectRetention"],
                 resources=[proofs.arn_for_objects("proofs/*")],
             )
+        )
+        function.add_to_role_policy(  # a missing Proof reads as NoSuchKey, not AccessDenied
+            iam.PolicyStatement(actions=["s3:ListBucket"], resources=[proofs.bucket_arn])
         )
         function.add_to_role_policy(
             iam.PolicyStatement(actions=["kms:Sign", "kms:GetPublicKey"], resources=[key.attr_arn])
@@ -191,7 +211,11 @@ class ConstructStack(Stack):
             )
         )
         function.add_to_role_policy(
-            iam.PolicyStatement(actions=["iam:PassRole"], resources=[scheduler_role.role_arn])
+            iam.PolicyStatement(
+                actions=["iam:PassRole"],
+                resources=[scheduler_role.role_arn],
+                conditions={"StringEquals": {"iam:PassedToService": "scheduler.amazonaws.com"}},
+            )
         )
         function.add_to_role_policy(  # the registered url is the function URL
             iam.PolicyStatement(actions=["lambda:GetFunctionUrlConfig"], resources=[function_arn])
@@ -204,6 +228,7 @@ class ConstructStack(Stack):
         cdk.CfnOutput(self, "ProofBucket", value=proofs.bucket_name)
 
 
-app = cdk.App()
-ConstructStack(app, "AtpConstruct")
-app.synth()
+if __name__ == "__main__":
+    app = cdk.App()
+    ConstructStack(app, "AtpConstruct")
+    app.synth()

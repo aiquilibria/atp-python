@@ -8,4 +8,7 @@ htmlcov
 *.pyc
 *__pycache__*
 .coverage
-*.dbdeploy/aws/cdk.out
+*.db
+deploy/aws/cdk.out
+deploy/aws/.cdk-cli
+

@@ -236,12 +236,31 @@ key-value store with conditional writes, an object store with retention, secrets
 | Scheduler | in-process timers | EventBridge Scheduler one-time schedules |
 
 `deploy/aws` holds an AWS CDK app (Lambda container behind a function URL, DynamoDB,
-S3 with Object Lock, a KMS ML-DSA-65 key, Secrets Manager, and a scheduler role);
-`atp.construct.aws.lambda_handler` is the function's entry point.
+S3 with Object Lock in `COMPLIANCE` mode, a KMS ML-DSA-65 key, Secrets Manager, and a
+scheduler role, with a function policy limited to the calls the runtime makes on those
+resources); `atp.construct.aws.lambda_handler` is the function's entry point.
 
-> **Note:** ATP transport requires TLS 1.3 with X25519MLKEM768 (§7.7). The Lambda
-> Python image's `ssl` module must link OpenSSL 3.5 or later to reach an https Exchange;
-> otherwise build the image on such a Python, or pass `ATPConfig(tls_context=...)`.
+```bash
+# The image: Debian 13 (OpenSSL 3.5) with the Lambda runtime interface client, from uv.lock.
+docker build --platform linux/arm64 -f deploy/aws/Dockerfile -t atp-construct .
+
+# Synthesize (no AWS credentials or lookups needed); the CLI and libraries stay in deploy/aws.
+cd deploy/aws
+uv venv .venv && uv pip install --python .venv/bin/python -r requirements.txt
+npm install --prefix .cdk-cli aws-cdk@2.1149.0
+PATH="$PWD/.venv/bin:$PATH" .cdk-cli/node_modules/.bin/cdk synth
+
+# From the repository root, the template checks (skipped without the CDK libraries):
+cd ../..
+uv run --with-requirements deploy/aws/requirements.txt --extra dev python -m pytest tests/deploy
+```
+
+> **Note:** ATP transport requires TLS 1.3 with X25519MLKEM768 (§7.7). The image is
+> built on Debian 13, whose OpenSSL 3.5 offers X25519MLKEM768 first. The AWS Lambda
+> Python base image also links OpenSSL 3.5, but Amazon Linux 2023's system crypto
+> policy leaves ML-KEM out of the default groups, so its Python fails the handshake with
+> a server that accepts only ML-KEM, although `pq_tls_support()` reports it ready. On
+> such a system, set the policy's groups or pass `ATPConfig(tls_context=...)`.
 
 ---
 
@@ -251,7 +270,9 @@ ATP v0.3 requires TLS 1.3 with the post-quantum key exchange X25519MLKEM768 (spe
 SDK needs a Python whose `ssl` module links OpenSSL 3.5 or later
 (`python -c "import ssl; print(ssl.OPENSSL_VERSION)"`); otherwise https requests raise
 `TransportSecurityError`. Pass `ATPConfig(tls_context=...)` to supply a context configured
-another way.
+another way. A system-wide OpenSSL configuration can still remove ML-KEM from the default
+groups (Amazon Linux 2023 and other distributions with crypto policies do); check with a
+handshake against a server that accepts only X25519MLKEM768.
 
 > **Note:** On Python 3.15 and later the client restricts key exchange to ML-KEM groups
 > (`SSLContext.set_groups`) and refuses a server without ML-KEM. Earlier Pythons offer no way to
