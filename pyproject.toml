@@ -19,6 +19,12 @@ dependencies = [
 aws = [
     "boto3==1.44.18",
 ]
+# The Lambda container image (deploy/aws/Dockerfile): the AWS backend and the runtime
+# interface client that serves a non-AWS base image to Lambda.
+lambda = [
+    "boto3==1.44.18",
+    "awslambdaric==4.2.3",
+]
 dev = [
     "boto3==1.44.18",
     "moto[dynamodb,s3]==5.2.6",

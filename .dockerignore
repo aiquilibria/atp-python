@@ -1,0 +1,10 @@
+# The Lambda image (deploy/aws/Dockerfile) needs only the package and its lock.
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!LICENSE
+!NOTICE
+!src
+!deploy/aws/Dockerfile
+**/__pycache__
