@@ -634,3 +634,23 @@ class TestATPClientClassification:
             assert classification_data["ontology"]["ontology_uri"] == (
                 "https://agenttrustprotocol.org/ontology/v0.2.1"
             )
+
+
+def test_system_reads_the_public_record_of_get_systems_id():
+    """GET /systems/{id} is public and names the registration time registered_at (§12.1)."""
+    from atp.core.models import System
+
+    public = {
+        "system_uri": "https://exchange.example.com/systems/c0ffee",
+        "system_id": "c0ffee",
+        "did": "did:web:exchange.example.com:systems:c0ffee",
+        "type": "construct",
+        "name": "gateway",
+        "status": "active",
+        "registered_at": "2026-12-01T00:00:00Z",
+    }
+    system = System.from_api_response(public)
+    assert system.type == "construct"
+    assert system.created_at is not None and system.created_at.year == 2026
+    del public["registered_at"]
+    assert System.from_api_response(public).created_at is None

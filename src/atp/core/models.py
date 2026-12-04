@@ -425,7 +425,8 @@ class System(BaseModel):
         name: System name
         capabilities: Declared capabilities (ATP v0.2.0)
         extensions: Protocol extensions (e.g., Sigstore credentials)
-        created_at: Registration timestamp
+        created_at: Registration timestamp (``created_at``, or ``registered_at`` as the
+            public record of ``GET /systems/{id}`` names it)
         url: Registered challenge endpoint, if any
         proof_ttl_seconds: Registered proof retention window, if declared
     """
@@ -435,7 +436,7 @@ class System(BaseModel):
     name: str
     capabilities: list[Capability] = Field(default_factory=list)
     extensions: dict[str, Any] = Field(default_factory=dict)
-    created_at: CanonicalDatetime
+    created_at: CanonicalDatetime | None = None
     url: str | None = None
     proof_ttl_seconds: int | None = None
 
@@ -445,6 +446,7 @@ class System(BaseModel):
         system_id = data.get("system_id") or data.get("id")
         if not system_id:
             raise ValueError("Response missing system_id/id field")
+        registered = data.get("created_at") or data.get("registered_at")
 
         return cls(
             system_id=system_id,
@@ -452,7 +454,7 @@ class System(BaseModel):
             name=data["name"],
             capabilities=[Capability.model_validate(c) for c in data.get("capabilities", [])],
             extensions=data.get("extensions") or data.get("identity_ext") or {},
-            created_at=datetime.fromisoformat(data["created_at"]),
+            created_at=datetime.fromisoformat(registered) if registered else None,
             url=data.get("url"),
             proof_ttl_seconds=data.get("proof_ttl_seconds"),
         )
