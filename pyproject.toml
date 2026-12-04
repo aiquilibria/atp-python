@@ -15,7 +15,13 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# The Construct runtime's AWS backend (atp.construct.aws).
+aws = [
+    "boto3==1.44.18",
+]
 dev = [
+    "boto3==1.44.18",
+    "moto[dynamodb,s3]==5.2.6",
     "ruff==0.17.3",
     "mypy==2.4.1",
     "pytest==9.2.0",
@@ -43,6 +49,10 @@ python_version = "3.12"
 warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = false
+
+[[tool.mypy.overrides]]
+module = ["boto3.*", "botocore.*"]
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
