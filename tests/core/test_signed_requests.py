@@ -377,9 +377,27 @@ async def test_missing_delegation():
     await _fails(SignedEnvelopes.of(_call(chain), chain[:1]), step=1)
 
 
-async def test_delegated_call_without_chain():
+async def test_request_without_delegations_defers_authority_to_the_receiver():
+    """§7.5 check 6: checks 1-5 pass; who may invoke it is the receiver's rule."""
     inv = invoke(KEYS[SUBAGENT], iss=SUBAGENT, aud=CONSTRUCT, cmd=CMD, args=ARGS, now=NOW)
-    await _fails(SignedEnvelopes.of(inv), step=2)
+    verified = await _verifier().verify(SignedEnvelopes.of(inv), args=ARGS)
+    assert verified.chain == [] and verified.invocation.iss == SUBAGENT
+    # Checks 1-5 still apply (-32006).
+    other = invoke(KEYS[SUBAGENT], iss=SUBAGENT, aud=CONSTRUCT, cmd=CMD, args=ARGS, now=NOW)
+    error = await _fails(SignedEnvelopes.of(other), args={"x": 1}, error=InvalidSignedRequestError)
+    assert error.code == -32006
+
+
+async def test_chain_refusals_are_32007_and_check_failures_32006():
+    chain = _chain()
+    us = {**ARGS, "region": "US"}
+    error = await _fails(SignedEnvelopes.of(_call(chain, args=us), chain), args=us)
+    assert (error.step, error.code) == (6, -32007)
+    inv = invoke(KEYS[AGENT], iss=SUBAGENT, aud=CONSTRUCT, cmd=CMD, args=ARGS, now=NOW)
+    error = await _fails(
+        SignedEnvelopes.of(inv), error=InvalidSignedRequestError, check="signature"
+    )
+    assert error.code == -32006
 
 
 # ---------------------------------------------------------------------------

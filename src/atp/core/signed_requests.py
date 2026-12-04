@@ -18,8 +18,12 @@ exercise a delegated capability; other requests MAY be.
 
 ``RequestVerifier`` performs the receiver checks of §7.5 — (1) signature with a key
 of ``iss`` valid at ``iat``, (2) ``aud``, (3) time window with at most 60 s of skew,
-(4) nonce replay, (5) ``args`` against the request as received, (6) authority — and,
-for a delegated capability, the chain verification of §9.4 steps 1–8.
+(4) nonce replay, (5) ``args`` against the request as received, (6) authority: for a
+delegated capability, the chain verification of §9.4 steps 1–8; for ``atp.challenge``,
+the rule of §10; for any other request without delegations, nothing further — the
+receiver applies its usual rules for who may invoke it, and the signature establishes
+only who is calling. A request failing checks 1–5 is refused with -32006, one whose
+chain does not permit it with -32007 (HTTP 401 and 403).
 
 A delegation chain ``D_1 … D_n`` is valid for an invocation ``I`` when:
 
@@ -75,6 +79,7 @@ CHALLENGE_DENIED = -32003
 EXCHANGE_NOT_RECOGNIZED = -32004
 VALIDATION_UNAVAILABLE = -32005
 INVALID_SIGNED_REQUEST = -32006
+DELEGATED_CALL_REFUSED = -32007
 
 
 # ---------------------------------------------------------------------------
@@ -97,7 +102,12 @@ class InvalidSignedRequestError(SignedRequestError):
 
 
 class DelegationChainError(SignedRequestError):
-    """A step of the delegation chain verification failed (§9.4); ``step`` is 1–8."""
+    """
+    A step of the delegation chain verification failed (§9.4); ``step`` is 1–8. The
+    chain does not permit the call: refused with -32007 (§7.5, §12.2).
+    """
+
+    code = DELEGATED_CALL_REFUSED
 
     def __init__(self, step: int, message: str):
         super().__init__(f"§9.4 step {step}: {message}", check="authority")
@@ -619,8 +629,12 @@ class RequestVerifier:
 
         Raises:
             SignedRequestError: the first check that fails; its ``code`` is the
-                JSON-RPC error code (-32006, or -32003/-32004/-32005 when the
-                sender cannot be resolved).
+                JSON-RPC error code: -32006 for checks 1–5, -32007 when the
+                delegation chain does not permit the call, or -32003/-32004/-32005
+                when the sender cannot be resolved.
+
+        A request without delegations that is not a Challenge returns with an empty
+        ``chain``: the receiver then applies its usual rules for who may invoke it.
         """
         if isinstance(signed, SignedEnvelopes):
             proofs = signed.proofs
@@ -690,14 +704,16 @@ class RequestVerifier:
                     "a Challenge's sub is its target", check="authority"
                 )
             # The rule of §10: iss resolved to a registered system whose key verified (1).
+        elif not invocation.prf:
+            # Another request without delegations: the receiver's usual rules decide who
+            # may invoke it; the signature establishes only who is calling (§7.5 check 6).
+            chain = []
         else:
             by_cid = {d.cid: d for d in chain}
             try:
                 ordered = [by_cid[c] for c in invocation.prf]
             except KeyError as e:
                 raise DelegationChainError(1, f"delegation {e} was not presented") from e
-            if not ordered:
-                raise DelegationChainError(2, "a delegated capability needs a delegation chain")
             caller_task_id = invocation.atp_meta.get("caller_task_id")
             if not isinstance(caller_task_id, str) or not is_valid_task_id(caller_task_id):
                 raise InvalidSignedRequestError(
@@ -725,6 +741,7 @@ class RequestVerifier:
 
 __all__ = [
     "CHALLENGE_COMMAND",
+    "DELEGATED_CALL_REFUSED",
     "DelegationChainError",
     "HTTP_INVOCATION_HEADER",
     "HTTP_PROOFS_HEADER",

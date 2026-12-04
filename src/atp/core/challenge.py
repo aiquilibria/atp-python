@@ -29,6 +29,7 @@ objects:
 ``-32005`` Challenger validation unavailable — Exchange unreachable (transient)
 ``-32006`` Invalid signed request — signature, key validity, audience, time
            window, nonce, or args check failed
+``-32007`` Delegated call refused (not a Challenge code; served calls, §7.5)
 =========  ===============================================================
 
 plus the standard ``-32700``, ``-32600``, ``-32601``, ``-32602``, and ``-32603``.
