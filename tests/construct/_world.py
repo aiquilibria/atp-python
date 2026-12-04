@@ -53,6 +53,7 @@ class FakeExchange:
         self.fail_commits = 0  # answer the next N commits with 503
         self.down = False  # answer every commit with 503
         self.rejected: list[str] = []
+        self.key_proofs: set[str] = set()
 
     def system_uri(self, system_id: str) -> str:
         return f"{self.base}/systems/{system_id}"
@@ -78,8 +79,15 @@ class FakeExchange:
                 return _json(404, {"error": "system not found"})
             if len(parts) == 2:
                 return _json(200, self._public(system))
+            if parts[2:] == ["keys"] and request.method == "POST":
+                return self._change_keys(system, body)
             if parts[2:] == ["keys"]:
                 return _json(200, {"keys": system["keys"]})
+            if parts[2:] == ["commits"]:
+                limit = int(request.url.params.get("limit", "10"))
+                offset = int(request.url.params.get("offset", "0"))
+                found = [self.commits[k] for k in reversed(self.commit_order) if k[0] == parts[1]]
+                return _json(200, found[offset : offset + limit])
             if len(parts) == 5 and parts[2] == "tasks" and parts[4] == "commit":
                 commit = self.commits.get((parts[1], parts[3]))
                 return _json(200, commit) if commit else _json(404, {"error": "no commit"})
@@ -144,6 +152,43 @@ class FakeExchange:
                 "proof_ttl_seconds": body.get("proof_ttl_seconds"),
             },
         )
+
+    def _change_keys(self, system: dict[str, Any], body: dict[str, Any]) -> httpx.Response:
+        # §4.6: iat within 300 seconds, a key_proof not seen before, signed by a currently
+        # valid key (authorizing) and by each new key (possession).
+        now = datetime.now(UTC)
+        iat = datetime.fromisoformat(body["iat"].replace("Z", "+00:00"))
+        if abs((now - iat).total_seconds()) > 300:
+            return self._reject(400, "iat")
+        seen = json.dumps(body["key_proof"], sort_keys=True)
+        if seen in self.key_proofs:
+            return self._reject(409, "key_proof replayed")
+        new = {
+            k["kid"]: VerifyingKey(k["alg"], b64url_decode(k["public_key"]))
+            for k in body.get("keys", [])
+        }
+        if any(k["kid"] in new for k in system["keys"]):
+            return self._reject(409, "kid exists")
+        current = {
+            k["kid"]: VerifyingKey.from_jwk(k)
+            for k in system["keys"]
+            if not k.get("valid_until") or k["valid_until"] > canonical_timestamp(now)
+        }
+        signers = {p["kid"] for p in body["key_proof"]}
+        authorizing = signers & set(current)
+        if len(authorizing) != 1 or signers - set(current) != set(new):
+            return self._reject(400, "key_proof signers")
+        if not verify_key_proof(body, {**{k: current[k] for k in authorizing}, **new}):
+            return self._reject(400, "key_proof does not verify")
+        self.key_proofs.add(seen)
+        stamp = canonical_timestamp(now)
+        for kid, key in new.items():
+            system["keys"].append({**key.to_jwk(kid), "valid_from": stamp})
+        for retire in body.get("retire", []):
+            for k in system["keys"]:
+                if k["kid"] == retire["kid"]:
+                    k["valid_until"] = retire["valid_until"]
+        return _json(200, {"keys": system["keys"]})
 
     def _reject(self, status: int, message: str) -> httpx.Response:
         self.rejected.append(message)

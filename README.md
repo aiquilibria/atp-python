@@ -279,6 +279,123 @@ uv run --with-requirements deploy/aws/requirements.txt --extra dev python -m pyt
 
 ---
 
+## 🧭 Running a Construct
+
+The `atp-construct` command creates and runs a Construct with keys you hold. Its
+commands and flags are stable; `atp-construct COMMAND --help` lists every flag.
+
+```bash
+pip install 'atp-python[serve]'          # add [aws] for a key in AWS KMS
+export ATP_API_KEY=aiq-…                 # from the Exchange console; never written to disk
+
+# 1. Keys and config: an ML-DSA-65 key in keys/k1.jwk.json (mode 0600), the config
+#    file atp-construct.json, and a grants file skeleton, grants.json.
+atp-construct init --exchange-url https://exchange.example.com --name gateway \
+    --url https://gateway.example.com/
+
+# 2. Describe the capabilities the Construct can delegate (see "Grants file" below).
+$EDITOR grants.json
+
+# 3. Register (type construct) with the key and its key_proof (spec §4.5). Safe to rerun:
+#    it records the system id and DID and checks that the key is registered.
+atp-construct register
+
+# 4. Serve on the local backend (SQLite and files under .atp-construct/). Credentials
+#    of proxied services come from ATP_SECRET_<NAME>.
+export ATP_SECRET_CRM=…
+atp-construct serve --host 0.0.0.0 --port 8443 \
+    --ssl-certfile fullchain.pem --ssl-keyfile privkey.pem
+
+# 5. Registration, key history, and recent Tasks at the Exchange (--json for scripts).
+atp-construct status
+
+# Later: add a key and retire the current one an hour from now (spec §4.6), then
+# restart serve so it signs with the new key.
+atp-construct rotate-key --retire-after 3600
+```
+
+| Command | Flags | What it does |
+|---|---|---|
+| `init` | `--exchange-url` (or `ATP_EXCHANGE_URL`), `--name`, `--url`, `--backend local\|aws`, `--kid`, `--key-file`, `--kms-key-arn`, `--grants`, `--state-dir`, `--proof-ttl-seconds`, `--challenge-probability`, `--force` | Generates the key (never replaces a key file) or names a KMS key, writes the config and a grants skeleton |
+| `register` | `--api-key`, `--url`, `--force` | `POST /register` with `keys` and `key_proof`; records `system_id`, `system_uri`, `did` |
+| `rotate-key` | `--api-key`, `--new-kid`, `--key-file`, `--kms-key-arn`, `--retire-after SECONDS`, `--keep-current` | `POST /systems/{id}/keys`, signed by the current key and the new one |
+| `serve` | `--api-key`, `--host`, `--port`, `--ssl-certfile`, `--ssl-keyfile`, `--log-level` | Runs `ConstructApp` under uvicorn; registers on startup |
+| `deploy-info` | `--account`, `--region` | Prints the AWS steps (image, `cdk deploy` with parameters, secrets, key); runs nothing |
+| `status` | `--api-key`, `--limit`, `--json` | System record, key history, recent Tasks |
+
+Every command takes `--config PATH` (default `ATP_CONSTRUCT_CONFIG` or
+`./atp-construct.json`); the API key comes from `ATP_API_KEY` unless `--api-key` is
+given. Errors print one line and exit with status 1.
+
+**Config file** (JSON; relative paths resolve against its directory):
+
+```json
+{
+  "version": 1,
+  "exchange_url": "https://exchange.example.com",
+  "name": "gateway",
+  "url": "https://gateway.example.com/",
+  "backend": "local",
+  "key": {"kind": "file", "kid": "k1", "path": "keys/k1.jwk.json"},
+  "grants": "grants.json",
+  "state_dir": ".atp-construct",
+  "proof_ttl_seconds": 7776000,
+  "challenge_probability": 0.1,
+  "registration": {"system_id": "a1b2b3", "system_uri": "https://exchange.example.com/systems/a1b2b3",
+                   "did": "did:web:exchange.example.com:systems:a1b2b3", "registered_at": "…"},
+  "previous_keys": []
+}
+```
+
+A key in AWS KMS is `{"kind": "kms", "kid": "kms-1", "arn": "arn:aws:kms:…"}`; the key
+spec is `ML_DSA_65` with usage `SIGN_VERIFY`, and the private key never leaves KMS.
+
+**Grants file** (JSON, or TOML when it ends in `.toml`; validated on load). Each
+capability names its command and exactly one way it is served: `proxy` (a plain HTTP
+service, with the credential `secret`), `mcp` (an MCP server, `tool`), or `link` (an
+ATP-compliant Toolbox or Agent, `did` and `transport` `http`, `mcp`, or `a2a`). `pol`
+and `max_depth` are the defaults the capability is granted with.
+
+```json
+{
+  "version": 1,
+  "capabilities": [
+    {"cmd": "/crm/contacts/read", "description": "Read CRM contacts",
+     "proxy": {"url": "https://crm.internal/contacts", "method": "GET", "secret": "crm"},
+     "pol": [["==", ".region", "EU"]], "max_depth": 1},
+    {"cmd": "/notes/add", "mcp": {"url": "https://notes.internal/mcp", "tool": "add_note"}},
+    {"cmd": "/kb/search",
+     "link": {"url": "https://kb.example.com/", "did": "did:web:exchange.example.com:systems:kb1",
+              "transport": "http"}}
+  ]
+}
+```
+
+**TLS.** With `--ssl-certfile`, `serve` accepts TLS 1.3 only, and on Python 3.15 and
+later only the X25519MLKEM768 key exchange. On earlier Pythons OpenSSL 3.5 negotiates
+X25519MLKEM768 with every client that offers it, but cannot be told to refuse a client
+that does not; to meet §7.7 there, terminate TLS in front of `serve` with ML-KEM groups
+only (for example nginx on OpenSSL 3.5 with `ssl_protocols TLSv1.3;` and
+`ssl_ecdh_curve X25519MLKEM768;`), or set `Groups = X25519MLKEM768` in an OpenSSL
+configuration file named by `OPENSSL_CONF`. Without TLS, bind to `127.0.0.1` (the
+default) behind such a proxy.
+
+**AWS.** `atp-construct init --backend aws …` and then `atp-construct deploy-info
+--account … --region …` print the steps for `deploy/aws`: build the image, `cdk deploy`
+with `-c atp:exchangeUrl=… -c atp:constructName=… -c atp:routes='<grants as JSON>' …`,
+store the Exchange API key and each proxied credential in Secrets Manager under
+`atp/construct/`, and register the stack's KMS key (output `SigningKeyArn`, kid
+`kms-1`). A Construct already registered with a file key adds the KMS key with
+`atp-construct rotate-key --kms-key-arn <SigningKeyArn> --new-kid kms-1`, since a
+re-registration leaves keys unchanged (§4.5).
+
+`serve` runs the Construct and its served capabilities; opening a Task `R` and
+invoking an agent with grants is done in code with `Construct.run_task` (above), with
+`atp.construct.grants.load_grants(path).grants()` giving each capability's default
+grant.
+
+---
+
 ## 🔐 Transport security
 
 ATP v0.3 requires TLS 1.3 with the post-quantum key exchange X25519MLKEM768 (spec §7.7). The

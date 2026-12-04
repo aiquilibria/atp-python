@@ -14,7 +14,15 @@ dependencies = [
     "rfc8785==0.1.4",
 ]
 
+[project.scripts]
+# Create, register, and run a Construct (atp.construct.cli).
+atp-construct = "atp.construct.cli:main"
+
 [project.optional-dependencies]
+# `atp-construct serve`: an ASGI server for the Construct's local backend.
+serve = [
+    "uvicorn==0.55.0",
+]
 # The Construct runtime's AWS backend (atp.construct.aws).
 aws = [
     "boto3==1.44.18",

@@ -1,0 +1,488 @@
+"""
+``atp-construct`` against the fake Exchange: init, register, rotate-key, serve,
+deploy-info, and status.
+"""
+
+import asyncio
+import json
+import shlex
+import ssl
+import stat
+import sys
+import types
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from atp.construct import cli
+from atp.construct.grants import load_grants
+from atp.core.client import ATPClient
+from atp.core.config import ATPConfig
+from atp.core.keys import SigningKey
+from atp.core.proof import build_invocation, build_outcome, build_proof, new_task_id
+
+from ._world import EXCHANGE, FakeExchange
+
+
+@pytest.fixture
+def workdir(tmp_path, monkeypatch) -> Path:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ATP_API_KEY", "test-key")
+    monkeypatch.delenv("ATP_CONSTRUCT_CONFIG", raising=False)
+    return tmp_path
+
+
+def run(*argv: str) -> int:
+    return cli.main(list(argv))
+
+
+def config(workdir: Path) -> dict[str, Any]:
+    return json.loads((workdir / "atp-construct.json").read_text())
+
+
+def init(*extra: str) -> int:
+    return run("init", "--exchange-url", EXCHANGE, "--name", "gateway", *extra)
+
+
+def key_history(exchange: FakeExchange, system_id: str) -> dict[str, dict[str, Any]]:
+    return {k["kid"]: k for k in exchange.systems[system_id]["keys"]}
+
+
+# -- init ---------------------------------------------------------------------
+
+
+def test_init_writes_key_config_and_grants(workdir, capsys) -> None:
+    assert init("--url", "https://gateway.example/") == 0
+    data = config(workdir)
+    assert data["version"] == 1
+    assert data["exchange_url"] == EXCHANGE
+    assert data["name"] == "gateway"
+    assert data["backend"] == "local"
+    assert data["key"] == {"kind": "file", "kid": "k1", "path": "keys/k1.jwk.json"}
+    assert data["registration"] is None
+
+    key_file = workdir / "keys" / "k1.jwk.json"
+    assert stat.S_IMODE(key_file.stat().st_mode) == 0o600
+    jwk = json.loads(key_file.read_text())
+    assert jwk["kty"] == "AKP" and jwk["alg"] == "ML-DSA-65" and "priv" in jwk
+    assert SigningKey.from_jwk(jwk).kid == "k1"
+
+    load_grants(workdir / "grants.json")  # the skeleton validates
+    out = capsys.readouterr().out
+    assert "atp-construct register" in out and "atp-construct serve" in out
+
+
+def test_init_refuses_to_rewrite_and_keeps_the_key(workdir, capsys) -> None:
+    assert init() == 0
+    before = (workdir / "keys" / "k1.jwk.json").read_text()
+    assert init() == 1
+    assert "--force" in capsys.readouterr().err
+    assert init("--force") == 0
+    assert (workdir / "keys" / "k1.jwk.json").read_text() == before
+
+
+def test_init_refuses_a_key_file_others_can_read(workdir, capsys) -> None:
+    assert init() == 0
+    (workdir / "keys" / "k1.jwk.json").chmod(0o644)
+    assert run("deploy-info") == 0  # needs no key
+    assert run("register") == 1
+    assert "chmod 600" in capsys.readouterr().err
+
+
+def test_init_with_kms_prints_guidance_and_writes_no_key(workdir, capsys) -> None:
+    arn = "arn:aws:kms:eu-west-1:123456789012:key/abcd"
+    assert init("--kms-key-arn", arn) == 0
+    data = config(workdir)
+    assert data["key"] == {"kind": "kms", "kid": "kms-1", "arn": arn}
+    assert not (workdir / "keys").exists()
+    out = capsys.readouterr().out
+    assert "ML_DSA_65" in out and "kms:Sign" in out
+
+
+def test_init_aws_backend_without_an_arn_yet(workdir, capsys) -> None:
+    assert init("--backend", "aws", "--grants", "grants.toml") == 0
+    data = config(workdir)
+    assert data["key"] == {"kind": "kms", "kid": "kms-1", "arn": None}
+    load_grants(workdir / "grants.toml")  # the TOML skeleton validates
+    out = capsys.readouterr().out
+    assert "SigningKeyArn" in out and "deploy-info" in out
+    assert run("register") == 1
+    assert "--kms-key-arn" in capsys.readouterr().err
+
+
+# -- register -----------------------------------------------------------------
+
+
+def test_register_records_the_system_and_is_idempotent(workdir, exchange, capsys) -> None:
+    assert init("--url", "https://gateway.example/") == 0
+    assert run("register") == 0
+    data = config(workdir)
+    system_id = data["registration"]["system_id"]
+    assert data["registration"]["did"] == f"did:web:exchange.test:systems:{system_id}"
+    assert data["registration"]["system_uri"] == f"{EXCHANGE}/systems/{system_id}"
+    system = exchange.systems[system_id]
+    assert system["type"] == "construct"
+    assert system["url"] == "https://gateway.example/"
+    key = SigningKey.from_jwk(json.loads((workdir / "keys" / "k1.jwk.json").read_text()))
+    assert key_history(exchange, system_id)["k1"]["pub"] == key.to_jwk()["pub"]
+    assert "Registered: gateway" in capsys.readouterr().out
+
+    assert run("register") == 0
+    assert config(workdir)["registration"]["system_id"] == system_id
+    assert "Already registered" in capsys.readouterr().out
+    assert len(exchange.systems) == 1
+
+
+def test_register_needs_an_api_key(workdir, monkeypatch, capsys) -> None:
+    assert init() == 0
+    monkeypatch.delenv("ATP_API_KEY")
+    assert run("register") == 1
+    assert "ATP_API_KEY" in capsys.readouterr().err
+
+
+def test_register_with_a_key_the_exchange_does_not_hold(workdir, exchange, capsys) -> None:
+    assert init() == 0
+    assert run("register") == 0
+    # A fresh key under the same name: re-registration leaves keys unchanged (§4.5).
+    assert init("--force", "--kid", "other") == 0
+    assert run("register") == 1
+    assert "not a currently valid key" in capsys.readouterr().err
+
+
+def test_register_refuses_another_system_id(workdir, exchange, capsys) -> None:
+    assert init() == 0
+    assert run("register") == 0
+    data = config(workdir)
+    data["registration"]["system_id"] = "ffffff"
+    (workdir / "atp-construct.json").write_text(json.dumps(data))
+    assert run("register") == 1
+    assert "--force" in capsys.readouterr().err
+    assert run("register", "--force") == 0
+    assert config(workdir)["registration"]["system_id"] != "ffffff"
+
+
+def test_register_refuses_a_name_held_by_an_agent(workdir, exchange, capsys) -> None:
+    agent = ATPClient(
+        ATPConfig(api_key="k", exchange_url=EXCHANGE, signing_key=SigningKey.generate())
+    )
+    asyncio.run(agent.register_system("gateway", "agent"))
+    assert init() == 0
+    assert run("register") == 1
+    assert "registered with type agent" in capsys.readouterr().err
+
+
+# -- rotate-key ---------------------------------------------------------------
+
+
+def test_rotate_key_adds_and_retires(workdir, exchange, capsys) -> None:
+    assert init() == 0
+    assert run("register") == 0
+    system_id = config(workdir)["registration"]["system_id"]
+    assert run("rotate-key", "--retire-after", "600") == 0
+
+    data = config(workdir)
+    assert data["key"] == {"kind": "file", "kid": "k2", "path": "keys/k2.jwk.json"}
+    assert data["previous_keys"][0]["kid"] == "k1"
+    assert data["previous_keys"][0]["valid_until"]
+    assert stat.S_IMODE((workdir / "keys" / "k2.jwk.json").stat().st_mode) == 0o600
+    history = key_history(exchange, system_id)
+    assert set(history) == {"k1", "k2"}
+    assert history["k1"]["valid_until"] == data["previous_keys"][0]["valid_until"]
+    assert "valid_until" not in history["k2"]
+    out = capsys.readouterr().out
+    assert "Added: key k2" in out and "Retiring: key k1" in out
+
+    # The new key is now a registered key: register still checks out, and a second
+    # rotation is signed by k2.
+    assert run("register") == 0
+    assert run("rotate-key", "--keep-current") == 0
+    assert set(key_history(exchange, system_id)) == {"k1", "k2", "k3"}
+    assert "valid_until" not in key_history(exchange, system_id)["k2"]
+    assert config(workdir)["previous_keys"][1] == {
+        "kind": "file",
+        "kid": "k2",
+        "path": "keys/k2.jwk.json",
+        "valid_until": None,
+    }
+
+
+def test_rotate_key_after_a_lost_reply(workdir, exchange, capsys, monkeypatch) -> None:
+    assert init() == 0
+    assert run("register") == 0
+    original = cli.ConstructConfig.save
+    calls = []
+
+    def fail_once(self):  # the Exchange accepted the change; recording it failed
+        calls.append(1)
+        if len(calls) == 1:
+            raise cli.CLIError("disk full")
+        original(self)
+
+    monkeypatch.setattr(cli.ConstructConfig, "save", fail_once)
+    assert run("rotate-key") == 1
+    assert config(workdir)["key"]["kid"] == "k1"
+    assert run("rotate-key") == 0  # finds k2 already registered and records it
+    assert config(workdir)["key"]["kid"] == "k2"
+    assert "Already added: key k2" in capsys.readouterr().out
+
+
+def test_rotate_key_needs_registration(workdir, capsys) -> None:
+    assert init() == 0
+    assert run("rotate-key") == 1
+    assert "register" in capsys.readouterr().err
+
+
+def test_next_kid() -> None:
+    assert cli.next_kid("k1", set()) == "k2"
+    assert cli.next_kid("kms-1", {"kms-2"}) == "kms-3"
+    assert cli.next_kid("key", set()) == "key-2"
+
+
+# -- serve --------------------------------------------------------------------
+
+
+async def _lifespan(app: Any) -> list[dict[str, Any]]:
+    events = [{"type": "lifespan.startup"}, {"type": "lifespan.shutdown"}]
+    sent: list[dict[str, Any]] = []
+
+    async def receive() -> dict[str, Any]:
+        return events.pop(0)
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    await app({"type": "lifespan"}, receive, send)
+    return sent
+
+
+async def _post(app: Any, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    sent: list[dict[str, Any]] = []
+    chunks = [{"type": "http.request", "body": json.dumps(body).encode()}]
+
+    async def receive() -> dict[str, Any]:
+        return chunks.pop(0)
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    scope = {"type": "http", "method": "POST", "path": "/", "headers": []}
+    await app(scope, receive, send)
+    return sent[0]["status"], json.loads(sent[1]["body"])
+
+
+def test_serve_app_registers_on_startup_and_answers(workdir, exchange) -> None:
+    assert init("--url", "https://gateway.example/") == 0
+    assert run("register") == 0
+    conf = cli.ConstructConfig.load(workdir / "atp-construct.json")
+    construct = cli.build_construct(conf, "test-key")
+    assert [r.cmd for r in construct.routes] == ["/crm/contacts/read", "/kb/search"]
+    assert construct.settings.challenge_probability == 0.1
+    app = cli.serve_app(construct, conf)
+
+    async def scenario() -> None:
+        assert await _lifespan(app) == [
+            {"type": "lifespan.startup.complete"},
+            {"type": "lifespan.shutdown.complete"},
+        ]
+        assert construct.system_id == conf.system_id
+        status, body = await _post(app, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        assert status == 200 and body["result"] == {"tools": []}  # no chain, no tools
+
+    asyncio.run(scenario())
+    assert (workdir / ".atp-construct" / "construct.db").exists()
+
+
+def test_serve_app_fails_startup_on_another_system(workdir, exchange) -> None:
+    assert init() == 0
+    assert run("register") == 0
+    data = config(workdir)
+    data["registration"]["system_id"] = "ffffff"
+    (workdir / "atp-construct.json").write_text(json.dumps(data))
+    conf = cli.ConstructConfig.load(workdir / "atp-construct.json")
+    sent = asyncio.run(_lifespan(cli.serve_app(cli.build_construct(conf, "test-key"), conf)))
+    assert sent[0]["type"] == "lifespan.startup.failed"
+    assert "ffffff" in sent[0]["message"]
+
+
+class _FakeUvicorn(types.ModuleType):
+    def __init__(self) -> None:
+        super().__init__("uvicorn")
+        self.configs: list[Any] = []
+        fake = self
+
+        class Config:
+            def __init__(self, app: Any, **kwargs: Any) -> None:
+                self.app, self.kwargs, self.ssl = app, kwargs, None
+                fake.configs.append(self)
+
+            def load(self) -> None:
+                if self.kwargs.get("ssl_certfile"):
+                    self.ssl = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+
+        class Server:
+            started = True
+
+            def __init__(self, config: Any) -> None:
+                self.config = config
+
+            def run(self) -> None:
+                pass
+
+        self.Config = Config
+        self.Server = Server
+
+
+def test_serve_runs_uvicorn_with_tls_settings(workdir, monkeypatch, capsys) -> None:
+    assert init() == 0
+    fake = _FakeUvicorn()
+    monkeypatch.setitem(sys.modules, "uvicorn", fake)
+    assert (
+        run(
+            "serve",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "8443",
+            "--ssl-certfile",
+            "cert.pem",
+            "--ssl-keyfile",
+            "key.pem",
+        )
+        == 0
+    )
+    (config_,) = fake.configs
+    assert config_.kwargs["host"] == "0.0.0.0" and config_.kwargs["port"] == 8443
+    assert config_.kwargs["ssl_certfile"] == "cert.pem"
+    assert config_.kwargs["lifespan"] == "on"
+    assert config_.ssl.minimum_version == ssl.TLSVersion.TLSv1_3
+    captured = capsys.readouterr()
+    assert "https://0.0.0.0:8443/" in captured.out
+    assert "warning" not in captured.err
+
+
+def test_serve_warns_on_plain_http_beyond_this_host(workdir, monkeypatch, capsys) -> None:
+    assert init() == 0
+    monkeypatch.setitem(sys.modules, "uvicorn", _FakeUvicorn())
+    assert run("serve", "--host", "0.0.0.0") == 0
+    assert "plain HTTP" in capsys.readouterr().err
+
+
+def test_serve_without_uvicorn(workdir, monkeypatch, capsys) -> None:
+    assert init() == 0
+    monkeypatch.setitem(sys.modules, "uvicorn", None)
+    assert run("serve") == 1
+    assert "atp-python[serve]" in capsys.readouterr().err
+
+
+def test_serve_refuses_the_aws_backend(workdir, capsys) -> None:
+    assert init("--backend", "aws") == 0
+    assert run("serve") == 1
+    assert "deploy-info" in capsys.readouterr().err
+
+
+def test_harden_server_tls() -> None:
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    cli.harden_server_tls(context)
+    assert context.minimum_version == ssl.TLSVersion.TLSv1_3
+
+
+# -- deploy-info --------------------------------------------------------------
+
+
+def test_deploy_info_prints_cdk_parameters(workdir, exchange, capsys) -> None:
+    assert init() == 0
+    assert run("register") == 0
+    capsys.readouterr()
+    assert run("deploy-info", "--account", "123456789012", "--region", "eu-west-1") == 0
+    out = capsys.readouterr().out
+    assert "docker build --platform linux/arm64 -f deploy/aws/Dockerfile" in out
+    assert "bootstrap aws://123456789012/eu-west-1" in out
+    deploy = next(line for line in out.split("\n\n") if " deploy AtpConstruct" in line)
+    words = shlex.split(deploy.split("\n", 1)[1].replace("\\\n", " "))
+    context = dict(w.split("=", 1) for w in words if w.startswith("atp:"))
+    assert context["atp:exchangeUrl"] == EXCHANGE
+    assert context["atp:constructName"] == "gateway"
+    assert json.loads(context["atp:routes"]) == load_grants(workdir / "grants.json").route_entries()
+    assert context["atp:proofTtlSeconds"] == "7776000"
+    assert "secretsmanager create-secret --name atp/construct/crm" in out
+    assert "put-secret-value --secret-id atp/construct/exchange-api-key" in out
+    # Registered with a file key: the stack's KMS key is added as kms-1.
+    assert "rotate-key --kms-key-arn <SigningKeyArn> --new-kid kms-1" in out
+
+
+def test_deploy_info_before_registration(workdir, capsys) -> None:
+    assert init("--backend", "aws") == 0
+    capsys.readouterr()
+    assert run("deploy-info") == 0
+    out = capsys.readouterr().out
+    assert "<ACCOUNT>/<REGION>" in out
+    assert "--kms-key-arn <SigningKeyArn> --force" in out
+
+
+# -- status -------------------------------------------------------------------
+
+
+def test_status_shows_registration_keys_and_tasks(workdir, exchange, capsys) -> None:
+    assert init() == 0
+    assert run("status") == 0
+    assert "Not registered" in capsys.readouterr().out
+
+    assert run("register") == 0
+    conf = cli.ConstructConfig.load(workdir / "atp-construct.json")
+    key = cli.load_signer(conf)
+
+    async def commit() -> str:
+        client = cli.make_client(conf, "test-key", key)
+        await client.register_system("gateway", "construct", keys=[key])
+        task_id = new_task_id()
+        proof = build_proof(
+            system_uri=client.system_uri,
+            task_id=task_id,
+            invocation=build_invocation({"q": 1}),
+            outcome=build_outcome({"a": 2}),
+            ttl_seconds=3600,
+            system_type="construct",
+        )
+        await client.create_commit(client.system_id, task_id, proof.to_sketch())
+        await client.close()
+        return task_id
+
+    task_id = asyncio.run(commit())
+    capsys.readouterr()
+    assert run("status", "--json") == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["registration"]["system_id"] == conf.system_id
+    assert report["key"]["registered"] is True
+    assert report["exchange"]["system"]["type"] == "construct"
+    assert [k["kid"] for k in report["exchange"]["keys"]] == ["k1"]
+    assert report["exchange"]["keys"][0]["valid_now"] is True
+    assert [t["task_id"] for t in report["exchange"]["tasks"]] == [task_id]
+
+    assert run("rotate-key", "--retire-after", "0") == 0
+    capsys.readouterr()
+    assert run("status") == 0
+    out = capsys.readouterr().out
+    assert f"System    {conf.system_id} (construct)" in out
+    assert "* k2" in out and "  k1" in out and "not valid" in out
+    assert task_id in out
+
+
+def test_status_time_is_canonical(workdir, exchange, capsys) -> None:
+    assert init() == 0
+    assert run("register") == 0
+    capsys.readouterr()
+    assert run("status", "--json") == 0
+    report = json.loads(capsys.readouterr().out)
+    valid_from = report["exchange"]["keys"][0]["valid_from"]
+    assert valid_from.endswith("Z")
+    assert datetime.fromisoformat(valid_from.replace("Z", "+00:00")) < datetime.now(UTC)
+
+
+def test_help_names_every_command(capsys) -> None:
+    with pytest.raises(SystemExit):
+        run("--help")
+    out = capsys.readouterr().out
+    for command in ("init", "register", "rotate-key", "serve", "deploy-info", "status"):
+        assert command in out
