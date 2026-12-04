@@ -1,0 +1,399 @@
+"""
+Test world for the Construct runtime: an in-process fake Exchange, an httpx router
+that sends each host to an in-process handler, and small ATP participants.
+
+The fake Exchange implements the endpoints the runtime uses (spec v0.3 §12.1) and
+the commit checks that matter here: the system commit signature (§11.6), the
+recomputed ``proof_hash`` and ``dependencies_hash``, the closed dependency members
+(§8.4), one commit per Task (409), and acceptance of dependencies on Tasks
+committed later (§8.5). It records the order of commits and every assessment.
+"""
+
+import json
+import uuid
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
+from typing import Any
+
+import httpx
+
+from atp.core.client import ATPClient
+from atp.core.config import ATPConfig
+from atp.core.countersignature import verify_commit_signature
+from atp.core.hashing import canonical_timestamp, compute_proof_hash, hash_with_prefix
+from atp.core.identity import RegisteredKey, did_from_system_uri, verify_key_proof
+from atp.core.keys import SigningKey, VerifyingKey, b64url_decode, b64url_encode
+from atp.core.models import Dependency, Proof
+from atp.core.proof import build_invocation, build_outcome, build_proof, new_task_id
+from atp.core.signed_requests import SignedEnvelopes, http_headers, invoke
+from atp.core.storage import ProofStore
+from atp.core.ucan import Delegation
+
+EXCHANGE = "https://exchange.test"
+API = "/api/v1"
+
+Handler = Callable[[httpx.Request], Awaitable[httpx.Response]]
+
+
+def _json(status: int, value: Any) -> httpx.Response:
+    return httpx.Response(status, json=value)
+
+
+class FakeExchange:
+    """An in-process ATP Exchange at ``EXCHANGE`` (see module docstring)."""
+
+    def __init__(self, base: str = EXCHANGE):
+        self.base = base
+        self.systems: dict[str, dict[str, Any]] = {}
+        self.by_name: dict[str, str] = {}
+        self.commits: dict[tuple[str, str], dict[str, Any]] = {}
+        self.commit_order: list[tuple[str, str]] = []
+        self.assessments: list[dict[str, Any]] = []
+        self.fail_commits = 0  # answer the next N commits with 503
+        self.down = False  # answer every commit with 503
+        self.rejected: list[str] = []
+
+    def system_uri(self, system_id: str) -> str:
+        return f"{self.base}/systems/{system_id}"
+
+    def sketch(self, system_id: str, task_id: str) -> dict[str, Any] | None:
+        commit = self.commits.get((system_id, task_id))
+        return commit["proof_sketch"] if commit else None
+
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if not path.startswith(API):
+            return _json(404, {"error": "not found"})
+        parts = path[len(API) :].strip("/").split("/")
+        body = json.loads(request.content) if request.content else None
+        if request.method == "POST" and parts == ["register"]:
+            return self._register(body)
+        if request.method == "POST" and parts == ["commit"]:
+            return self._commit(body)
+        if request.method == "POST" and parts == ["assess"]:
+            return self._assess(body)
+        if parts[0] == "systems" and len(parts) >= 2:
+            system = self.systems.get(parts[1])
+            if system is None:
+                return _json(404, {"error": "system not found"})
+            if len(parts) == 2:
+                return _json(200, self._public(system))
+            if parts[2:] == ["keys"]:
+                return _json(200, {"keys": system["keys"]})
+            if len(parts) == 5 and parts[2] == "tasks" and parts[4] == "commit":
+                commit = self.commits.get((parts[1], parts[3]))
+                return _json(200, commit) if commit else _json(404, {"error": "no commit"})
+            if len(parts) == 5 and parts[2] == "tasks" and parts[4] == "assessments":
+                found = [
+                    a
+                    for a in self.assessments
+                    if a["assessed_system_id"] == parts[1] and a["assessed_task_id"] == parts[3]
+                ]
+                return _json(
+                    200, {"system_id": parts[1], "task_id": parts[3], "assessments": found}
+                )
+        return _json(404, {"error": "not found"})
+
+    def _public(self, system: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "system_uri": self.system_uri(system["system_id"]),
+            "system_id": system["system_id"],
+            "did": did_from_system_uri(self.system_uri(system["system_id"])),
+            "type": system["type"],
+            "name": system["name"],
+            "status": "active",
+            "registered_at": system["registered_at"],
+            "url": system.get("url"),
+            "proof_ttl_seconds": system.get("proof_ttl_seconds"),
+        }
+
+    def _register(self, body: dict[str, Any]) -> httpx.Response:
+        keys = {
+            k["kid"]: VerifyingKey(k["alg"], b64url_decode(k["public_key"])) for k in body["keys"]
+        }
+        if not verify_key_proof(body, keys):
+            return _json(400, {"error": "key_proof does not verify"})
+        system_id = self.by_name.get(body["name"]) or uuid.uuid4().hex[:6]
+        registered_at = canonical_timestamp(datetime(2026, 1, 1, tzinfo=UTC))
+        self.by_name[body["name"]] = system_id
+        self.systems.setdefault(
+            system_id,
+            {
+                "system_id": system_id,
+                "name": body["name"],
+                "type": body["type"],
+                "url": body.get("url"),
+                "proof_ttl_seconds": body.get("proof_ttl_seconds"),
+                "registered_at": registered_at,
+                "keys": [
+                    {**key.to_jwk(kid), "valid_from": registered_at} for kid, key in keys.items()
+                ],
+            },
+        )
+        uri = self.system_uri(system_id)
+        return _json(
+            201,
+            {
+                "system_uri": uri,
+                "system_id": system_id,
+                "did": did_from_system_uri(uri),
+                "registered_at": registered_at,
+                "status": "active",
+                "capabilities_registered": 0,
+                "url": body.get("url"),
+                "proof_ttl_seconds": body.get("proof_ttl_seconds"),
+            },
+        )
+
+    def _reject(self, status: int, message: str) -> httpx.Response:
+        self.rejected.append(message)
+        return _json(status, {"error": message})
+
+    def _commit(self, body: dict[str, Any]) -> httpx.Response:
+        if self.down or self.fail_commits > 0:
+            self.fail_commits = max(0, self.fail_commits - 1)
+            return _json(503, {"error": "unavailable"})
+        system_id, task_id, sketch = body["system_id"], body["task_id"], body["proof"]
+        system = self.systems.get(system_id)
+        if system is None:
+            return self._reject(404, "unknown system")
+        if (system_id, task_id) in self.commits:
+            return self._reject(409, "already committed")
+        if sketch["atp_metadata"]["task_id"] != task_id:
+            return self._reject(400, "task_id mismatch")
+        uri = self.system_uri(system_id)
+        crypto = sketch["cryptography"]
+        if hash_with_prefix(sketch["dependencies"]) != crypto["dependencies_hash"]:
+            return self._reject(400, "dependencies_hash mismatch")
+        for dependency in sketch["dependencies"]:
+            if not set(dependency) <= {"system_uri", "task_id", "evaluations"}:
+                return self._reject(400, "dependency members")
+        proof_hash = compute_proof_hash(
+            uri,
+            task_id,
+            crypto["invocation_hash"],
+            crypto["outcome_hash"],
+            crypto["dependencies_hash"],
+            sketch["timestamp"],
+        )
+        if proof_hash != body["proof_hash"]:
+            return self._reject(400, "proof_hash mismatch")
+        keys = [
+            RegisteredKey(k["kid"], VerifyingKey.from_jwk(k), valid_from=None)
+            for k in system["keys"]
+        ]
+        if not verify_commit_signature(
+            body["system_signature"],
+            proof_hash,
+            keys,
+            datetime.now(UTC),
+            did=did_from_system_uri(uri),
+        ):
+            return self._reject(400, "system signature")
+        now = canonical_timestamp(datetime.now(UTC))
+        commit = {
+            "id": str(uuid.uuid4()),
+            "system_id": system_id,
+            "task_id": task_id,
+            "proof_sketch": sketch,
+            "status": "confirmed",
+            "cataloged_at": now,
+            "created_at": now,
+        }
+        self.commits[(system_id, task_id)] = commit
+        self.commit_order.append((system_id, task_id))
+        return _json(
+            201,
+            {
+                "commit_id": commit["id"],
+                "system_id": system_id,
+                "task_id": task_id,
+                "status": "confirmed",
+                "signature": None,
+                "cataloged_at": now,
+                "created_at": now,
+                "message": "committed",
+            },
+        )
+
+    def _assess(self, body: dict[str, Any]) -> httpx.Response:
+        key = (body["assessor_system_id"], body["assessed_task_id"], body["dimension"])
+        if any(
+            (a["assessor_system_id"], a["assessed_task_id"], a["dimension"]) == key
+            for a in self.assessments
+        ):
+            return _json(409, {"error": "duplicate"})
+        self.assessments.append(body)
+        now = canonical_timestamp(datetime.now(UTC))
+        return _json(201, {"assessment_id": str(uuid.uuid4()), "recorded_at": now})
+
+
+class Router(httpx.AsyncBaseTransport):
+    """Send each request to the handler of its host (``host`` or ``host:port``)."""
+
+    def __init__(self, fallback: httpx.AsyncBaseTransport | None = None):
+        self.handlers: dict[str, Handler] = {}
+        self.fallback = fallback
+        self.requests: list[httpx.Request] = []
+
+    def mount(self, host: str, handler: Handler) -> None:
+        self.handlers[host] = handler
+
+    def mount_asgi(self, host: str, app: Any) -> None:
+        transport = httpx.ASGITransport(app=app)
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            response = await transport.handle_async_request(request)
+            await response.aread()
+            return httpx.Response(
+                response.status_code, headers=response.headers, content=response.content
+            )
+
+        self.handlers[host] = handler
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        host = (
+            request.url.host
+            if request.url.port is None
+            else f"{request.url.host}:{request.url.port}"
+        )
+        handler = self.handlers.get(host)
+        if handler is None:
+            if self.fallback is not None:
+                return await self.fallback.handle_async_request(request)
+            return httpx.Response(502, json={"error": f"no route to {host}"})
+        response = await handler(request)
+        response.request = request
+        return response
+
+
+class MemoryStore(ProofStore):
+    """A minimal in-memory ``ProofStore`` without background tasks."""
+
+    def __init__(self) -> None:
+        self.records: dict[str, dict[str, Any]] = {}
+
+    async def save(self, proof: Proof) -> None:
+        self.records[proof.task_id] = proof.model_dump(mode="json")
+
+    async def get_record(self, task_id: str) -> dict[str, Any] | None:
+        record = self.records.get(task_id)
+        return json.loads(json.dumps(record)) if record is not None else None
+
+    async def get(self, task_id: str) -> Proof | None:
+        record = await self.get_record(task_id)
+        return Proof.model_validate(record) if record is not None else None
+
+    async def delete(self, task_id: str) -> None:
+        self.records.pop(task_id, None)
+
+    async def list(self) -> list[str]:
+        return list(self.records)
+
+
+class Participant:
+    """A registered ATP system (agent, subagent, toolbox) for tests."""
+
+    def __init__(
+        self, name: str, system_type: str = "agent", url: str | None = None, base: str = EXCHANGE
+    ):
+        self.name = name
+        self.system_type = system_type
+        self.url = url
+        self.key = SigningKey.generate()
+        self.config = ATPConfig(
+            api_key="test-key", exchange_url=base, signing_key=self.key, proof_ttl_seconds=3600
+        )
+        self.client = ATPClient(self.config)
+        self.store = MemoryStore()
+
+    async def register(self) -> "Participant":
+        await self.client.register_system(self.name, self.system_type, url=self.url)
+        return self
+
+    @property
+    def did(self) -> str:
+        assert self.client.did is not None
+        return self.client.did
+
+    @property
+    def system_id(self) -> str:
+        assert self.client.system_id is not None
+        return self.client.system_id
+
+    @property
+    def system_uri(self) -> str:
+        assert self.client.system_uri is not None
+        return self.client.system_uri
+
+    async def record(
+        self,
+        task_id: str,
+        query: Any,
+        response: Any,
+        dependencies: list[Dependency] = (),  # type: ignore[assignment]
+        *,
+        source: str = "agent",
+    ) -> Proof:
+        """Record and commit a Task (§8.1)."""
+        proof = build_proof(
+            system_uri=self.system_uri,
+            task_id=task_id,
+            invocation=build_invocation(query, source=source),
+            outcome=build_outcome(response),
+            ttl_seconds=3600,
+            system_type=self.system_type,
+            dependencies=list(dependencies),
+        )
+        await self.store.save(proof)
+        await self.client.create_commit(self.system_id, task_id, proof.to_sketch())
+        return proof
+
+    def signed_http(
+        self,
+        construct_did: str,
+        chain: list[Delegation],
+        cmd: str,
+        args: dict[str, Any],
+        caller_task_id: str | None,
+        *,
+        now: int | None = None,
+        root_task_id: str | None = None,
+    ) -> tuple[dict[str, str], bytes]:
+        """Headers and body of a signed HTTP call to a Construct (§7.5)."""
+        invocation = invoke(
+            self.key,
+            iss=self.did,
+            aud=construct_did,
+            cmd=cmd,
+            args=args,
+            chain=chain,
+            caller_task_id=caller_task_id,
+            root_task_id=root_task_id,
+            now=now,
+        )
+        headers = http_headers(SignedEnvelopes.of(invocation, chain))
+        headers["content-type"] = "application/json"
+        return headers, json.dumps(args).encode()
+
+
+def proofs_header(delegations: list[Delegation]) -> str:
+    return ",".join(d.to_base64url() for d in delegations)
+
+
+def parse_proofs_header(value: str | None) -> list[str]:
+    return [p for p in (value or "").split(",") if p]
+
+
+__all__ = [
+    "EXCHANGE",
+    "FakeExchange",
+    "MemoryStore",
+    "Participant",
+    "Router",
+    "b64url_encode",
+    "new_task_id",
+    "parse_proofs_header",
+    "proofs_header",
+]
