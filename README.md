@@ -6,7 +6,7 @@
 
 [![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/downloads/)
 [![ATP Spec](https://img.shields.io/badge/ATP%20spec-v0.3%20draft-teal.svg)](https://agenttrustprotocol.org/spec/v0.3)
-[![Tests](https://img.shields.io/badge/tests-107%20passing-brightgreen.svg)](./tests)
+[![Tests](https://img.shields.io/badge/tests-649%20passing-brightgreen.svg)](./tests)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](./LICENSE)
 
 ---
@@ -137,6 +137,7 @@ See [`examples`](https://github.com/aiquilibria/atp-examples) for a complete Fas
 | `atp.core.transport` | TLS 1.3 with X25519MLKEM768 (spec §7.7) |
 | `atp.core.storage` | `SQLiteProofStore` / `InMemoryProofStore` with TTL retention |
 | `atp.core.utils` | `atp_task` context manager — proof lifecycle without boilerplate |
+| `atp.construct` | Construct runtime: grant, serve, and record delegated capabilities (spec §4.3, §8.5) |
 | `atp.adapters.base` | `FrameworkAdapter` — the extension point for framework integrations |
 
 ## 🔌 Framework adapters
@@ -150,6 +151,93 @@ Adapters for **MCP** (tool servers), **A2A** (agent cards + handlers), and **Lan
 implemented and battle-tested against this SDK, and will be released in a subsequent version.
 Building your own on `FrameworkAdapter` is deliberately straightforward — the financial-research
 reference pipeline wires five systems across three frameworks with a few dozen lines of glue.
+
+---
+
+## 🏛️ Construct runtime
+
+`atp.construct` runs a Construct (spec v0.3 §4.3, §8.5): it opens a Task `R` for its
+operator, grants capabilities to the agent it invokes by signing UCAN delegations, serves
+those capabilities to every holder of a valid chain while `R` is open, records each use
+as a Task when it occurs, and closes `R` when the agent returns.
+
+```python
+from datetime import UTC, datetime, timedelta
+
+from atp import ATPClient, ATPConfig, SigningKey
+from atp.construct import AgentTarget, Construct, ConstructApp, Grant, HttpProxy, Link, Route, asgi
+from atp.construct.local import EnvSecrets, FileObjectStore, LocalScheduler, SQLiteKeyValueStore
+
+key = SigningKey.generate()
+construct = Construct(
+    client=ATPClient(
+        ATPConfig(api_key="…", exchange_url="https://exchange.example.com", signing_key=key)
+    ),
+    signer=key,
+    kv=SQLiteKeyValueStore("construct.db"),
+    objects=FileObjectStore("proofs"),
+    secrets=EnvSecrets(),  # ATP_SECRET_CRM holds the CRM credential
+    scheduler=LocalScheduler(),
+    routes=[
+        # A service that is not ATP-compliant: proxied with a held credential.
+        Route(
+            "/crm/contacts/read", HttpProxy("https://crm.internal/contacts", "GET", secret="crm")
+        ),
+        # An ATP-compliant Toolbox: linked; its Task becomes a dependency of the use.
+        Route("/kb/search", Link("https://kb.example.com/", did="did:web:…:systems:kb1")),
+    ],
+)
+await construct.start("gateway", url="https://gateway.example.com/")
+app = asgi(ConstructApp(construct))  # mount on any ASGI server: the one entry point
+
+closed = await construct.run_task(
+    AgentTarget(did="did:web:…:systems:a1b2b3", url="https://agent.example.com/"),
+    {"q": "Summarize our EU accounts"},
+    [Grant("/crm/contacts/read", pol=[["==", ".region", "EU"]], max_depth=2)],
+    deadline=datetime.now(UTC) + timedelta(minutes=10),
+)
+```
+
+**One entry point.** `ConstructApp.handle` answers `atp.challenge` (JSON-RPC, §12.2) and
+served calls over HTTP (`ATP-Invocation`/`ATP-Proofs` headers), MCP (`tools/call` with
+`_meta["atp/invocation"]`), and A2A (`message/send` with the message `metadata`), per the
+bindings of §7.5. Scheduled events (`handle_event`) close Tasks whose agent never returns
+and retry pending commits.
+
+**Serve.** Each call is verified (signature, audience, time, nonce, `args`, and the chain
+of §9.4, including `cmd`, `pol`, and `max_depth`); the Construct checks that `R` is open,
+unexpired, and issued the chain's root delegation; claims the chain head with one
+conditional write; forwards; records the use `U_k` with dependencies `[R, U_(k-1)]`
+(plus the linked Task); stores its Proof; commits it with the system signature; and only
+then returns the response context with `responder_task_id: U_k`. A commit the Exchange
+does not accept is retried for `hold_seconds`, then the response carries
+`commit_pending: true` and the commit continues in the background.
+
+**Close.** On the agent's result the Construct verifies its outcome against the
+committed sketch (§8.2), runs the omission check (§9.5: every caller Task named by a use
+must list it in its public dependencies; a missing listing is reported as Integrity
+`compromised`), draws the challenge coin (`Settings.challenge_probability`), and commits
+`R` last with dependencies `[A, U_last]`.
+
+**Ports and backends.** The runtime depends only on ports (`atp.construct.ports`): a
+key-value store with conditional writes, an object store with retention, secrets, a
+`Signer`, and an optional scheduler.
+
+| Port | `local` | `aws` (`pip install atp-python[aws]`) |
+|---|---|---|
+| Key-value store | SQLite (stdlib; atomic conditional statements) | DynamoDB conditional `PutItem`, TTL |
+| Object store | files, create-only, retention lock | S3 Object Lock (`COMPLIANCE`), `If-None-Match` |
+| Secrets | mapping or `ATP_SECRET_*` variables | Secrets Manager |
+| Signer | `SigningKey` | KMS `ML_DSA_65` (`RAW`, or `EXTERNAL_MU` above 4096 bytes) |
+| Scheduler | in-process timers | EventBridge Scheduler one-time schedules |
+
+`deploy/aws` holds an AWS CDK app (Lambda container behind a function URL, DynamoDB,
+S3 with Object Lock, a KMS ML-DSA-65 key, Secrets Manager, and a scheduler role);
+`atp.construct.aws.lambda_handler` is the function's entry point.
+
+> **Note:** ATP transport requires TLS 1.3 with X25519MLKEM768 (§7.7). The Lambda
+> Python image's `ssl` module must link OpenSSL 3.5 or later to reach an https Exchange;
+> otherwise build the image on such a Python, or pass `ATPConfig(tls_context=...)`.
 
 ---
 
