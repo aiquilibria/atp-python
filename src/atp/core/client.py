@@ -57,7 +57,7 @@ from atp.core.models import (
     System,
     SystemRegistration,
 )
-from atp.core.proof import is_valid_task_id
+from atp.core.proof import is_valid_task_id, response_context_of
 from atp.core.signed_requests import (
     SignedEnvelopes,
     challenge_invocation,
@@ -810,7 +810,9 @@ class ATPClient:
         Inline verification of a delegated Task's response (spec §7.3, §8.2 step 4).
 
         Reads ``atp_metadata.responder_system_uri``/``responder_task_id`` and the
-        recorded ``outcome`` from the response, fetches the committed Proof
+        recorded ``outcome`` from the response — in any binding of §7.5: an HTTP
+        body, an MCP ``CallToolResult`` (``_meta["atp/response"]``), or an A2A
+        reply (``metadata["atp/response"]``) — fetches the committed Proof
         Sketch, and compares ``outcome_hash`` with the hash of the outcome as
         received. A full check of all three hashes uses ``challenge()``.
 
@@ -820,7 +822,8 @@ class ATPClient:
             integrity evaluation; ``None`` when no verdict could be reached
             (malformed context or Exchange unreachable).
         """
-        meta = response.get("atp_metadata") if isinstance(response, dict) else None
+        response = response_context_of(response) or {}
+        meta = response.get("atp_metadata")
         if not isinstance(meta, dict):
             return False, "Response carries no atp_metadata response context", None
         system_uri = meta.get("responder_system_uri")
@@ -1231,6 +1234,7 @@ class ATPClient:
                 assessment=getattr(assessment, "value", assessment),
                 assessed_at=assessed_at,
                 created_at=datetime.fromisoformat(data["recorded_at"]),
+                recorded_at=datetime.fromisoformat(data["recorded_at"]),
                 evidence_hash=evidence_hash,
                 assessor_signature=payload["assessor_signature"],
                 signed_request={k: v for k, v in payload.items() if k != "assessor_signature"},
@@ -1241,9 +1245,9 @@ class ATPClient:
 
     async def verify_assessment(self, record: AssessmentRecord) -> bool:
         """
-        Verify a read assessment's ``assessor_signature`` (spec §9.3) against the
-        assessor's key history: the key its ``kid`` names, of the assessor's DID,
-        valid when the Exchange received it (``created_at``).
+        Verify a read assessment's ``assessor_signature`` over its ``signed_request``
+        (returned verbatim, spec §9.3) against the assessor's key history: the key
+        its ``kid`` names, of the assessor's DID, valid at ``recorded_at`` (receipt).
 
         Returns ``False`` for an unsigned record or a signature that does not verify.
 
@@ -1252,10 +1256,14 @@ class ATPClient:
         """
         if record.assessor_signature is None or record.signed_request is None:
             return False
+        if record.recorded_at is None:
+            return False
+        if record.signed_request.get("assessor_system_id") != record.assessor_system_id:
+            return False  # the record must be the request the assessor signed
         did = self.target_did(record.assessor_system_id)
         keys = await self.get_key_history(record.assessor_system_id)
         return verify_assessment_signature(
-            record.signed_request, record.assessor_signature, keys, record.created_at, did=did
+            record.signed_request, record.assessor_signature, keys, record.recorded_at, did=did
         )
 
     async def get_assessments(

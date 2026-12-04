@@ -12,7 +12,6 @@ from atp.core.assessment_signature import (
     assessment_signature_message,
     evidence_hash,
     sign_assessment,
-    signed_assessment_request,
     verify_assessment_signature,
 )
 from atp.core.hashing import canonical_json, hash_with_prefix
@@ -86,18 +85,6 @@ def test_evidence_hash_is_the_hash_of_the_canonical_json():
     assert evidence_hash(proof).startswith("sha256:")
 
 
-def test_signed_request_of_a_read_drops_exchange_members_and_nulls():
-    read = {
-        **REQUEST,
-        "assessor_task_id": None,
-        "assessment_id": "id-1",
-        "created_at": "2026-02-07T11:00:02.000Z",
-        "assessor_signature": {"kid": "x", "alg": "y", "sig": "z"},
-    }
-    expected = {k: v for k, v in REQUEST.items() if k != "assessor_task_id"}
-    assert signed_assessment_request(read) == expected
-
-
 # ---------------------------------------------------------------------------
 # The client signs every assessment, and verifies read ones
 # ---------------------------------------------------------------------------
@@ -161,26 +148,39 @@ async def test_report_assessment_refuses_evidence_hash_that_does_not_match():
         )
 
 
-async def test_read_assessments_carry_and_verify_the_signature():
+async def test_read_assessments_verify_over_signed_request_at_recorded_at():
     client = _client()
     request = {**REQUEST, "evidence_hash": "sha256:" + "a" * 64}
     signature = sign_assessment(TEST_SIGNING_KEY, X + ASSESSOR, request)
-    read = {
-        **request,
-        "assessment_id": "id-1",
-        "assessor_signature": signature,
-        "created_at": "2026-02-07T11:00:02.000Z",
+
+    def read(assessment_id: str, **changes) -> dict:
+        return {
+            **request,
+            "assessment_id": assessment_id,
+            "signed_request": request,
+            "assessor_signature": signature,
+            "recorded_at": "2026-02-07T11:00:02.000Z",
+            **changes,
+        }
+
+    unsigned = {**REQUEST, "assessment_id": "id-2", "recorded_at": "2026-02-07T11:00:02.000Z"}
+    forged = read("id-3", signed_request={**request, "assessment": "failed"})
+    body = {
+        "system_id": "a1b2b3",
+        "task_id": TASK_ID,
+        "assessments": [read("id-1"), unsigned, forged],
     }
-    unsigned = {**REQUEST, "assessment_id": "id-2", "created_at": "2026-02-07T11:00:02.000Z"}
-    tampered = {**read, "assessment_id": "id-3", "assessment": "failed"}
-    body = {"system_id": "a1b2b3", "task_id": TASK_ID, "assessments": [read, unsigned, tampered]}
     with patch.object(client, "_get_client", return_value=_http(200, body)):
         result = await client.get_assessments("a1b2b3", TASK_ID)
     assert isinstance(result, AssessmentsResponse)
-    signed, plain, forged = result.assessments
-    assert signed.assessor_signature == signature
+    signed, plain, tampered = result.assessments
+    assert signed.signed_request == request and signed.assessor_signature == signature
     assert signed.evidence_hash == request["evidence_hash"]
+    assert signed.recorded_at == datetime(2026, 2, 7, 11, 0, 2, tzinfo=UTC)
     assert await client.verify_assessment(signed)
     assert plain.assessor_signature is None and not await client.verify_assessment(plain)
-    assert not await client.verify_assessment(forged)
+    assert not await client.verify_assessment(tampered)
     client.get_key_history.assert_awaited_with(ASSESSOR)
+    # A key not yet valid at recorded_at does not verify.
+    client.get_key_history = AsyncMock(return_value=_keys(valid_from=NOW + timedelta(days=1)))
+    assert not await client.verify_assessment(signed)

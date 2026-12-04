@@ -59,6 +59,7 @@ from atp.construct.ports import (
 )
 from atp.construct.stores import KVReplayCache, ObjectProofStore
 from atp.core.client import ATPClient
+from atp.core.dagcbor import DagCborError
 from atp.core.exceptions import ATPChallengeError, ATPCommitError, ATPError, ATPNotFoundError
 from atp.core.identity import (
     ExchangeResolver,
@@ -85,7 +86,13 @@ from atp.core.parts import (
     invocation_part,
     validate_parts,
 )
-from atp.core.proof import build_outcome, build_proof, build_request_context, new_task_id
+from atp.core.proof import (
+    build_outcome,
+    build_proof,
+    build_request_context,
+    new_task_id,
+    response_context_of,
+)
 from atp.core.signed_requests import (
     DELEGATED_CALL_REFUSED,
     HTTP_PROOFS_HEADER,
@@ -93,8 +100,15 @@ from atp.core.signed_requests import (
     RequestVerifier,
     SignedEnvelopes,
     delegate,
+    verify_chain,
 )
-from atp.core.ucan import Delegation, command_covers, validate_command
+from atp.core.ucan import (
+    Delegation,
+    UCANError,
+    command_covers,
+    decode_delegation,
+    validate_command,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -292,18 +306,10 @@ class ClosedTask:
 def response_context(response: Any) -> dict[str, Any] | None:
     """
     The response context (§7.3) of an agent's response: ``atp_metadata`` and
-    ``outcome`` at the top level of a JSON body, or in the ``metadata`` of an A2A
-    ``message/send`` result.
+    ``outcome`` at the top level of a JSON body, or under ``metadata["atp/response"]``
+    of an A2A ``message/send`` result (§7.5, response binding).
     """
-    if not isinstance(response, dict):
-        return None
-    if isinstance(response.get("atp_metadata"), dict):
-        return response
-    result = response.get("result")
-    meta = result.get("metadata") if isinstance(result, dict) else None
-    if isinstance(meta, dict) and isinstance(meta.get("atp_metadata"), dict):
-        return {"atp_metadata": meta["atp_metadata"], "outcome": meta.get("outcome")}
-    return None
+    return response_context_of(response)
 
 
 def _forward_args(args: dict[str, Any] | None, body: bytes | None) -> dict[str, Any]:
@@ -735,51 +741,66 @@ class Construct:
         return ServedUse(use_id, previous, proof.outcome, meta)
 
     async def permitted(
-        self, signed: SignedEnvelopes, *, args: dict[str, Any]
+        self, proofs: Iterable[Delegation | bytes | str]
     ) -> list[PermittedCapability]:
         """
-        The capabilities a signed listing request's chain permits (MCP ``tools/list``).
+        The capabilities the delegation chains in a listing's proofs binding permit
+        for their holder (§7.5, capability listings; MCP ``tools/list``).
 
-        The request is verified as a served call is (§7.5 checks 1–5, §9.4) except
-        for the policy step, since a listing has no call parameters to test; the
-        policies are returned instead. ``R`` must be open and unexpired and must
-        have issued the chain's root delegation, as for a use. Listing is not a
-        use: nothing is forwarded or recorded, and the chain head is unchanged.
-
-        A request without delegations is permitted nothing (§4.3 restriction 1).
-
-        Raises:
-            SignedRequestError: a check of §7.5 or §9.4 failed.
-            ServeError: the chain is not rooted in this Construct, or ``R`` does not
-                permit it (unknown, closed, past its deadline, grant withdrawn).
+        A listing carries no invocation, is not a use, and is not recorded. ``proofs``
+        holds one or more chains, each root first; a chain starts at each delegation
+        whose ``iss`` is its ``sub`` (the Construct). Each chain is verified as on
+        receipt (§9.4, every step but the policy step, which has no call parameters
+        to test) for the holder its last delegation names — the same holder for every
+        chain — and ``R`` must be open and unexpired and must have issued its root, as
+        for a use. A chain that fails lists nothing; listed commands carry the
+        policies of the chain that permits them.
         """
-        verified = await self.verifier.verify(signed, args=args, listing=True)
-        chain = verified.chain
-        if not chain:
+        try:
+            delegations = _decode_proofs(proofs)
+        except ATPError:
             return []
+        chains: list[list[Delegation]] = []
+        for d in delegations:
+            if not chains or (d.sub is not None and same_principal(d.iss, d.sub)):
+                chains.append([d])
+            else:
+                chains[-1].append(d)
+        holder = chains[0][-1].aud if chains else None
+        found: dict[str, PermittedCapability] = {}
+        for chain in chains:
+            if holder is None or not same_principal(chain[-1].aud, holder):
+                continue
+            if not await self._chain_permits(chain, holder):
+                continue
+            scope = chain[-1].cmd
+            commands = {r.cmd for r in self.routes if command_covers(scope, r.cmd)}
+            if self.route_for(scope) is not None:
+                commands.add(scope)
+            pol = [list(d.pol) for d in chain]
+            for cmd in sorted(commands):
+                route = self.route_for(cmd)
+                if route is not None and cmd not in found:
+                    found[cmd] = PermittedCapability(cmd, route, pol)
+        return [found[cmd] for cmd in sorted(found)]
+
+    async def _chain_permits(self, chain: list[Delegation], holder: str) -> bool:
+        """A listed chain: valid now for ``holder`` (§9.4 on receipt) within an open ``R``."""
         if not same_principal(chain[0].iss, self.did):
-            raise ServeDeniedError("the chain is not rooted in this Construct")
-        task_id = verified.root_task_id or ""
-        record = self.task_record(task_id)
-        if record is None:
-            raise ServeDeniedError(f"no Task {task_id} was opened by this Construct")
-        if record["state"] != OPEN:
-            raise ServeDeniedError(f"Task {task_id} is closed")
-        if self._clock() >= record["deadline"]:
-            raise ServeDeniedError(f"Task {task_id} is past its deadline")
-        if str(chain[0].cid) not in record["grants"]:
-            raise ServeDeniedError("the chain is not rooted in a grant of this Task")
-        scope = verified.invocation.cmd
-        commands = {r.cmd for r in self.routes if command_covers(scope, r.cmd)}
-        if self.route_for(scope) is not None:
-            commands.add(scope)
-        pol = [list(d.pol) for d in chain]
-        found = []
-        for cmd in sorted(commands):
-            route = self.route_for(cmd)
-            if route is not None:
-                found.append(PermittedCapability(cmd, route, pol))
-        return found
+            return False
+        try:
+            await verify_chain(self.resolver, chain, at=int(self._clock()), holder=holder)
+        except ATPError as e:
+            logger.info(f"A listed chain does not verify: {e}")
+            return False
+        task_id = chain[0].atp_meta.get("root_task_id")
+        record = self.task_record(task_id) if isinstance(task_id, str) else None
+        return (
+            record is not None
+            and record["state"] == OPEN
+            and self._clock() < record["deadline"]
+            and str(chain[0].cid) in record["grants"]
+        )
 
     # -- close -----------------------------------------------------------
 
@@ -1221,6 +1242,13 @@ class Construct:
                 "commit_pending": closed.commit_pending,
             }
         raise ValueError(f"unknown event {kind!r}")
+
+
+def _decode_proofs(proofs: Iterable[Delegation | bytes | str]) -> list[Delegation]:
+    try:
+        return [p if isinstance(p, Delegation) else decode_delegation(p) for p in proofs]
+    except (UCANError, DagCborError) as e:
+        raise ATPError(f"malformed delegation: {e}") from e
 
 
 class _UnverifiableError(ATPError):

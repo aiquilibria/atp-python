@@ -205,18 +205,20 @@ served calls over HTTP (`ATP-Invocation`/`ATP-Proofs` headers), MCP (`tools/call
 bindings of §7.5. Scheduled events (`handle_event`) close Tasks whose agent never returns
 and retry pending commits.
 
-**Listing.** MCP `tools/list` names the capabilities the caller's chain permits, one tool
-per command (`crm.contacts.read` for `/crm/contacts/read`, with `_meta["atp/cmd"]` and the
-chain's policies in `_meta["atp/pol"]`). The listing is a signed request within the chain
-(`cmd` the command listed, `args` the `tools/list` params) and is verified as a call is,
-except that no policy is applied to it; it records no use. A caller without a chain is
-listed no tools.
+**Listing.** MCP `tools/list` names the capabilities that the delegation chains in
+`_meta["atp/proofs"]` permit for their holder, one tool per command (`crm.contacts.read` for
+`/crm/contacts/read`, with `_meta["atp/cmd"]` and the chain's policies in `_meta["atp/pol"]`).
+A listing carries no invocation and is not recorded (§7.5); several chains travel in one
+proofs array, each is verified (§9.4 except the policy step), and a chain that fails lists
+nothing.
 
 **Link.** `Link(url, did, transport=...)` forwards to an ATP-compliant Toolbox or Agent
 over `http` (signed body digest in `ATP-Invocation`), `mcp` (`tools/call`, signed request
 and request context in `params._meta`), or `a2a` (`message/send`, in the message
-`metadata`). The response context — the body, the `CallToolResult` `_meta`, or the reply
-`metadata` — is verified against the committed sketch before the result is returned.
+`metadata`). The response context — the body, `_meta["atp/response"]` of the
+`CallToolResult` (beside `_atp_task_id`), or `metadata["atp/response"]` of the reply (§7.5,
+response binding) — is verified against the committed sketch before the result is returned;
+the Construct answers its MCP and A2A callers in the same binding.
 
 **Serve.** Each call is verified (signature, audience, time, nonce, `args`, and the chain
 of §9.4, including `cmd`, `pol`, and `max_depth`); the Construct checks that `R` is open,
@@ -272,9 +274,8 @@ uv run --with-requirements deploy/aws/requirements.txt --extra dev python -m pyt
 > **Note:** ATP transport requires TLS 1.3 with X25519MLKEM768 (§7.7). The image is
 > built on Debian 13, whose OpenSSL 3.5 offers X25519MLKEM768 first. The AWS Lambda
 > Python base image also links OpenSSL 3.5, but Amazon Linux 2023's system crypto
-> policy leaves ML-KEM out of the default groups, so its Python fails the handshake with
-> a server that accepts only ML-KEM, although `pq_tls_support()` reports it ready. On
-> such a system, set the policy's groups or pass `ATPConfig(tls_context=...)`.
+> policy leaves ML-KEM out of the default groups; there `pq_tls_support()` reports why
+> and https requests raise `TransportSecurityError`.
 
 ---
 
@@ -284,9 +285,15 @@ ATP v0.3 requires TLS 1.3 with the post-quantum key exchange X25519MLKEM768 (spe
 SDK needs a Python whose `ssl` module links OpenSSL 3.5 or later
 (`python -c "import ssl; print(ssl.OPENSSL_VERSION)"`); otherwise https requests raise
 `TransportSecurityError`. Pass `ATPConfig(tls_context=...)` to supply a context configured
-another way. A system-wide OpenSSL configuration can still remove ML-KEM from the default
-groups (Amazon Linux 2023 and other distributions with crypto policies do); check with a
-handshake against a server that accepts only X25519MLKEM768.
+another way.
+
+OpenSSL 3.5 is not enough on its face: a platform crypto policy can remove ML-KEM from the
+default groups (Amazon Linux 2023's does). The SDK therefore probes the configuration it will
+use: it starts a TLS 1.3 handshake in memory (`ssl.MemoryBIO`, no network), reads the
+ClientHello, and requires X25519MLKEM768 among its `supported_groups`. Where a policy removes
+it, `pq_tls_support()` returns `(False, reason)` naming the crypto policy, and building the
+context raises `TransportSecurityError`; allow the group in the policy, or pass
+`ATPConfig(tls_context=...)`.
 
 > **Note:** On Python 3.15 and later the client restricts key exchange to ML-KEM groups
 > (`SSLContext.set_groups`) and refuses a server without ML-KEM. Earlier Pythons offer no way to

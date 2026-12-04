@@ -13,10 +13,9 @@ the record the assessor examined (for an Integrity assessment, the Proof returne
 the Challenge). The Exchange verifies the signature with a key of the assessor valid
 at receipt and returns ``assessor_signature`` and ``evidence_hash`` in later reads.
 
-A read assessment is verified by rebuilding the signed request from the members of
-the read that a request carries (``ASSESSMENT_REQUEST_MEMBERS``, as read, absent or
-``null`` members left out) and checking the signature with the assessor's key history
-at the record's ``created_at`` (the Exchange's receipt).
+A read assessment returns the submitted request exactly as signed (``signed_request``)
+with ``assessor_signature`` and the receipt time ``recorded_at``; a reader verifies the
+signature over ``signed_request`` with a key of the assessor valid at ``recorded_at``.
 """
 
 import re
@@ -30,18 +29,6 @@ from atp.core.keys import Signer, b64url_decode, signature_object
 
 ASSESSMENT_SIGNATURE_PREFIX = "atp-assess|"
 _EVIDENCE_HASH = re.compile(r"sha256:[0-9a-f]{64}")
-
-# The members of a POST /assess request (§9.3), signature excluded.
-ASSESSMENT_REQUEST_MEMBERS = (
-    "assessor_system_id",
-    "assessed_system_id",
-    "assessed_task_id",
-    "dimension",
-    "assessment",
-    "assessed_at",
-    "assessor_task_id",
-    "evidence_hash",
-)
 
 
 def evidence_hash(record: Any) -> str:
@@ -63,13 +50,6 @@ def assessment_signature_message(request: dict[str, Any]) -> bytes:
 def sign_assessment(key: Signer, did: str, request: dict[str, Any]) -> dict[str, str]:
     """The ``assessor_signature`` of a ``POST /assess`` request; ``kid`` is a DID URL."""
     return signature_object(key, assessment_signature_message(request), kid=f"{did}#{key.kid}")
-
-
-def signed_assessment_request(record: dict[str, Any]) -> dict[str, Any]:
-    """The request an assessment read was submitted as: its request members, as read."""
-    return {
-        k: record[k] for k in ASSESSMENT_REQUEST_MEMBERS if k in record and record[k] is not None
-    }
 
 
 def verify_assessment_signature(
@@ -108,12 +88,10 @@ def verify_assessment_signature(
 
 
 __all__ = [
-    "ASSESSMENT_REQUEST_MEMBERS",
     "ASSESSMENT_SIGNATURE_PREFIX",
     "assessment_signature_message",
     "evidence_hash",
     "is_evidence_hash",
     "sign_assessment",
-    "signed_assessment_request",
     "verify_assessment_signature",
 ]

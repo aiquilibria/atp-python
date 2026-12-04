@@ -239,7 +239,15 @@ class FakeExchange:
             return _json(409, {"error": "duplicate"})
         now = canonical_timestamp(datetime.now(UTC))
         assessment_id = str(uuid.uuid4())
-        self.assessments.append({**body, "assessment_id": assessment_id, "created_at": now})
+        self.assessments.append(
+            {
+                **unsigned,
+                "assessment_id": assessment_id,
+                "signed_request": unsigned,  # returned exactly as signed (§9.3)
+                "assessor_signature": body["assessor_signature"],
+                "recorded_at": now,
+            }
+        )
         return _json(201, {"assessment_id": assessment_id, "recorded_at": now})
 
 

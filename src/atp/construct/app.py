@@ -20,25 +20,17 @@ A2A ``message/send``                   a served call; the signed request in the
 
 A served call is answered with the response context of §7.3 —
 ``{"atp_metadata": {"responder_system_uri", "responder_task_id"[, "commit_pending"]},
-"outcome": …}`` — at the top level of an HTTP response, in the ``_meta`` of an MCP
-``CallToolResult`` (with ``_atp_task_id``, §7.4), or in the ``metadata`` of the A2A
-reply message. Every other request is refused.
+"outcome": …}`` — at the top level of an HTTP response, under ``_meta["atp/response"]``
+of an MCP ``CallToolResult`` (with ``_atp_task_id``, §7.4), or under
+``metadata["atp/response"]`` of the A2A reply message (§7.5, response binding). Every other request is refused.
 
-**Listing.** ``tools/list`` names one tool per command the caller's chain permits
-(``tool_name(cmd)``, with ``_meta["atp/cmd"]`` the command and ``_meta["atp/pol"]``
-the chain's policies). Its signed request is that of a call within the chain —
-``cmd`` the command whose capabilities are listed (within the last delegation's),
-``args`` the ``tools/list`` params without ``_meta``, ``prf`` the chain — and is
-verified as a call is, but for the policy step: a listing has no arguments to test
-(``Construct.permitted``). Checks 1–5 failing answer -32006, a chain or Task state
-that does not permit it -32007. A caller without a chain — unsigned, or signed
-without delegations — is listed no tools: listing is not a delegated call (§7.5
-check 6 leaves it to the receiver's rules), and the Construct serves only holders
-of a chain (§4.3), so an empty list is the exact answer; MCP clients list tools
-when they connect, which an error would break.
-
-``asgi(app)`` adapts the handler to any ASGI server; ``atp.construct.aws`` adapts it
-to AWS Lambda.
+**Listing.** ``tools/list`` names one tool per command the delegation chains in
+``params._meta["atp/proofs"]`` permit for their holder (``tool_name(cmd)``, with
+``_meta["atp/cmd"]`` the command and ``_meta["atp/pol"]`` the chain's policies). A
+listing carries no invocation, is not a use, and is not recorded (§7.5, capability
+listings); each chain is verified (§9.4 but the policy step) and a chain that fails
+lists nothing, so a caller without valid chains is listed no tools
+(``Construct.permitted``).
 """
 
 import json
@@ -52,6 +44,7 @@ from atp.construct.runtime import Construct, PermittedCapability, ServedUse, Ser
 from atp.core.challenge import CHALLENGE_METHOD, ChallengeHandler, ChallengePolicy
 from atp.core.hashing import canonical_json
 from atp.core.parts import a2a_message_part, http_request_part, mcp_tools_call_part
+from atp.core.proof import RESPONSE_META_KEY
 from atp.core.signed_requests import (
     INVALID_SIGNED_REQUEST,
     META_INVOCATION_KEY,
@@ -253,17 +246,13 @@ class ConstructApp:
         params = message.get("params", {})
         if not isinstance(params, dict):
             return _rpc_error(request_id, INVALID_PARAMS, "params must be an object")
-        try:
-            signed = from_meta(params.get("_meta"))
-        except SignedRequestError as e:
-            return _rpc_error(request_id, e.code, str(e))
-        if signed is None:
-            return _rpc_result(request_id, {"tools": []})
-        args = {k: v for k, v in params.items() if k != "_meta"}
-        try:
-            permitted = await self.construct.permitted(signed, args=args)
-        except (SignedRequestError, ServeError) as e:
-            return _rpc_error(request_id, e.code, str(e))
+        meta = params.get("_meta")
+        proofs = meta.get(META_PROOFS_KEY) if isinstance(meta, dict) else None
+        if isinstance(proofs, str):
+            proofs = [p for p in proofs.split(",") if p]
+        if not isinstance(proofs, list) or not all(isinstance(p, str) for p in proofs):
+            proofs = []
+        permitted = await self.construct.permitted(proofs)
         return _rpc_result(request_id, {"tools": [self._tool(p) for p in permitted]})
 
     @staticmethod
@@ -289,8 +278,7 @@ class ConstructApp:
             result["isError"] = True
         result["_meta"] = {
             "_atp_task_id": used.task_id,
-            "atp_metadata": used.context,
-            "outcome": used.outcome,
+            RESPONSE_META_KEY: {"atp_metadata": used.context, "outcome": used.outcome},
         }
         return result
 
@@ -342,7 +330,9 @@ class ConstructApp:
             "role": "agent",
             "messageId": str(uuid.uuid4()),
             "parts": [part],
-            "metadata": {"atp_metadata": used.context, "outcome": used.outcome},
+            "metadata": {
+                RESPONSE_META_KEY: {"atp_metadata": used.context, "outcome": used.outcome}
+            },
         }
         if "contextId" in a2a:
             reply["contextId"] = a2a["contextId"]

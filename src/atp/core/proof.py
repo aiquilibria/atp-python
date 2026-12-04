@@ -198,6 +198,30 @@ def build_response_context(
     return {"atp_metadata": meta, "outcome": proof.outcome}
 
 
+RESPONSE_META_KEY = "atp/response"  # MCP CallToolResult _meta, A2A reply metadata (§7.5)
+
+
+def response_context_of(response: Any) -> dict[str, Any] | None:
+    """
+    The response context (§7.3) of a response, in any binding of §7.5: ``atp_metadata``
+    and ``outcome`` at the top level of an HTTP body; ``_meta["atp/response"]`` of an
+    MCP ``CallToolResult``; ``metadata["atp/response"]`` of an A2A reply (message or
+    task). A JSON-RPC envelope is read through its ``result``.
+    """
+    if not isinstance(response, dict):
+        return None
+    if isinstance(response.get("atp_metadata"), dict):
+        return response
+    if response.get("jsonrpc") is not None and "result" in response:
+        return response_context_of(response["result"])
+    for member in ("_meta", "metadata"):
+        meta = response.get(member)
+        context = meta.get(RESPONSE_META_KEY) if isinstance(meta, dict) else None
+        if isinstance(context, dict) and isinstance(context.get("atp_metadata"), dict):
+            return context
+    return None
+
+
 def build_request_context(
     caller_task_id: str,
     *,

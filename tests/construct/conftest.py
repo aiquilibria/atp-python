@@ -175,7 +175,7 @@ async def services(router, exchange) -> Services:
         result = {
             "content": [{"type": "text", "text": json.dumps(response)}],
             "structuredContent": response,
-            "_meta": {"_atp_task_id": task_id, **context},
+            "_meta": {"_atp_task_id": task_id, "atp/response": context},
         }
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result})
 
@@ -189,7 +189,7 @@ async def services(router, exchange) -> Services:
             "role": "agent",
             "messageId": "reply-1",
             "parts": [{"kind": "data", "data": context["outcome"]["result"]["response"]}],
-            "metadata": context,
+            "metadata": {"atp/response": context},
         }
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": reply})
 

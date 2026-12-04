@@ -24,7 +24,7 @@ import httpx
 
 from atp.core.identity import did_from_system_uri, same_principal
 from atp.core.models import Dependency, IntegrityAssessment
-from atp.core.proof import build_request_context
+from atp.core.proof import build_request_context, response_context_of
 from atp.core.signed_requests import (
     SignedEnvelopes,
     body_digest,
@@ -177,31 +177,6 @@ class McpProxy:
 LINK_TRANSPORTS = ("http", "mcp", "a2a")
 
 
-def _mcp_response_context(body: Any) -> dict[str, Any] | None:
-    """
-    The response context (§7.3) of an MCP ``CallToolResult``: ``atp_metadata`` and
-    ``outcome`` in its ``_meta`` (``_atp_task_id``, §7.4, names the Task).
-    """
-    result = body.get("result") if isinstance(body, dict) else None
-    meta = result.get("_meta") if isinstance(result, dict) else None
-    if not isinstance(meta, dict) or not isinstance(meta.get("atp_metadata"), dict):
-        return None
-    context = {"atp_metadata": meta["atp_metadata"], "outcome": meta.get("outcome")}
-    task_id = meta.get("_atp_task_id")
-    if task_id is not None and task_id != meta["atp_metadata"].get("responder_task_id"):
-        return None
-    return context
-
-
-def _a2a_response_context(body: Any) -> dict[str, Any] | None:
-    """The response context (§7.3) in the ``metadata`` of an A2A reply (message or task)."""
-    result = body.get("result") if isinstance(body, dict) else None
-    meta = result.get("metadata") if isinstance(result, dict) else None
-    if not isinstance(meta, dict) or not isinstance(meta.get("atp_metadata"), dict):
-        return None
-    return {"atp_metadata": meta["atp_metadata"], "outcome": meta.get("outcome")}
-
-
 @dataclass(frozen=True)
 class Link:
     """
@@ -222,8 +197,8 @@ class Link:
               ``metadata``, its ``args`` that data part
     ========  ================================================================
 
-    The response context (§7.3) — the response body; the ``_meta`` of the MCP
-    ``CallToolResult``; the ``metadata`` of the A2A reply — is verified against the
+    The response context (§7.3) — the response body; ``_meta["atp/response"]`` of the
+    MCP ``CallToolResult``; ``metadata["atp/response"]`` of the A2A reply — is verified against the
     committed Proof Sketch (§8.2), and the downstream Task is listed as a dependency
     of the use Task with its integrity evaluation.
     """
@@ -298,9 +273,14 @@ class Link:
             code = f"{self.transport}_{error.get('code')}"
             return error, None, {"code": code, "message": str(error.get("message"))}
         result = body.get("result") if isinstance(body, dict) else None
-        if self.transport == "mcp":
-            return result, _mcp_response_context(body), None
-        return result, _a2a_response_context(body), None
+        context = response_context_of(result)
+        if self.transport == "mcp" and isinstance(result, dict):
+            # _atp_task_id (§7.4) names the Task the response context names.
+            task_id = (result.get("_meta") or {}).get("_atp_task_id")
+            responder = ((context or {}).get("atp_metadata") or {}).get("responder_task_id")
+            if task_id is not None and task_id != responder:
+                context = None
+        return result, context, None
 
     async def forward(self, ctx: ForwardContext) -> Forwarded:
         construct = ctx.construct

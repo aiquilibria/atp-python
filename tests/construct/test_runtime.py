@@ -235,7 +235,8 @@ async def test_mcp_tools_call_binding(gateway, agent, services, exchange, clock)
     result = json.loads(response.body)["result"]
     assert result["content"][0]["text"] == "noted: call Ada"
     use = result["_meta"]["_atp_task_id"]
-    assert result["_meta"]["atp_metadata"]["responder_task_id"] == use
+    assert result["_meta"]["atp/response"]["atp_metadata"]["responder_task_id"] == use
+    assert result["_meta"]["atp/response"]["outcome"]["status"] == "success"
     assert services.mcp_calls[-1]["params"] == {"name": "create_note", "arguments": arguments}
     proof = await gateway.construct.proofs.get(use)
     received = proof.invocation["input"]["parts"][-1]
@@ -270,7 +271,7 @@ async def test_a2a_message_binding(gateway, agent, clock):
     reply = json.loads(response.body)["result"]
     assert reply["role"] == "agent" and reply["contextId"] == "ctx-1"
     assert reply["parts"][0]["data"]["count"] == 1
-    use = reply["metadata"]["atp_metadata"]["responder_task_id"]
+    use = reply["metadata"]["atp/response"]["atp_metadata"]["responder_task_id"]
     proof = await gateway.construct.proofs.get(use)
     assert proof.invocation["input"]["parts"][-1]["type"] == "a2a/message"
     assert "metadata" not in proof.invocation["input"]["parts"][-1]["data"]

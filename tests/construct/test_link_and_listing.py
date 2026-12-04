@@ -9,11 +9,8 @@ from atp.core.proof import new_task_id
 from atp.core.signed_requests import SignedEnvelopes, invoke, with_meta
 from atp.core.ucan import decode_invocation
 
-from ._world import Participant
 from .conftest import agent_target
 from .test_runtime import call, deadline, dep_ids, sketch
-
-INVALID, REFUSED = -32006, -32007
 
 
 async def open_grants(gateway, agent, clock, *grants: Grant):
@@ -49,6 +46,7 @@ async def test_link_over_mcp_signs_tools_call_and_lists_the_toolbox_task(
 
     result = body["outcome"]["result"]["response"]
     toolbox_task = result["_meta"]["_atp_task_id"]
+    assert result["_meta"]["atp/response"]["atp_metadata"]["responder_task_id"] == toolbox_task
     assert result["structuredContent"] == {"hits": ["doc about atp"]}
     deps = sketch(exchange, gateway.construct.system_id, use)["dependencies"]
     assert dep_ids({"dependencies": deps}) == [opened.task_id, toolbox_task]
@@ -73,7 +71,7 @@ async def test_link_over_a2a_signs_message_metadata(gateway, agent, exchange, se
     assert message["metadata"]["atp_metadata"]["caller_task_id"] == use
 
     reply = body["outcome"]["result"]["response"]
-    toolbox_task = reply["metadata"]["atp_metadata"]["responder_task_id"]
+    toolbox_task = reply["metadata"]["atp/response"]["atp_metadata"]["responder_task_id"]
     deps = sketch(exchange, gateway.construct.system_id, use)["dependencies"]
     assert dep_ids({"dependencies": deps}) == [opened.task_id, toolbox_task]
     assert deps[1]["evaluations"][0]["evaluation_result"] == "verified"
@@ -101,7 +99,8 @@ async def test_mcp_caller_reaches_an_mcp_linked_toolbox(gateway, agent, services
     result = json.loads(response.body)["result"]
     assert result["structuredContent"] == {"hits": ["doc about chains"]}
     assert "isError" not in result
-    assert result["_meta"]["_atp_task_id"] == result["_meta"]["atp_metadata"]["responder_task_id"]
+    response = result["_meta"]["atp/response"]
+    assert result["_meta"]["_atp_task_id"] == response["atp_metadata"]["responder_task_id"]
 
 
 async def test_unverified_linked_outcome_is_not_returned(gateway, agent, exchange, services, clock):
@@ -166,34 +165,12 @@ def test_link_transport_from_config():
 # ---------------------------------------------------------------------------
 
 
-async def tools_list(
-    gateway,
-    holder: Participant | None,
-    chain=(),
-    *,
-    cmd: str | None = None,
-    params: dict[str, Any] | None = None,
-    root_task_id: str | None = None,
-    aud: str | None = None,
-    invocation=None,
-    now: int | None = None,
-) -> dict[str, Any]:
-    params = dict(params or {})
-    if holder is not None:
-        chain = list(chain)
-        if invocation is None:
-            invocation = invoke(
-                holder.key,
-                iss=holder.did,
-                aud=aud or gateway.construct.did,
-                cmd=cmd or (chain[-1].cmd if chain else "/"),
-                args=params,
-                chain=chain,
-                caller_task_id=new_task_id(),
-                root_task_id=root_task_id,
-                now=now,
-            )
-        params["_meta"] = with_meta({}, SignedEnvelopes.of(invocation, chain))
+async def tools_list(gateway, *chains, meta: dict[str, Any] | None = None) -> dict[str, Any]:
+    """A listing: no invocation, the chains concatenated in the proofs binding (§7.5)."""
+    params: dict[str, Any] = {}
+    if chains or meta is not None:
+        proofs = [d.to_base64url() for chain in chains for d in chain]
+        params["_meta"] = {"atp/proofs": proofs, **(meta or {})}
     request = {"jsonrpc": "2.0", "id": 9, "method": "tools/list", "params": params}
     response = await gateway.app.handle(HttpRequest("POST", "/", {}, json.dumps(request).encode()))
     assert response.status == 200
@@ -205,22 +182,23 @@ def names(answer: dict[str, Any]) -> list[str]:
     return [t["name"] for t in answer["result"]["tools"]]
 
 
-async def test_tools_list_names_what_the_chain_permits(gateway, agent, clock):
+async def test_tools_list_names_what_each_chain_permits(gateway, agent, clock):
     policy = [["==", ".region", "EU"]]
     opened = await open_grants(
         gateway, agent, clock, Grant("/crm/contacts/read", pol=policy), Grant("/docs")
     )
     crm, docs = opened.delegations
 
-    answer = await tools_list(gateway, agent, [crm])
+    answer = await tools_list(gateway, [crm])
     [tool] = answer["result"]["tools"]
     assert tool["name"] == "crm.contacts.read"
     assert tool["inputSchema"] == {"type": "object"}
     assert tool["_meta"] == {"atp/cmd": "/crm/contacts/read", "atp/pol": [policy]}
 
-    answer = await tools_list(gateway, agent, [docs])
-    [tool] = answer["result"]["tools"]
-    assert (tool["name"], tool["description"]) == ("docs.search", "Search the documentation")
+    # Several chains in one proofs array.
+    answer = await tools_list(gateway, [crm], [docs])
+    assert names(answer) == ["crm.contacts.read", "docs.search"]
+    assert answer["result"]["tools"][1]["description"] == "Search the documentation"
 
     # Listing is not a use: nothing forwarded, recorded, or chained.
     record = gateway.construct.task_record(opened.task_id)
@@ -229,120 +207,94 @@ async def test_tools_list_names_what_the_chain_permits(gateway, agent, clock):
 
 async def test_tools_list_under_a_broad_grant_lists_every_route_within_it(gateway, agent, clock):
     opened = await open_grants(gateway, agent, clock, Grant("/"))
-    answer = await tools_list(gateway, agent, opened.delegations)
-    assert names(answer) == [
+    assert names(await tools_list(gateway, opened.delegations)) == [
         "crm.contacts.read",
         "docs.search",
         "kb.search",
         "notes.create",
         "wiki.search",
     ]
-    # A narrower cmd lists within it.
-    answer = await tools_list(gateway, agent, opened.delegations, cmd="/kb")
-    assert names(answer) == ["kb.search"]
 
 
 async def test_tools_list_for_an_onward_holder(gateway, agent, subagent, clock):
     from atp.core.signed_requests import delegate
 
-    opened = await open_grants(gateway, agent, clock, Grant("/kb", max_depth=2))
-    [grant] = opened.delegations
+    opened = await open_grants(gateway, agent, clock, Grant("/kb", max_depth=2), Grant("/crm"))
+    kb, crm = opened.delegations
     onward = delegate(
         agent.key,
         iss=agent.did,
         aud=subagent.did,
         cmd="/kb/search",
-        exp=grant.exp,
+        exp=kb.exp,
         root_task_id=opened.task_id,
         issuer_task_id=new_task_id(),
-        chain=[grant],
+        chain=[kb],
         pol=[["like", ".q", "atp*"]],
     )
-    answer = await tools_list(gateway, subagent, [grant, onward])
+    answer = await tools_list(gateway, [kb, onward])
     [tool] = answer["result"]["tools"]
     assert tool["_meta"] == {"atp/cmd": "/kb/search", "atp/pol": [[], [["like", ".q", "atp*"]]]}
-    # The agent's chain does not name the subagent.
-    answer = await tools_list(gateway, agent, [grant, onward])
-    assert answer["error"]["code"] == REFUSED
+    # The agent's chain names another holder than the subagent's: not listed with it.
+    assert names(await tools_list(gateway, [kb, onward], [crm])) == ["kb.search"]
 
 
-async def test_tools_list_without_a_chain_lists_nothing(gateway, agent, clock):
-    await open_grants(gateway, agent, clock, Grant("/"))
-    assert await tools_list(gateway, None) == {"jsonrpc": "2.0", "result": {"tools": []}, "id": 9}
-    signed_without_chain = await tools_list(gateway, agent, [])
-    assert signed_without_chain["result"] == {"tools": []}
+async def test_tools_list_without_valid_chains_lists_nothing(gateway, agent, subagent, clock):
+    opened = await open_grants(gateway, agent, clock, Grant("/"))
+    empty = {"jsonrpc": "2.0", "result": {"tools": []}, "id": 9}
+    assert await tools_list(gateway) == empty
+    assert await tools_list(gateway, meta={"atp/proofs": ["not-a-delegation"]}) == empty
+    # A chain rooted in another Construct.
+    from atp.core.signed_requests import delegate
 
-
-async def test_tools_list_verifies_the_signed_request(gateway, agent, subagent, clock):
-    opened = await open_grants(gateway, agent, clock, Grant("/crm/contacts/read"))
-    chain = opened.delegations
-    # Check 2: addressed to another system.
-    answer = await tools_list(gateway, agent, chain, aud=subagent.did)
-    assert answer["error"]["code"] == INVALID
-    # Check 1: signed by a key that is not the issuer's.
-    forged = invoke(
+    foreign = delegate(
         subagent.key,
-        iss=agent.did,
-        aud=gateway.construct.did,
-        cmd="/crm/contacts/read",
-        args={},
-        chain=chain,
-        caller_task_id=new_task_id(),
+        iss=subagent.did,
+        aud=agent.did,
+        cmd="/",
+        exp=opened.delegations[0].exp,
+        root_task_id=opened.task_id,
     )
-    answer = await tools_list(gateway, agent, chain, invocation=forged)
-    assert answer["error"]["code"] == INVALID
-    # Check 5: args are the tools/list params.
-    answer = await tools_list(gateway, agent, chain, params={"cursor": "x"})
-    assert "result" in answer
-    mismatch = invoke(
+    assert await tools_list(gateway, [foreign]) == empty
+    # An onward delegation presented without the root of its chain.
+    onward = delegate(
         agent.key,
         iss=agent.did,
-        aud=gateway.construct.did,
-        cmd="/crm/contacts/read",
-        args={"cursor": "y"},
-        chain=chain,
-        caller_task_id=new_task_id(),
+        aud=subagent.did,
+        cmd="/kb",
+        exp=opened.delegations[0].exp,
+        root_task_id=opened.task_id,
+        issuer_task_id=new_task_id(),
+        chain=opened.delegations,
     )
-    answer = await tools_list(gateway, agent, chain, invocation=mismatch)
-    assert answer["error"]["code"] == INVALID
-    # Check 4: a replayed listing.
-    once = invoke(
-        agent.key,
-        iss=agent.did,
-        aud=gateway.construct.did,
-        cmd="/crm/contacts/read",
-        args={},
-        chain=chain,
-        caller_task_id=new_task_id(),
-    )
-    assert "result" in await tools_list(gateway, agent, chain, invocation=once)
-    assert (await tools_list(gateway, agent, chain, invocation=once))["error"]["code"] == INVALID
+    assert await tools_list(gateway, [onward]) == empty
 
 
-async def test_tools_list_refuses_a_chain_r_no_longer_permits(gateway, agent, clock):
+async def test_tools_list_ignores_an_invocation(gateway, agent, clock):
+    """A listing carries no invocation (§7.5); one sent along changes nothing."""
+    opened = await open_grants(gateway, agent, clock, Grant("/crm/contacts/read"))
+    answer = await tools_list(gateway, opened.delegations, meta={"atp/invocation": "garbage"})
+    assert names(answer) == ["crm.contacts.read"]
+
+
+async def test_tools_list_lists_nothing_for_a_chain_r_no_longer_permits(gateway, agent, clock):
     opened = await open_grants(gateway, agent, clock, Grant("/crm/contacts/read"))
     chain = opened.delegations
-    # Outside the chain's command (§9.4 step 4).
-    answer = await tools_list(gateway, agent, chain, cmd="/notes/create")
-    assert answer["error"]["code"] == REFUSED
-    # Grant withdrawn.
+    assert names(await tools_list(gateway, chain)) == ["crm.contacts.read"]
     gateway.construct.withdraw_grant(opened.task_id, chain[0])
-    assert (await tools_list(gateway, agent, chain))["error"]["code"] == REFUSED
+    assert names(await tools_list(gateway, chain)) == []
 
 
-async def test_tools_list_after_r_closes_is_refused(gateway, agent, clock):
+async def test_tools_list_after_r_closes_lists_nothing(gateway, agent, clock):
     opened = await open_grants(gateway, agent, clock, Grant("/crm/contacts/read"))
-    assert names(await tools_list(gateway, agent, opened.delegations)) == ["crm.contacts.read"]
     await gateway.construct.close_task(opened.task_id, None, error={"code": "x", "message": "x"})
-    answer = await tools_list(gateway, agent, opened.delegations)
-    assert answer["error"]["code"] == REFUSED
+    assert names(await tools_list(gateway, opened.delegations)) == []
 
 
-async def test_tools_list_after_expiry_is_refused(gateway, agent, clock):
+async def test_tools_list_after_expiry_lists_nothing(gateway, agent, clock):
     opened = await open_grants(gateway, agent, clock, Grant("/crm/contacts/read"))
     clock.advance(3600)
-    answer = await tools_list(gateway, agent, opened.delegations, now=int(clock()))
-    assert answer["error"]["code"] == REFUSED  # the chain has expired (§9.4 step 5)
+    assert names(await tools_list(gateway, opened.delegations)) == []
 
 
 async def test_mcp_initialize_and_ping(gateway):

@@ -107,13 +107,19 @@ async def _mcp_construct(
         )
         return with_meta({}, SignedEnvelopes.of(invocation, chain))
 
-    listed = await _rpc_construct("tools/list", {"_meta": signed({})})
+    # A listing carries no invocation: the chain travels in the proofs binding (§7.5).
+    proofs = {"atp/proofs": [d.to_base64url() for d in chain]}
+    listed = await _rpc_construct("tools/list", {"_meta": proofs})
     tools = listed["tools"]
     [tool] = [t for t in tools if t["_meta"]["atp/cmd"] == cmd]
     result = await _rpc_construct(
         "tools/call", {"name": tool["name"], "arguments": args, "_meta": signed(args)}
     )
-    context: dict[str, Any] = result["_meta"]
+    assert (
+        result["_meta"]["_atp_task_id"]
+        == (result["_meta"]["atp/response"]["atp_metadata"]["responder_task_id"])
+    )
+    context: dict[str, Any] = result["_meta"]["atp/response"]
     return tools, context
 
 
@@ -237,11 +243,13 @@ async def run_scenario(
             proof = await toolbox.record(t, query, {"hits": ["ATP spec §8.5"]})
             meta = {
                 "_atp_task_id": t,
-                "atp_metadata": {
-                    "responder_system_uri": toolbox.system_uri,
-                    "responder_task_id": t,
+                "atp/response": {
+                    "atp_metadata": {
+                        "responder_system_uri": toolbox.system_uri,
+                        "responder_task_id": t,
+                    },
+                    "outcome": proof.outcome,
                 },
-                "outcome": proof.outcome,
             }
             result = {"content": [{"type": "text", "text": "ATP spec §8.5"}], "_meta": meta}
             return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})

@@ -2,8 +2,9 @@
 
 ``tests/vectors/vectors_v0.3.0_exchange.json`` is copied verbatim from the specification
 repository (``test-vectors/vectors_v0.3.0_exchange.json``, a draft file not yet committed
-there; copied 2026-12-04 with the ``assessment_signature`` cases of §9.3 at spec commit
-c517707, SHA-256 05c3015d5c43c2422a9775c815ba15715d2d564095f612e612cc312cedcbfc90), where
+there; copied 2026-12-04 with the ``assessment_signature`` cases and assessment reads of
+§9.3 at spec commit a24b3ff, SHA-256
+fe50c40bf1943bf01c05b762d496f22a8260f337a07cb6d18caa38551521c133), where
 ``test-vectors/generate_v0.3.0_exchange.py`` produces it independently of this SDK
 (dilithium-py, deterministic ML-DSA). Refresh it from there; do not edit it by hand.
 """
@@ -273,7 +274,7 @@ def test_assessment_signature_verifies(case):
 
 
 def test_assessment_signature_of_a_seeded_key_verifies_for_any_signer():
-    """The SDK's own signature over a vector request verifies (ML-DSA is hedged here)."""
+    """A signature by the SDK over a vector request verifies (ML-DSA is hedged here)."""
     from atp.core.assessment_signature import sign_assessment
 
     key = SigningKey(bytes.fromhex(ASSESSOR["key"]["seed_hex"]), kid=ASSESSOR["key"]["kid"])
@@ -307,5 +308,39 @@ def test_assessment_key_validity_at_receipt(case):
     request = case["request"]
     accepted = verify_assessment_signature(
         request, request["assessor_signature"], history, received, did=ASSESSOR["did"]
+    )
+    assert accepted == (case["expect"] == "accepted"), case["reason"]
+
+
+def _at(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+@pytest.mark.parametrize("case", AS["cases"], ids=lambda c: c["name"])
+def test_assessment_read_verifies_over_signed_request(case):
+    read = case["read"]
+    assert read["signed_request"] == case["request_without_signature"]
+    assert read["assessor_signature"] == case["assessor_signature"]
+    assert read.get("evidence_hash") == case["request_without_signature"].get("evidence_hash")
+    assert verify_assessment_signature(
+        read["signed_request"],
+        read["assessor_signature"],
+        ASSESSOR_HISTORY,
+        _at(read["recorded_at"]),
+        did=ASSESSOR["did"],
+    )
+
+
+@pytest.mark.parametrize(
+    "case", KV["reads"]["cases"], ids=lambda c: f"{c['kid']}-{c['expect']}-{c['reason'][:24]}"
+)
+def test_assessment_reads_judge_the_key_at_recorded_at(case):
+    read = case["read"]
+    accepted = verify_assessment_signature(
+        read["signed_request"],
+        read["assessor_signature"],
+        parse_key_list(KV["key_history"]),
+        _at(read["recorded_at"]),
+        did=ASSESSOR["did"],
     )
     assert accepted == (case["expect"] == "accepted"), case["reason"]

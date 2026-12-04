@@ -11,7 +11,6 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field, PlainSerializer, field_serializer, model_validator
 
-from atp.core.assessment_signature import signed_assessment_request
 from atp.core.hashing import canonical_timestamp, dependency_to_proof_entry
 
 # ---------------------------------------------------------------------------
@@ -607,9 +606,10 @@ class AssessmentRecord(BaseModel):
         created_at: When the record was stored in the Exchange
         evidence_hash: Optional ``sha256:`` hash of the record the assessor examined
             (spec §9.3)
-        assessor_signature: The assessor's ``{kid, alg, sig}`` over the request
-            (spec §9.3); verify with ``ATPClient.verify_assessment``
-        signed_request: The request members as read, which the signature covers
+        assessor_signature: The assessor's ``{kid, alg, sig}`` over
+            ``signed_request`` (spec §9.3); verify with ``ATPClient.verify_assessment``
+        signed_request: The submitted request exactly as signed, returned verbatim
+        recorded_at: When the Exchange received it (keys are judged at this time)
     """
 
     assessment_id: str
@@ -623,12 +623,16 @@ class AssessmentRecord(BaseModel):
     created_at: CanonicalDatetime
     evidence_hash: str | None = None
     assessor_signature: dict[str, str] | None = None
-    signed_request: dict[str, Any] | None = Field(default=None, exclude=True)
+    signed_request: dict[str, Any] | None = None
+    recorded_at: CanonicalDatetime | None = None
 
     @classmethod
     def from_api_response(cls, data: dict[str, Any]) -> "AssessmentRecord":
         """Create AssessmentRecord from raw API response dict."""
         signature = data.get("assessor_signature")
+        signed = data.get("signed_request")
+        recorded = data.get("recorded_at")
+        created: str = data.get("created_at") or data["recorded_at"]
         return cls(
             assessment_id=data["assessment_id"],
             assessor_system_id=data["assessor_system_id"],
@@ -638,10 +642,11 @@ class AssessmentRecord(BaseModel):
             dimension=AssessmentDimension(data["dimension"]),
             assessment=data["assessment"],
             assessed_at=datetime.fromisoformat(data["assessed_at"]),
-            created_at=datetime.fromisoformat(data["created_at"]),
+            created_at=datetime.fromisoformat(created),
             evidence_hash=data.get("evidence_hash"),
             assessor_signature=signature if isinstance(signature, dict) else None,
-            signed_request=signed_assessment_request(data),
+            signed_request=signed if isinstance(signed, dict) else None,
+            recorded_at=datetime.fromisoformat(recorded) if recorded else None,
         )
 
 
