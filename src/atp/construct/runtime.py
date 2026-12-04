@@ -71,6 +71,7 @@ from atp.core.keys import Signer
 from atp.core.models import (
     AssessmentDimension,
     Capability,
+    Commit,
     Dependency,
     DependencyEvaluation,
     IntegrityAssessment,
@@ -86,6 +87,7 @@ from atp.core.parts import (
 )
 from atp.core.proof import build_outcome, build_proof, build_request_context, new_task_id
 from atp.core.signed_requests import (
+    DELEGATED_CALL_REFUSED,
     HTTP_PROOFS_HEADER,
     META_PROOFS_KEY,
     RequestVerifier,
@@ -106,9 +108,10 @@ PENDING = "pending"
 
 EVENT = "atp_construct"  # the member naming a scheduled event's kind
 
-# JSON-RPC codes for refused served calls: -32006 and the resolution codes come from
-# the signed request checks (§7.5); refusals by the Construct reuse -32003 (denied).
-DENIED = -32003
+# JSON-RPC codes for refused served calls (§7.5, §12.2): -32006 for checks 1-5 and the
+# resolution codes come from the signed request checks; a call whose chain, command,
+# policy, depth, or Task state does not permit it is refused with -32007.
+DENIED = DELEGATED_CALL_REFUSED
 BUSY = -32603
 
 
@@ -181,8 +184,10 @@ class Settings:
             with ``commit_pending``, and how long ``R`` waits for uses in flight.
         retry_initial, retry_max: Backoff of commit retries, in seconds.
         claim_attempts: Conditional writes tried when calls race for the chain head.
-        omission_recheck_seconds, omission_rechecks: When a caller's Task is not yet
-            committed at close, how often and how many times to check again.
+        omission_recheck_seconds: When a caller's Task is not yet committed at close,
+            the first interval before checking again; it doubles with each check, up
+            to the end of the caller's registered retention window after the use, when
+            a Task still uncommitted counts as omitting the use (§9.5).
         classification: The classification of the Construct's Tasks (default:
             ``unclassified``; classifying delegated work is on the roadmap, §16).
     """
@@ -193,7 +198,6 @@ class Settings:
     retry_max: float = 300.0
     claim_attempts: int = 64
     omission_recheck_seconds: float = 30.0
-    omission_rechecks: int = 10
     classification: Capability | None = None
 
 
@@ -497,9 +501,13 @@ class Construct:
         ]
         context = build_request_context(task_id, requester_system_uri=self.system_uri)
         proofs = [d.to_base64url() for d in delegations]
+        # The delegations travel as ucan/delegation parts of the request, and also in
+        # the proofs binding of the transport (§7.5, "Delegations without an invocation").
+        granted = [delegation_part(d) for d in delegations]
         headers = {"content-type": "application/json"}
         if agent.transport == "a2a":
             message = self._a2a_message(request)
+            message["parts"] = [*message["parts"], *({"kind": "data", "data": g} for g in granted)]
             message["metadata"] = {**message.get("metadata", {}), **context}
             if proofs:
                 message["metadata"][META_PROOFS_KEY] = proofs
@@ -513,6 +521,8 @@ class Construct:
             request_part = a2a_message_part(message)
         elif agent.transport == "http":
             payload = {**request} if isinstance(request, dict) else {"query": request}
+            if granted:
+                payload["parts"] = [*payload.get("parts", []), *granted]
             payload.update(context)
             body = json.dumps(payload).encode()
             if proofs:
@@ -522,7 +532,7 @@ class Construct:
             )
         else:
             raise ValueError(f"unknown agent transport {agent.transport!r}")
-        parts = [*(delegation_part(d) for d in delegations), request_part]
+        parts = [*granted, request_part]
         validate_parts(parts)
         invocation = {
             "method": "query",
@@ -644,6 +654,8 @@ class Construct:
         """
         verified = await self.verifier.verify(signed, args=args, body=body)
         invocation, chain = verified.invocation, verified.chain
+        if not chain:
+            raise ServeDeniedError("a delegated capability needs a delegation chain (§9.4)")
         if not same_principal(chain[0].iss, self.did):
             raise ServeDeniedError("the chain is not rooted in this Construct")
         route = self.route_for(invocation.cmd)
@@ -655,6 +667,7 @@ class Construct:
             "task_id": use_id,
             "iss": split_did_url(invocation.iss)[0],
             "caller_task_id": verified.caller_task_id,
+            "used_at": self._clock(),
         }
         previous = self._claim(task_id, caller, chain[0])
 
@@ -785,72 +798,153 @@ class Construct:
             not committed,
         )
 
+    async def _caller_commit(self, iss: str, caller_task_id: str) -> Commit | None:
+        """
+        The commit of a caller's Task, from public data where available: through this
+        Construct's Exchange, or ``GET {System URI}/tasks/{task_id}/commit`` at another
+        recognized Exchange. ``None`` when not committed (yet).
+
+        Raises:
+            _UnverifiableError: the caller's Exchange is not recognized, or does not serve
+                its commits without authentication.
+            ATPError: the Exchange could not be reached.
+        """
+        try:
+            system_id, here = self.resolver.locate(iss)
+        except ATPError as e:
+            raise _UnverifiableError(str(e)) from e
+        if here:
+            try:
+                return await self.client.get_commit_by_system_and_task(system_id, caller_task_id)
+            except ATPNotFoundError:
+                return None
+        url = f"{system_uri_from_did(iss)}/tasks/{caller_task_id}/commit"
+        try:
+            async with self.http(url, 30.0) as http:
+                response = await http.get(url)
+        except httpx.HTTPError as e:
+            raise ATPError(f"could not reach {url}: {e}") from e
+        if response.status_code == 404:
+            return None
+        if response.status_code in (401, 403):
+            raise _UnverifiableError(f"{url} is not served without authentication")
+        if response.status_code != 200:
+            raise ATPError(f"{url} answered {response.status_code}")
+        try:
+            return Commit.from_api_response(response.json())
+        except (KeyError, ValueError) as e:
+            raise ATPError(f"malformed commit from {url}: {e}") from e
+
+    async def _retention_end(self, iss: str, used_at: float) -> float | None:
+        """The end of the caller's registered retention window after a use (§9.5)."""
+        try:
+            system = await self.resolver.system(iss)
+        except ATPError as e:
+            logger.warning(f"Cannot read the registered retention of {iss}: {e}")
+            return None
+        ttl = getattr(system, "proof_ttl_seconds", None)
+        return used_at + ttl if isinstance(ttl, int) else None
+
     async def check_omissions(
-        self, task_id: str, uses: list[dict[str, Any]], *, attempt: int = 0
+        self,
+        task_id: str,
+        uses: list[dict[str, Any]],
+        *,
+        attempt: int = 0,
+        only: Iterable[str] | None = None,
     ) -> OmissionReport:
         """
         The omission check (§9.5): for each caller Task named by a use of ``R``, once
         its Proof Sketch is committed, check that its public dependencies list every
-        use it caused; a missing listing is reported as Integrity ``compromised``
+        use it caused. A caller Task with no commit by the end of the caller's
+        registered retention window (``proof_ttl_seconds`` after the use) counts as
+        omitting it. A missing listing is reported as Integrity ``compromised``
         through the Assessment API. Caller Tasks not yet committed are checked again
-        later (by the scheduler) up to ``omission_rechecks`` times.
+        by the scheduler, at doubling intervals up to that end.
+
+        Callers registered at another Exchange are checked from its public data when
+        it serves commits without authentication; otherwise the check is not possible
+        for the Construct and is logged.
         """
         report = OmissionReport()
-        callers: dict[tuple[str, str], list[str]] = {}
+        wanted = set(only) if only is not None else None
+        callers: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for use in uses:
-            if use.get("caller_task_id"):
-                callers.setdefault((use["iss"], use["caller_task_id"]), []).append(use["task_id"])
-        for (iss, caller_task_id), use_ids in callers.items():
+            caller_task_id = use.get("caller_task_id")
+            if caller_task_id and (wanted is None or caller_task_id in wanted):
+                callers.setdefault((use["iss"], caller_task_id), []).append(use)
+        now = self._clock()
+        next_check: float | None = None
+        for (iss, caller_task_id), caller_uses in callers.items():
+            use_ids = [u["task_id"] for u in caller_uses]
             try:
-                system_id, here = self.resolver.locate(iss)
-            except ATPError:
-                here = False
-            if not here:
-                logger.info(f"Omission check of {iss}: its Exchange is not this Construct's")
-                continue
-            try:
-                commit = await self.client.get_commit_by_system_and_task(system_id, caller_task_id)
-            except ATPNotFoundError:
-                report.pending.append(caller_task_id)
+                commit = await self._caller_commit(iss, caller_task_id)
+            except _UnverifiableError as e:
+                logger.info(f"Omission check of {caller_task_id} of {iss} not possible: {e}")
                 continue
             except ATPError as e:
                 logger.warning(f"Omission check of {caller_task_id} deferred: {e}")
-                report.pending.append(caller_task_id)
-                continue
-            listed = {
-                d.task_id
-                for d in commit.proof_sketch.dependencies
-                if _same_system(d.system_uri, self.system_uri)
-            }
-            missing = [u for u in use_ids if u not in listed]
+                commit, unreachable = None, True
+            else:
+                unreachable = False
+            if commit is None:
+                used_at = min(float(u.get("used_at", now)) for u in caller_uses)
+                end = await self._retention_end(iss, used_at)
+                if not unreachable and end is not None and now >= end:
+                    missing = use_ids  # uncommitted by the end of retention (§9.5)
+                else:
+                    report.pending.append(caller_task_id)
+                    due = now + self.settings.omission_recheck_seconds * 2**attempt
+                    due = min(due, end) if end is not None else due
+                    next_check = due if next_check is None else min(next_check, due)
+                    continue
+            else:
+                listed = {
+                    d.task_id
+                    for d in commit.proof_sketch.dependencies
+                    if _same_system(d.system_uri, self.system_uri)
+                }
+                missing = [u for u in use_ids if u not in listed]
             report.checked.append(caller_task_id)
             if missing:
                 report.omitted[caller_task_id] = missing
                 logger.warning(f"Task {caller_task_id} of {iss} omits uses {missing} (§9.5)")
-                try:
-                    await self.client.report_assessment(
-                        assessed_system_id=system_id,
-                        assessed_task_id=caller_task_id,
-                        dimension=AssessmentDimension.INTEGRITY,
-                        assessment=IntegrityAssessment.COMPROMISED,
-                        assessed_at=self._now(),
-                        assessor_task_id=task_id,
-                    )
-                except ATPError as e:
-                    logger.error(f"Reporting the omission by {caller_task_id} failed: {e}")
-        if (
-            report.pending
-            and self.scheduler is not None
-            and attempt < self.settings.omission_rechecks
-        ):
+                await self._report_omission(iss, caller_task_id, task_id)
+        if next_check is not None and self.scheduler is not None:
             self.scheduler.schedule(
                 f"omission-{task_id}",
-                datetime.fromtimestamp(
-                    self._clock() + self.settings.omission_recheck_seconds, tz=UTC
-                ),
-                {EVENT: "omission", "task_id": task_id, "attempt": attempt + 1},
+                datetime.fromtimestamp(next_check, tz=UTC),
+                {
+                    EVENT: "omission",
+                    "task_id": task_id,
+                    "attempt": attempt + 1,
+                    "pending": report.pending,
+                },
             )
         return report
+
+    async def _report_omission(self, iss: str, caller_task_id: str, task_id: str) -> None:
+        try:
+            system_id, here = self.resolver.locate(iss)
+        except ATPError:
+            return
+        if not here:
+            logger.warning(
+                f"Omission by {caller_task_id} of {iss}: the Assessment API of its Exchange "
+                "is not reachable with this Construct's API key; not reported"
+            )
+            return
+        try:
+            await self.client.report_assessment(
+                assessed_system_id=system_id,
+                assessed_task_id=caller_task_id,
+                dimension=AssessmentDimension.INTEGRITY,
+                assessment=IntegrityAssessment.COMPROMISED,
+                assessed_at=self._now(),
+                assessor_task_id=task_id,
+            )
+        except ATPError as e:
+            logger.error(f"Reporting the omission by {caller_task_id} failed: {e}")
 
     async def _challenge(self, agent_did: str, dependency: Dependency, task_id: str) -> bool:
         """Challenge the agent's Task (§8.3); a failed check marks it compromised."""
@@ -1040,7 +1134,10 @@ class Construct:
             if record is None:
                 return {}
             report = await self.check_omissions(
-                task_id, record["uses"], attempt=int(event.get("attempt", 1))
+                task_id,
+                record["uses"],
+                attempt=int(event.get("attempt", 1)),
+                only=event.get("pending"),
             )
             return {"omitted": report.omitted, "pending": report.pending}
         if kind == "run_task":
@@ -1058,6 +1155,10 @@ class Construct:
                 "commit_pending": closed.commit_pending,
             }
         raise ValueError(f"unknown event {kind!r}")
+
+
+class _UnverifiableError(ATPError):
+    """The omission check cannot read a caller's commits."""
 
 
 class _NoSecrets:

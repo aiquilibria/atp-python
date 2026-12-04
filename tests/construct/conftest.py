@@ -24,9 +24,10 @@ from atp.construct import (
 from atp.construct.local import FileObjectStore, LocalScheduler, SQLiteKeyValueStore, StaticSecrets
 from atp.core.client import ATPClient
 from atp.core.config import ATPConfig
+from atp.core.identity import ExchangeResolver
 from atp.core.keys import SigningKey
 from atp.core.proof import new_task_id
-from atp.core.signed_requests import from_http_headers
+from atp.core.signed_requests import RequestVerifier, from_http_headers
 from atp.core.ucan import decode_invocation
 
 from ._world import EXCHANGE, FakeExchange, Participant, Router
@@ -81,6 +82,7 @@ class Services:
     mcp_calls: list[dict[str, Any]] = field(default_factory=list)
     toolbox: Participant | None = None
     toolbox_calls: list[dict[str, Any]] = field(default_factory=list)
+    linked_callers: list[str] = field(default_factory=list)
 
 
 @pytest.fixture
@@ -117,6 +119,11 @@ async def services(router, exchange) -> Services:
         services.toolbox_calls.append(body)
         signed = from_http_headers(request.headers)
         assert signed is not None, "the Construct signs linked calls"
+        # A request without delegations: checks 1-5, then the Toolbox's usual rules (§7.5).
+        verifier = RequestVerifier(ExchangeResolver(toolbox.client), toolbox.did)
+        verified = await verifier.verify(signed, body=request.content)
+        assert verified.chain == []
+        services.linked_callers.append(verified.invocation.iss)
         invocation = decode_invocation(signed.invocation)
         caller = body["atp_metadata"]["caller_task_id"]
         assert invocation.atp_meta["caller_task_id"] == caller

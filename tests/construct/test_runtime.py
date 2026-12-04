@@ -9,7 +9,14 @@ from datetime import UTC, datetime
 import httpx
 import pytest
 
-from atp.construct import ConditionFailedError, Construct, Grant, HttpRequest, Settings
+from atp.construct import (
+    AgentTarget,
+    ConditionFailedError,
+    Construct,
+    Grant,
+    HttpRequest,
+    Settings,
+)
 from atp.construct.local import SQLiteKeyValueStore
 from atp.core.challenge import ChallengeHandler
 from atp.core.identity import ExchangeResolver
@@ -19,7 +26,7 @@ from atp.core.proof import new_task_id
 from atp.core.signed_requests import RequestVerifier, SignedEnvelopes, delegate, with_meta
 from atp.core.ucan import sign_delegation
 
-from ._world import Participant, parse_proofs_header
+from ._world import FakeExchange, Participant, parse_proofs_header
 from .conftest import CRM_TOKEN, agent_target
 
 CRM = "/crm/contacts/read"
@@ -86,6 +93,9 @@ async def test_open_signs_one_delegation_per_grant_and_records_r(gateway, agent,
 
     body = json.loads(opened.body)
     assert body["atp_metadata"]["caller_task_id"] == r
+    # The delegations are ucan/delegation parts of the request, and in ATP-Proofs (§7.5).
+    assert [p["type"] for p in body["parts"]] == ["ucan/delegation"] * 2
+    assert [d.cid for d in delegations_of(body["parts"])] == [d.cid for d in opened.delegations]
     assert body["atp_metadata"]["requester_system_uri"] == gateway.construct.system_uri
     assert parse_proofs_header(opened.headers["ATP-Proofs"]) == [
         d.to_base64url() for d in opened.delegations
@@ -189,6 +199,7 @@ async def test_link_forwards_to_an_atp_toolbox_and_lists_its_task(
     call_body = services.toolbox_calls[-1]
     use = body["atp_metadata"]["responder_task_id"]
     assert call_body["q"] == "atp" and call_body["atp_metadata"]["caller_task_id"] == use
+    assert services.linked_callers == [gateway.construct.did]  # verified by the Toolbox
     deps = sketch(exchange, gateway.construct.system_id, use)["dependencies"]
     toolbox_task = body["outcome"]["result"]["response"]["atp_metadata"]["responder_task_id"]
     assert [d["task_id"] for d in deps] == [opened.task_id, toolbox_task]
@@ -270,10 +281,12 @@ async def test_a2a_message_binding(gateway, agent, clock):
 # ---------------------------------------------------------------------------
 
 
-def assert_refused(gateway, services, r, status, body, *, code=None):
-    assert status in (401, 403), body
-    if code is not None:
-        assert body["error"]["code"] == code
+INVALID, REFUSED = -32006, -32007
+
+
+def assert_refused(gateway, services, r, status, body, *, code):
+    """§7.5: checks 1-5 fail with -32006 (HTTP 401), refusals with -32007 (HTTP 403)."""
+    assert (status, body["error"]["code"]) == ({INVALID: 401, REFUSED: 403}[code], code), body
     assert services.crm_calls == []
     assert gateway.construct.task_record(r)["uses"] == []
 
@@ -283,14 +296,14 @@ async def test_unsigned_use_is_refused(gateway, agent, services, clock):
     status, body = await gateway.call(
         {"content-type": "application/json"}, json.dumps(ARGS).encode()
     )
-    assert_refused(gateway, services, opened.task_id, status, body)
+    assert_refused(gateway, services, opened.task_id, status, body, code=INVALID)
 
 
 async def test_use_without_a_chain_is_refused(gateway, agent, services, clock):
     opened = await open_crm(gateway, agent, clock)
     status, body = await call(gateway, agent, [], clock=clock, root_task_id=opened.task_id)
-    assert_refused(gateway, services, opened.task_id, status, body, code=-32006)
-    assert "§9.4 step 2" in body["error"]["message"]
+    assert_refused(gateway, services, opened.task_id, status, body, code=REFUSED)
+    assert "chain" in body["error"]["message"]
 
 
 async def test_use_outside_cmd_is_refused(gateway, agent, services, clock):
@@ -298,7 +311,7 @@ async def test_use_outside_cmd_is_refused(gateway, agent, services, clock):
     status, body = await call(
         gateway, agent, opened.delegations, "/crm/contacts/write", clock=clock
     )
-    assert_refused(gateway, services, opened.task_id, status, body)
+    assert_refused(gateway, services, opened.task_id, status, body, code=REFUSED)
     assert "step 4" in body["error"]["message"]
 
 
@@ -307,7 +320,7 @@ async def test_use_outside_pol_is_refused(gateway, agent, services, clock):
     status, body = await call(
         gateway, agent, opened.delegations, args={"region": "US", "limit": 10}, clock=clock
     )
-    assert_refused(gateway, services, opened.task_id, status, body)
+    assert_refused(gateway, services, opened.task_id, status, body, code=REFUSED)
     assert "step 6" in body["error"]["message"]
 
 
@@ -316,21 +329,22 @@ async def test_capability_not_served_is_refused(gateway, agent, services, clock)
         agent_target(agent), "x", [Grant("/hr/records/read")], deadline=deadline(clock)
     )
     status, body = await call(gateway, agent, opened.delegations, "/hr/records/read", clock=clock)
-    assert_refused(gateway, services, opened.task_id, status, body, code=-32003)
+    assert_refused(gateway, services, opened.task_id, status, body, code=REFUSED)
 
 
 async def test_use_after_expiry_is_refused(gateway, agent, services, clock):
     opened = await open_crm(gateway, agent, clock)
     clock.advance(601)
     status, body = await call(gateway, agent, opened.delegations, clock=clock)
-    assert_refused(gateway, services, opened.task_id, status, body)
+    assert_refused(gateway, services, opened.task_id, status, body, code=REFUSED)
 
 
 async def test_use_after_r_closes_is_refused(gateway, agent, services, clock):
     opened = await open_crm(gateway, agent, clock)
     await gateway.construct.close_task(opened.task_id, None, error={"code": "x", "message": "y"})
     status, body = await call(gateway, agent, opened.delegations, clock=clock)
-    assert status == 403 and "closed" in body["error"]["message"]
+    assert (status, body["error"]["code"]) == (403, REFUSED)
+    assert "closed" in body["error"]["message"]
     assert services.crm_calls == []
 
 
@@ -360,7 +374,7 @@ async def test_onward_delegation_beyond_max_depth_is_refused(
         meta={"atp": {"root_task_id": opened.task_id, "issuer_task_id": a_task}},
     )
     status, body = await call(gateway, subagent, [*opened.delegations, onward], clock=clock)
-    assert_refused(gateway, services, opened.task_id, status, body)
+    assert_refused(gateway, services, opened.task_id, status, body, code=REFUSED)
     assert "step 8" in body["error"]["message"]
 
 
@@ -374,14 +388,14 @@ async def test_chain_rooted_in_another_construct_is_refused(
         other.construct.did, foreign.delegations, CRM, ARGS, new_task_id(), now=int(clock())
     )
     status, answer = await gateway.call(headers, body)  # addressed to the other Construct
-    assert_refused(gateway, services, opened.task_id, status, answer, code=-32006)
+    assert_refused(gateway, services, opened.task_id, status, answer, code=INVALID)
 
 
 async def test_withdrawn_grant_is_refused(gateway, agent, services, clock):
     opened = await open_crm(gateway, agent, clock)
     gateway.construct.withdraw_grant(opened.task_id, opened.delegations[0])
     status, body = await call(gateway, agent, opened.delegations, clock=clock)
-    assert_refused(gateway, services, opened.task_id, status, body, code=-32003)
+    assert_refused(gateway, services, opened.task_id, status, body, code=REFUSED)
 
 
 async def test_replayed_request_is_refused(gateway, agent, services, clock):
@@ -391,7 +405,8 @@ async def test_replayed_request_is_refused(gateway, agent, services, clock):
     )
     assert (await gateway.call(headers, body))[0] == 200
     status, answer = await gateway.call(headers, body)
-    assert status == 401 and "nonce" in answer["error"]["message"]
+    assert (status, answer["error"]["code"]) == (401, INVALID)
+    assert "nonce" in answer["error"]["message"]
     assert len(gateway.construct.task_record(opened.task_id)["uses"]) == 1
 
 
@@ -702,3 +717,161 @@ async def test_run_task_closes_with_agent_unavailable(gateway, agent, router, ex
     assert closed.outcome["status"] == "error"
     assert closed.outcome["error"]["code"] == "agent_unavailable"
     assert sketch(exchange, gateway.construct.system_id, closed.task_id)
+
+
+async def test_open_over_a2a_carries_delegations_as_parts(gateway, agent, clock):
+    from atp.construct import AgentTarget
+
+    target = AgentTarget(did=agent.did, url="https://agent.test/a2a", transport="a2a")
+    opened = await gateway.construct.open_task(
+        target, "summarize", [Grant(CRM, CRM_POLICY)], deadline=deadline(clock)
+    )
+    message = json.loads(opened.body)["params"]["message"]
+    assert message["parts"][0] == {"kind": "text", "text": "summarize"}
+    granted = [p["data"] for p in message["parts"][1:]]
+    assert [d.cid for d in delegations_of(granted)] == [opened.delegations[0].cid]
+    assert message["metadata"]["atp_metadata"]["caller_task_id"] == opened.task_id
+    assert message["metadata"]["atp/proofs"] == [opened.delegations[0].to_base64url()]
+
+
+async def test_args_bind_a_large_http_body_by_digest(gateway, agent, services, clock):
+    """§7.5 args: the HTTP body, or {"digest": …} binding a body too large to repeat."""
+    from atp.core.signed_requests import body_digest, http_headers, invoke
+
+    opened = await gateway.construct.open_task(
+        agent_target(agent), "note", [Grant("/notes/create")], deadline=deadline(clock)
+    )
+    body = json.dumps({"text": "x" * 10_000}).encode()
+    invocation = invoke(
+        agent.key,
+        iss=agent.did,
+        aud=gateway.construct.did,
+        cmd="/notes/create",
+        args=body_digest(body),
+        chain=opened.delegations,
+        caller_task_id=new_task_id(),
+    )
+    headers = {**http_headers(SignedEnvelopes.of(invocation, opened.delegations))}
+    headers["content-type"] = "application/json"
+    status, answer = await gateway.call(headers, body)
+    assert status == 200, answer
+    assert services.mcp_calls[-1]["params"]["arguments"] == {"text": "x" * 10_000}
+    status, answer = await gateway.call(
+        {**http_headers(SignedEnvelopes.of(invocation, opened.delegations))}, body + b" "
+    )
+    assert (status, answer["error"]["code"]) == (401, INVALID)  # check 5
+
+
+async def test_mcp_and_a2a_refusals_use_the_json_rpc_codes(gateway, agent, clock):
+    from atp.core.signed_requests import invoke
+
+    opened = await open_crm(gateway, agent, clock)
+    us = {"region": "US", "limit": 1}
+    invocation = invoke(
+        agent.key,
+        iss=agent.did,
+        aud=gateway.construct.did,
+        cmd=CRM,
+        args=us,
+        chain=opened.delegations,
+        caller_task_id=new_task_id(),
+    )
+    meta = with_meta({}, SignedEnvelopes.of(invocation, opened.delegations))
+    params = {"name": "contacts", "arguments": us, "_meta": meta}
+    for params, code in ((params, REFUSED), ({"name": "contacts", "arguments": us}, INVALID)):
+        request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
+        response = await gateway.app.handle(
+            HttpRequest("POST", "/", {}, json.dumps(request).encode())
+        )
+        assert json.loads(response.body)["error"]["code"] == code
+    message = {"role": "user", "messageId": "m", "parts": [{"kind": "data", "data": ARGS}]}
+    request = {"jsonrpc": "2.0", "id": 2, "method": "message/send", "params": {"message": message}}
+    response = await gateway.app.handle(HttpRequest("POST", "/", {}, json.dumps(request).encode()))
+    assert json.loads(response.body)["error"]["code"] == INVALID
+
+
+# ---------------------------------------------------------------------------
+# Omission check: uncommitted callers and other Exchanges (§9.5)
+# ---------------------------------------------------------------------------
+
+
+async def test_caller_uncommitted_by_the_end_of_retention_counts_as_missing(
+    gateway, agent, exchange, clock
+):
+    opened = await open_crm(gateway, agent, clock)
+    never = new_task_id()
+    _, body = await call(gateway, agent, opened.delegations, caller=never, clock=clock)
+    use = body["atp_metadata"]["responder_task_id"]
+    closed = await gateway.construct.close_task(
+        opened.task_id, None, error={"code": "e", "message": "m"}
+    )
+    assert closed.omissions.pending == [never] and exchange.assessments == []
+    used_at = gateway.construct.task_record(opened.task_id)["uses"][0]["used_at"]
+    name = "omission-" + opened.task_id
+    at, event = gateway.scheduler.pending[name]
+    assert at == pytest.approx(clock() + 30, abs=1) and event["pending"] == [never]
+
+    clock.advance(31)
+    await gateway.scheduler.run_due()  # still within the window: checked again later
+    at, event = gateway.scheduler.pending[name]
+    assert at == pytest.approx(clock() + 60, abs=1) and event["attempt"] == 2
+    assert exchange.assessments == []
+
+    clock.advance(used_at + 3600 - clock())  # the agent's registered proof_ttl_seconds
+    await gateway.scheduler.run_due()
+    [finding] = exchange.assessments
+    assert (finding["assessed_task_id"], finding["assessment"]) == (never, "compromised")
+    assert name not in gateway.scheduler.pending
+    assert gateway.construct.task_record(opened.task_id)["head"] == use
+
+
+async def test_recheck_is_capped_at_the_end_of_retention(gateway, agent, exchange, clock):
+    opened = await open_crm(gateway, agent, clock)
+    caller = new_task_id()
+    await call(gateway, agent, opened.delegations, caller=caller, clock=clock)
+    used_at = gateway.construct.task_record(opened.task_id)["uses"][0]["used_at"]
+    report = await gateway.construct.check_omissions(
+        opened.task_id, gateway.construct.task_record(opened.task_id)["uses"], attempt=12
+    )
+    assert report.pending == [caller]
+    at, _ = gateway.scheduler.pending["omission-" + opened.task_id]
+    assert at == pytest.approx(used_at + 3600)
+
+
+async def test_omission_check_at_another_exchange(gateway, router, agent, exchange, clock):
+    """A caller of another recognized Exchange is checked from its public commits;
+    where they need authentication, the check is not possible and is logged."""
+    other = FakeExchange("https://other.test")
+    router.mount("other.test", other)
+    foreigner = Participant("foreign-agent", "agent", base="https://other.test")
+    await foreigner.register()
+    gateway.construct.resolver.recognized_exchanges.append("https://other.test")
+    public_commits = {"open": True}
+
+    async def other_exchange(request):
+        path = request.url.path
+        if "/tasks/" in path and not request.headers.get("authorization"):
+            if not public_commits["open"]:
+                return httpx.Response(401, json={"error": "authentication required"})
+        return await other(request)
+
+    router.mount("other.test", other_exchange)
+    opened = await gateway.construct.open_task(
+        AgentTarget(did=foreigner.did, url="https://agent.test/"),
+        "q",
+        [Grant(CRM, CRM_POLICY)],
+        deadline=deadline(clock),
+    )
+    caller = new_task_id()
+    status, body = await call(gateway, foreigner, opened.delegations, caller=caller, clock=clock)
+    assert status == 200, body
+    await foreigner.record(caller, "q", "r", [])  # omits the use
+    uses = gateway.construct.task_record(opened.task_id)["uses"]
+
+    report = await gateway.construct.check_omissions(opened.task_id, uses)
+    assert report.omitted == {caller: [uses[0]["task_id"]]}
+    assert exchange.assessments == [] and other.assessments == []  # not reported there
+
+    public_commits["open"] = False
+    report = await gateway.construct.check_omissions(opened.task_id, uses)
+    assert report.checked == [] and report.pending == [] and report.omitted == {}

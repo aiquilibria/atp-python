@@ -37,7 +37,6 @@ from atp.core.challenge import CHALLENGE_METHOD, ChallengeHandler, ChallengePoli
 from atp.core.hashing import canonical_json
 from atp.core.parts import a2a_message_part, http_request_part, mcp_tools_call_part
 from atp.core.signed_requests import (
-    CHALLENGE_DENIED,
     INVALID_SIGNED_REQUEST,
     META_INVOCATION_KEY,
     META_PROOFS_KEY,
@@ -139,7 +138,7 @@ class ConstructApp:
         if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
             return _json(
                 401,
-                {"error": {"code": CHALLENGE_DENIED, "message": "unsigned request (§7.5)"}},
+                {"error": {"code": INVALID_SIGNED_REQUEST, "message": "unsigned request (§7.5)"}},
             )
         method = message.get("method")
         if method == CHALLENGE_METHOD:
@@ -192,7 +191,7 @@ class ConstructApp:
         except SignedRequestError as e:
             return _rpc_error(request_id, e.code, str(e))
         if signed is None:
-            return _rpc_error(request_id, CHALLENGE_DENIED, "unsigned request (§7.5)")
+            return _rpc_error(request_id, INVALID_SIGNED_REQUEST, "unsigned request (§7.5)")
         arguments = params.get("arguments", {})
         if not isinstance(arguments, dict):
             return _rpc_error(request_id, INVALID_PARAMS, "arguments must be an object")
@@ -239,7 +238,7 @@ class ConstructApp:
         except SignedRequestError as e:
             return _rpc_error(request_id, e.code, str(e))
         if signed is None:
-            return _rpc_error(request_id, CHALLENGE_DENIED, "unsigned request (§7.5)")
+            return _rpc_error(request_id, INVALID_SIGNED_REQUEST, "unsigned request (§7.5)")
         received = {k: v for k, v in a2a.items() if k != "metadata"}
         rest = _without_atp_keys(a2a.get("metadata"))
         if rest:

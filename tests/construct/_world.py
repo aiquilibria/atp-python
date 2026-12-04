@@ -62,9 +62,8 @@ class FakeExchange:
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
-        if not path.startswith(API):
-            return _json(404, {"error": "not found"})
-        parts = path[len(API) :].strip("/").split("/")
+        # Public reads are also served at the System URI ({base}/systems/{id}/…).
+        parts = (path[len(API) :] if path.startswith(API) else path).strip("/").split("/")
         body = json.loads(request.content) if request.content else None
         if request.method == "POST" and parts == ["register"]:
             return self._register(body)

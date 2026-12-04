@@ -6,7 +6,7 @@
 
 [![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/downloads/)
 [![ATP Spec](https://img.shields.io/badge/ATP%20spec-v0.3%20draft-teal.svg)](https://agenttrustprotocol.org/spec/v0.3)
-[![Tests](https://img.shields.io/badge/tests-649%20passing-brightgreen.svg)](./tests)
+[![Tests](https://img.shields.io/badge/tests-656%20passing-brightgreen.svg)](./tests)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](./LICENSE)
 
 ---
@@ -209,14 +209,18 @@ of §9.4, including `cmd`, `pol`, and `max_depth`); the Construct checks that `R
 unexpired, and issued the chain's root delegation; claims the chain head with one
 conditional write; forwards; records the use `U_k` with dependencies `[R, U_(k-1)]`
 (plus the linked Task); stores its Proof; commits it with the system signature; and only
-then returns the response context with `responder_task_id: U_k`. A commit the Exchange
+then returns the response context with `responder_task_id: U_k`. A call failing the
+checks of §7.5 is refused with `-32006` (HTTP 401); one whose chain, command, policy,
+depth, or Task state does not permit it, with `-32007` (HTTP 403). A commit the Exchange
 does not accept is retried for `hold_seconds`, then the response carries
 `commit_pending: true` and the commit continues in the background.
 
 **Close.** On the agent's result the Construct verifies its outcome against the
 committed sketch (§8.2), runs the omission check (§9.5: every caller Task named by a use
-must list it in its public dependencies; a missing listing is reported as Integrity
-`compromised`), draws the challenge coin (`Settings.challenge_probability`), and commits
+must list it in its public dependencies, and a caller Task still uncommitted at the end
+of its registered retention window after the use counts as missing; a missing listing is
+reported as Integrity `compromised`. Callers at another Exchange are checked from its
+public commits where it serves them, and otherwise only logged), draws the challenge coin (`Settings.challenge_probability`), and commits
 `R` last with dependencies `[A, U_last]`.
 
 **Ports and backends.** The runtime depends only on ports (`atp.construct.ports`): a
