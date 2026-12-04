@@ -1,0 +1,138 @@
+"""
+Ports of the Construct runtime — the interfaces a backend implements.
+
+The runtime is vendor-neutral: it depends only on these ports, and a backend
+(``atp.construct.local``, ``atp.construct.aws``) supplies them.
+
+===================  =====================================================================
+``KeyValueStore``    items with versions and conditional writes: the chain head and the
+                     state of each Task the Construct opens, the commit state of each
+                     Task it records, and the nonce cache of signed requests (§7.5, §8.5)
+``ObjectStore``      create-only objects with a retention lock: the Proofs (§5.1)
+``SecretStore``      credentials the Construct holds for services that are not
+                     ATP-compliant, which it proxies (§4.3)
+``Signer``           the registered ML-DSA-65 key (``atp.core.keys.Signer``, §4.6)
+``Scheduler``        optional: one-time events, to close Tasks whose agent never
+                     returns and to commit what the Exchange did not accept in time
+===================  =====================================================================
+
+Inbound, the platform hands the runtime one ``HttpRequest`` per call and takes back
+an ``HttpResponse`` (``ConstructApp.handle``), and delivers scheduled events to
+``ConstructApp.handle_event``; the runtime keeps no state between calls outside
+these ports.
+
+Ports are synchronous. The runtime is asynchronous for its network calls (the
+Exchange, agents, services); a backend's blocking calls are short, and a
+serverless platform runs one request per instance.
+"""
+
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any, Protocol
+
+from atp.core.exceptions import ATPError
+from atp.core.keys import Signer
+
+
+class ConditionFailedError(ATPError):
+    """A conditional write found the item absent, present, or at another version."""
+
+
+@dataclass(frozen=True)
+class Item:
+    """A stored value and its version (1 for a new item, +1 on each write)."""
+
+    value: dict[str, Any]
+    version: int
+
+
+class KeyValueStore(Protocol):
+    """
+    Items with versions and conditional writes.
+
+    ``put`` with ``expect=None`` creates the item only if it is absent (or its
+    ``expires_at`` has passed); with ``expect=n`` it replaces the item only if its
+    version is ``n``. Either way it returns the new version or raises
+    ``ConditionFailedError``. ``get`` treats an item whose ``expires_at`` has passed as
+    absent. ``expires_at`` is in seconds since the epoch.
+    """
+
+    def get(self, key: str) -> Item | None: ...
+
+    def put(
+        self,
+        key: str,
+        value: dict[str, Any],
+        *,
+        expect: int | None,
+        expires_at: float | None = None,
+    ) -> int: ...
+
+
+class ObjectStore(Protocol):
+    """
+    Create-only objects under a retention lock: ``put`` raises ``ConditionFailedError``
+    if ``key`` exists, and the object cannot be deleted or overwritten before
+    ``retain_until``. ``get`` returns ``None`` for an absent key.
+    """
+
+    def put(self, key: str, data: bytes, *, retain_until: datetime) -> None: ...
+
+    def get(self, key: str) -> bytes | None: ...
+
+
+class SecretStore(Protocol):
+    """Credentials held for proxied services; ``get`` raises ``KeyError`` when absent."""
+
+    def get(self, name: str) -> str: ...
+
+
+class Scheduler(Protocol):
+    """
+    One-time events: at ``at`` (or soon after), ``event`` is delivered to
+    ``ConstructApp.handle_event``. Scheduling a name again replaces the event.
+    """
+
+    def schedule(self, name: str, at: datetime, event: dict[str, Any]) -> None: ...
+
+    def cancel(self, name: str) -> None: ...
+
+
+@dataclass(frozen=True)
+class HttpRequest:
+    """One inbound call, as the platform received it."""
+
+    method: str
+    path: str
+    headers: dict[str, str] = field(default_factory=dict)
+    body: bytes = b""
+
+    def header(self, name: str) -> str | None:
+        """Case-insensitive header lookup."""
+        lower = name.lower()
+        for k, v in self.headers.items():
+            if k.lower() == lower:
+                return v
+        return None
+
+
+@dataclass(frozen=True)
+class HttpResponse:
+    """The runtime's answer to one inbound call."""
+
+    status: int
+    body: bytes = b""
+    headers: dict[str, str] = field(default_factory=lambda: {"content-type": "application/json"})
+
+
+__all__ = [
+    "ConditionFailedError",
+    "HttpRequest",
+    "HttpResponse",
+    "Item",
+    "KeyValueStore",
+    "ObjectStore",
+    "Scheduler",
+    "SecretStore",
+    "Signer",
+]
