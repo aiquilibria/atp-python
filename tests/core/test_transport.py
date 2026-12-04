@@ -17,6 +17,7 @@ from atp.core import ATPClient, ATPConfig, transport
 from atp.core.transport import (
     PERMITTED_GROUPS,
     TransportSecurityError,
+    client_enforces_groups,
     is_loopback,
     pq_ssl_context,
     pq_tls_support,
@@ -171,6 +172,10 @@ def test_handshake_with_a_post_quantum_server(certificate):
 
 
 @needs_pq
+@pytest.mark.skipif(
+    not client_enforces_groups(),
+    reason="the client restricts key exchange groups only on Python 3.15+ (SSLContext.set_groups)",
+)
 def test_no_handshake_with_a_classical_only_server(certificate):
     proc, port = _server(certificate, "X25519:secp256r1")
     try:

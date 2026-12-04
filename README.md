@@ -156,10 +156,18 @@ reference pipeline wires five systems across three frameworks with a few dozen l
 ## 🔐 Transport security
 
 ATP v0.3 requires TLS 1.3 with the post-quantum key exchange X25519MLKEM768 (spec §7.7). The
-client restricts key exchange to ML-KEM groups, which needs a Python whose `ssl` module links
-OpenSSL 3.5 or later (`python -c "import ssl; print(ssl.OPENSSL_VERSION)"`); otherwise https
-requests raise `TransportSecurityError`. Pass `ATPConfig(tls_context=...)` to supply a context
-configured another way.
+SDK needs a Python whose `ssl` module links OpenSSL 3.5 or later
+(`python -c "import ssl; print(ssl.OPENSSL_VERSION)"`); otherwise https requests raise
+`TransportSecurityError`. Pass `ATPConfig(tls_context=...)` to supply a context configured
+another way.
+
+> **Note:** On Python 3.15 and later the client restricts key exchange to ML-KEM groups
+> (`SSLContext.set_groups`) and refuses a server without ML-KEM. Earlier Pythons offer no way to
+> restrict the groups, so the client uses OpenSSL's defaults, which offer X25519MLKEM768 first
+> and so negotiate ML-KEM with every server that supports it. Enforcement then rests with the
+> server: ATP servers accept only ML-KEM key exchange, and TLS 1.3 binds the negotiated group
+> into the signed handshake, so it cannot be downgraded in transit. On these Pythons the client
+> does not itself refuse a non-compliant server that still accepts classical key exchange.
 
 ## 🧪 Tests
 
