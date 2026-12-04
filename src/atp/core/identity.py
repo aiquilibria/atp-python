@@ -28,7 +28,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 from atp.core.exceptions import ATPKeyError, ATPNotFoundError, ATPUnrecognizedExchangeError
 from atp.core.hashing import canonical_json
-from atp.core.keys import SigningKey, VerifyingKey, b64url_decode, b64url_encode, validate_kid
+from atp.core.keys import Signer, VerifyingKey, b64url_decode, b64url_encode, validate_kid
 
 DID_WEB_PREFIX = "did:web:"
 
@@ -252,7 +252,7 @@ def key_proof_message(request: dict[str, Any]) -> bytes:
     return (KEY_PROOF_PREFIX + canonical_json(body)).encode("utf-8")
 
 
-def sign_key_proof(request: dict[str, Any], keys: list[SigningKey]) -> list[dict[str, str]]:
+def sign_key_proof(request: dict[str, Any], keys: list[Signer]) -> list[dict[str, str]]:
     """
     The ``key_proof`` of a registration (spec §4.5) or key change (§4.6): a
     signature by each of ``keys`` over ``"atp-key-proof|"`` + the canonical JSON

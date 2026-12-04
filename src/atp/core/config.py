@@ -12,7 +12,7 @@ import ssl
 from dotenv import load_dotenv
 
 from atp.core.exceptions import ATPConfigError, ATPKeyError
-from atp.core.keys import SigningKey
+from atp.core.keys import Signer, SigningKey
 
 # Load environment variables from .env file if present
 load_dotenv()
@@ -35,7 +35,7 @@ class ATPConfig:
         proof_cleanup_interval: int | None = None,
         proof_storage_required: bool = True,
         proof_db_path: str | None = None,
-        signing_key: SigningKey | None = None,
+        signing_key: Signer | None = None,
         tls_context: ssl.SSLContext | None = None,
     ):
         """

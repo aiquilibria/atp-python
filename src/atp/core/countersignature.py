@@ -28,7 +28,7 @@ from typing import Any
 
 from atp.core.exceptions import ATPKeyError
 from atp.core.identity import RegisteredKey
-from atp.core.keys import ML_DSA_65, SigningKey, b64url_decode, signature_object
+from atp.core.keys import ML_DSA_65, Signer, b64url_decode, signature_object
 
 COUNTERSIGNATURE_ALGORITHM = ML_DSA_65
 COMMIT_SIGNATURE_PREFIX = "atp-commit|"
@@ -39,7 +39,7 @@ def commit_signature_message(proof_hash: str) -> bytes:
     return (COMMIT_SIGNATURE_PREFIX + proof_hash).encode("utf-8")
 
 
-def sign_commit(key: SigningKey, did: str, proof_hash: str) -> dict[str, str]:
+def sign_commit(key: Signer, did: str, proof_hash: str) -> dict[str, str]:
     """The ``system_signature`` of a commit request (spec §11.6); ``kid`` is a DID URL."""
     return signature_object(key, commit_signature_message(proof_hash), kid=f"{did}#{key.kid}")
 

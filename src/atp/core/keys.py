@@ -20,7 +20,7 @@ import base64
 import binascii
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric import mldsa
@@ -156,6 +156,31 @@ class VerifyingKey:
         return True
 
 
+@runtime_checkable
+class Signer(Protocol):
+    """
+    Anything that signs with a registered key (spec §4.6): ``alg``, ``kid``, its
+    ``public_key``, and ``sign``, which returns a pure ML-DSA signature (empty
+    context) over ``message``. ``SigningKey`` holds the key in process; a signer
+    backed by a key service (an HSM or a cloud KMS) keeps it there.
+    """
+
+    alg: str
+    kid: str
+    public_key: VerifyingKey
+
+    def sign(self, message: bytes) -> bytes: ...
+
+
+def registration_entry(key: Signer) -> dict[str, str]:
+    """A signer's public key as listed in a registration's ``keys`` (spec §4.5)."""
+    return {
+        "kid": key.kid,
+        "alg": key.alg,
+        "public_key": b64url_encode(key.public_key.public_bytes),
+    }
+
+
 class SigningKey:
     """
     A private ML-DSA key and its key identifier.
@@ -212,14 +237,10 @@ class SigningKey:
 
     def registration_entry(self) -> dict[str, str]:
         """This key as listed in a registration's ``keys`` (spec §4.5)."""
-        return {
-            "kid": self.kid,
-            "alg": self.alg,
-            "public_key": b64url_encode(self.public_key.public_bytes),
-        }
+        return registration_entry(self)
 
 
-def signature_object(key: SigningKey, message: bytes, kid: str | None = None) -> dict[str, str]:
+def signature_object(key: Signer, message: bytes, kid: str | None = None) -> dict[str, str]:
     """
     Sign ``message`` and return the ``{alg, kid, sig}`` object ATP uses for system
     commit signatures and countersignatures (spec §11.4, §11.6).
@@ -232,12 +253,14 @@ __all__ = [
     "ML_DSA_65",
     "ML_DSA_87",
     "SUPPORTED_ALGORITHMS",
+    "Signer",
     "SigningKey",
     "VerifyingKey",
     "algorithm",
     "algorithm_for_multicodec",
     "b64url_decode",
     "b64url_encode",
+    "registration_entry",
     "signature_object",
     "validate_kid",
 ]

@@ -37,7 +37,7 @@ from atp.core.dagcbor import CID, DAG_CBOR, DagCborError, decode, decode_varint,
 from atp.core.dagcbor import encode_varint as _varint
 from atp.core.exceptions import ATPError, ATPKeyError
 from atp.core.keys import (
-    SigningKey,
+    Signer,
     VerifyingKey,
     algorithm,
     algorithm_for_multicodec,
@@ -312,7 +312,7 @@ def _check_invocation(payload: dict[str, Any]) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _sign(key: SigningKey, tag: str, payload: dict[str, Any]) -> dict[str, Any]:
+def _sign(key: Signer, tag: str, payload: dict[str, Any]) -> dict[str, Any]:
     header = varsig_header(key.alg)
     sig_payload = {"h": header, tag: payload}
     signature = key.sign(encode(sig_payload))
@@ -331,7 +331,7 @@ def _nonce(nonce: bytes | None) -> bytes:
 
 
 def sign_delegation(
-    key: SigningKey,
+    key: Signer,
     *,
     iss: str,
     aud: str,
@@ -362,7 +362,7 @@ def sign_delegation(
 
 
 def sign_invocation(
-    key: SigningKey,
+    key: Signer,
     *,
     iss: str,
     sub: str,

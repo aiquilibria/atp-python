@@ -308,3 +308,38 @@ async def test_exchange_resolver_reads_public_system_records_with_caching():
     assert await resolver.system_type(other) == "construct"
     assert await resolver.system_type(other + "#k1") == "construct"
     assert exchange.records == ["https://other.example.org/systems/c0ffee"]
+
+
+class _HeldElsewhere:
+    """A signer whose private key sits behind an interface (as in a key service)."""
+
+    def __init__(self, key: SigningKey):
+        self._key = key
+        self.alg, self.kid, self.public_key = key.alg, "remote-1", key.public_key
+        self.calls = 0
+
+    def sign(self, message: bytes) -> bytes:
+        self.calls += 1
+        return self._key.sign(message)
+
+
+def test_any_signer_signs_delegations_commits_and_key_proofs():
+    from atp.core.countersignature import sign_commit, verify_commit_signature
+    from atp.core.identity import RegisteredKey, sign_key_proof, verify_key_proof
+    from atp.core.keys import Signer, registration_entry
+    from atp.core.signed_requests import delegate
+
+    signer = _HeldElsewhere(SigningKey(SEED))
+    assert isinstance(signer, Signer)
+    did = "did:web:exchange.example.com:systems:c0ffee"
+    d = delegate(signer, iss=did, aud=did, cmd="/a", exp=2_000_000_000, root_task_id="r")
+    assert d.verify_signature(signer.public_key)
+    proof_hash = "ab" * 32
+    signature = sign_commit(signer, did, proof_hash)
+    assert signature["kid"] == f"{did}#remote-1"
+    keys = [RegisteredKey("remote-1", signer.public_key)]
+    assert verify_commit_signature(signature, proof_hash, keys, datetime.now(UTC), did=did)
+    request = {"name": "c", "keys": [registration_entry(signer)]}
+    request["key_proof"] = sign_key_proof(request, [signer])
+    assert verify_key_proof(request, {"remote-1": signer.public_key})
+    assert signer.calls == 3

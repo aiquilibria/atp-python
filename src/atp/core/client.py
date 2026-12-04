@@ -34,7 +34,7 @@ from atp.core.identity import (
     parse_key_list,
     sign_key_proof,
 )
-from atp.core.keys import SigningKey
+from atp.core.keys import Signer, registration_entry
 from atp.core.models import (
     DEFAULT_CLASSIFICATION,
     AssessmentDimension,
@@ -120,7 +120,7 @@ class ATPClient:
         self._system_types: dict[str, str] = {}  # system_id -> type ("agent"/"construct"/…)
         self._tls_context: ssl.SSLContext | None = None
         # The registered signing key (spec §4.6); defaults to config.signing_key.
-        self._signing_key: SigningKey | None = config.signing_key
+        self._signing_key: Signer | None = config.signing_key
 
     def tls_verify(self, url: str) -> ssl.SSLContext | bool:
         """
@@ -189,7 +189,7 @@ class ATPClient:
         return self._http_client
 
     @property
-    def signing_key(self) -> SigningKey | None:
+    def signing_key(self) -> Signer | None:
         """The system's registered signing key (spec §4.6)."""
         return self._signing_key
 
@@ -230,7 +230,7 @@ class ATPClient:
         extensions: dict | None = None,
         url: str | None = None,
         proof_ttl_seconds: int | None = None,
-        keys: list[SigningKey] | None = None,
+        keys: list[Signer] | None = None,
     ) -> SystemRegistration:
         """
         Register a system (agent or construct) with the ATP Exchange.
@@ -358,7 +358,7 @@ class ATPClient:
             payload["url"] = url
         if proof_ttl_seconds is not None:
             payload["proof_ttl_seconds"] = proof_ttl_seconds
-        payload["keys"] = [k.registration_entry() for k in signing_keys]
+        payload["keys"] = [registration_entry(k) for k in signing_keys]
         payload["key_proof"] = sign_key_proof(payload, signing_keys)
 
         try:
@@ -1385,9 +1385,9 @@ class ATPClient:
     async def change_keys(
         self,
         *,
-        add: list[SigningKey] | None = None,
+        add: list[Signer] | None = None,
         retire: dict[str, datetime] | None = None,
-        signed_by: SigningKey | None = None,
+        signed_by: Signer | None = None,
         system_id: str | None = None,
         now: datetime | None = None,
     ) -> dict[str, Any]:
@@ -1432,7 +1432,7 @@ class ATPClient:
             )
         payload: dict[str, Any] = {"iat": canonical_timestamp(now or datetime.now(UTC))}
         if new_keys:
-            payload["keys"] = [k.registration_entry() for k in new_keys]
+            payload["keys"] = [registration_entry(k) for k in new_keys]
         if retire:
             payload["retire"] = [
                 {"kid": kid, "valid_until": canonical_timestamp(until)}
@@ -1460,10 +1460,10 @@ class ATPClient:
 
     async def add_key(
         self,
-        new_key: SigningKey,
+        new_key: Signer,
         *,
         retire_current_at: datetime | None = None,
-        signed_by: SigningKey | None = None,
+        signed_by: Signer | None = None,
         system_id: str | None = None,
     ) -> dict[str, Any]:
         """
@@ -1481,7 +1481,7 @@ class ATPClient:
         kid: str,
         valid_until: datetime,
         *,
-        signed_by: SigningKey | None = None,
+        signed_by: Signer | None = None,
         system_id: str | None = None,
     ) -> dict[str, Any]:
         """Retire a key by setting its ``valid_until`` (see ``change_keys``)."""

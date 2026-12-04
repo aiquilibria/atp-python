@@ -34,7 +34,7 @@ from atp.core.identity import (
     StaticResolver,
     did_from_system_uri,
 )
-from atp.core.keys import ML_DSA_65, ML_DSA_87, SigningKey, VerifyingKey
+from atp.core.keys import ML_DSA_65, ML_DSA_87, Signer, SigningKey, VerifyingKey
 from atp.core.models import (
     DEFAULT_CLASSIFICATION,
     NEUTRAL_BY_DIMENSION,
@@ -175,6 +175,7 @@ __all__ = [
     # Keys and identity (v0.3 §4.6, §13.3)
     "ML_DSA_65",
     "ML_DSA_87",
+    "Signer",
     "SigningKey",
     "VerifyingKey",
     "RegisteredKey",

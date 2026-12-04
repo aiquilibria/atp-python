@@ -48,7 +48,7 @@ from typing import Any, Protocol
 from atp.core.dagcbor import DagCborError, encode
 from atp.core.exceptions import ATPError, ATPNotFoundError, ATPUnrecognizedExchangeError
 from atp.core.identity import KeyResolver, resolve_keys_valid_at, same_principal, split_did_url
-from atp.core.keys import SigningKey
+from atp.core.keys import Signer
 from atp.core.policy import PolicyError, evaluate
 from atp.core.proof import is_valid_task_id
 from atp.core.ucan import (
@@ -132,7 +132,7 @@ def _atp_meta(**members: Any) -> dict[str, Any]:
 
 
 def delegate(
-    key: SigningKey,
+    key: Signer,
     *,
     iss: str,
     aud: str,
@@ -207,7 +207,7 @@ def delegate(
 
 
 def invoke(
-    key: SigningKey,
+    key: Signer,
     *,
     iss: str,
     aud: str,
@@ -257,7 +257,7 @@ def invoke(
 
 
 def challenge_invocation(
-    key: SigningKey,
+    key: Signer,
     *,
     iss: str,
     target: str,
