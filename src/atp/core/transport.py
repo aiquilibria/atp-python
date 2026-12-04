@@ -13,6 +13,13 @@ Requirements:
   release with ML-KEM). ``ssl.OPENSSL_VERSION`` tells which one it is; many Python
   builds still ship OpenSSL 3.0. On an older OpenSSL the SDK refuses to build a
   context rather than connect without ML-KEM.
+* OpenSSL 3.5 is not enough on its face: a platform cryptographic policy can remove
+  ML-KEM from the default groups (Amazon Linux 2023's does, §7.7). The SDK therefore
+  probes the deployed configuration: it starts an in-memory TLS 1.3 handshake
+  (``ssl.MemoryBIO``, no network), reads the ClientHello the context produces, and
+  checks that X25519MLKEM768 (group 0x11EC) is in its ``supported_groups``
+  (``offered_groups``). ``pq_tls_support`` and ``pq_ssl_context`` refuse a
+  configuration that does not offer it, naming the crypto policy as the likely cause.
 
 Note on enforcement:
 
@@ -32,8 +39,10 @@ file with ``Groups = X25519MLKEM768``) pass that context as
 ``ATPConfig(tls_context=...)``.
 """
 
+import functools
 import logging
 import ssl
+import struct
 from collections.abc import Iterable
 from urllib.parse import urlsplit
 
@@ -46,19 +55,108 @@ X25519MLKEM768 = "X25519MLKEM768"
 PERMITTED_GROUPS = (X25519MLKEM768, "SecP384r1MLKEM1024", "MLKEM1024")
 DEFAULT_GROUPS = (X25519MLKEM768,)
 MIN_OPENSSL = (3, 5)
+# TLS NamedGroup code points (IANA TLS Supported Groups registry).
+GROUP_CODES = {X25519MLKEM768: 0x11EC, "SecP384r1MLKEM1024": 0x11ED, "MLKEM1024": 0x0202}
+_SUPPORTED_GROUPS_EXT = 10
+_KEY_SHARE_EXT = 51
 
 
 class TransportSecurityError(ATPError):
     """Post-quantum TLS 1.3 (spec §7.7) cannot be configured with this Python and OpenSSL."""
 
 
+def _client_hello(context: ssl.SSLContext) -> bytes:
+    """The first flight ``context`` sends: a ClientHello, produced in memory."""
+    incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+    tls = context.wrap_bio(incoming, outgoing, server_side=False, server_hostname="probe.invalid")
+    try:
+        tls.do_handshake()
+    except ssl.SSLWantReadError:
+        pass
+    return outgoing.read()
+
+
+def parse_client_hello_groups(data: bytes) -> tuple[list[int], list[int]]:
+    """
+    The ``supported_groups`` and ``key_share`` group code points of a ClientHello
+    record (RFC 8446 §4.1.2, §4.2.7, §4.2.8).
+
+    Raises:
+        ValueError: If ``data`` is not a ClientHello handshake record.
+    """
+    try:
+        if data[0] != 22 or data[5] != 1:
+            raise ValueError("not a ClientHello record")
+        body = data[9:]
+        p = 2 + 32  # legacy_version, random
+        p += 1 + body[p]  # legacy_session_id
+        (n,) = struct.unpack_from("!H", body, p)
+        p += 2 + n  # cipher_suites
+        p += 1 + body[p]  # legacy_compression_methods
+        (n,) = struct.unpack_from("!H", body, p)
+        p += 2
+        end = p + n
+        groups: list[int] = []
+        shares: list[int] = []
+        while p < end:
+            ext_type, length = struct.unpack_from("!HH", body, p)
+            ext = body[p + 4 : p + 4 + length]
+            p += 4 + length
+            if ext_type == _SUPPORTED_GROUPS_EXT:
+                (count,) = struct.unpack_from("!H", ext)
+                groups = [struct.unpack_from("!H", ext, 2 + i)[0] for i in range(0, count, 2)]
+            elif ext_type == _KEY_SHARE_EXT:
+                q = 2
+                while q < len(ext):
+                    group, key_length = struct.unpack_from("!HH", ext, q)
+                    shares.append(group)
+                    q += 4 + key_length
+        return groups, shares
+    except (IndexError, struct.error) as e:
+        raise ValueError(f"malformed ClientHello: {e}") from e
+
+
+def offered_groups(context: ssl.SSLContext) -> list[int]:
+    """The key exchange groups ``context`` offers, read from the ClientHello it produces."""
+    return parse_client_hello_groups(_client_hello(context))[0]
+
+
+def _policy_reason(context_kind: str) -> str:
+    return (
+        f"{context_kind} does not offer X25519MLKEM768 although {ssl.OPENSSL_VERSION} "
+        "implements it; a platform crypto policy (for example Amazon Linux 2023's "
+        "/etc/crypto-policies, or an OPENSSL_CONF with Groups) removes the ML-KEM groups. "
+        "Allow X25519MLKEM768 in that policy, run on a platform whose default groups "
+        "include it, or pass ATPConfig(tls_context=...)"
+    )
+
+
+@functools.cache
+def _default_offered_groups() -> tuple[int, ...]:
+    context = ssl.create_default_context()
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    return tuple(offered_groups(context))
+
+
 def pq_tls_support() -> tuple[bool, str]:
-    """Whether this runtime can negotiate X25519MLKEM768, and why not when it cannot."""
+    """
+    Whether this runtime offers X25519MLKEM768, and why not when it does not: the
+    ``ssl`` module must link OpenSSL 3.5 or later, and its configuration must offer
+    the group (probed in memory, see the module notes; the probe is cached per
+    process).
+    """
     if ssl.OPENSSL_VERSION_INFO[:2] < MIN_OPENSSL:
         return False, (
             f"the ssl module is linked against {ssl.OPENSSL_VERSION}, which has no ML-KEM; "
-            "OpenSSL 3.5 or later is needed"
+            "run on a Python whose ssl module links OpenSSL 3.5 or later, or pass "
+            "ATPConfig(tls_context=...) configured for it"
         )
+    try:
+        offered = _default_offered_groups()
+    except (ssl.SSLError, ValueError) as e:
+        return False, f"probing the TLS configuration failed: {e}"
+    if GROUP_CODES[X25519MLKEM768] not in offered:
+        return False, _policy_reason("the default TLS configuration")
     return True, "ok"
 
 
@@ -93,9 +191,7 @@ def pq_ssl_context(
     supported, reason = pq_tls_support()
     if not supported:
         raise TransportSecurityError(
-            "ATP requires TLS 1.3 with X25519MLKEM768 (spec §7.7), but " + reason + ". "
-            "Run on a Python whose ssl module links OpenSSL 3.5 or later, or pass "
-            "ATPConfig(tls_context=...) configured for it."
+            "ATP requires TLS 1.3 with X25519MLKEM768 (spec §7.7), but " + reason + "."
         )
     if cafile is None:
         import certifi
@@ -105,6 +201,11 @@ def pq_ssl_context(
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     if client_enforces_groups():
         context.set_groups(":".join(chosen))  # type: ignore[attr-defined]
+        if not any(GROUP_CODES[g] in offered_groups(context) for g in chosen):
+            raise TransportSecurityError(
+                "ATP requires TLS 1.3 with X25519MLKEM768 (spec §7.7), but "
+                + _policy_reason("the TLS context")
+            )
     else:
         logger.debug(
             "Python %s has no SSLContext.set_groups; using OpenSSL's default groups "
@@ -123,10 +224,13 @@ def is_loopback(url: str) -> bool:
 __all__ = [
     "DEFAULT_GROUPS",
     "PERMITTED_GROUPS",
+    "GROUP_CODES",
     "TransportSecurityError",
     "X25519MLKEM768",
     "client_enforces_groups",
     "is_loopback",
+    "offered_groups",
+    "parse_client_hello_groups",
     "pq_ssl_context",
     "pq_tls_support",
 ]

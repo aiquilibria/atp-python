@@ -9,6 +9,7 @@ import shutil
 import socket
 import ssl
 import subprocess
+import sys
 import time
 
 import pytest
@@ -39,6 +40,49 @@ def test_openssl_without_ml_kem_is_refused(monkeypatch):
     assert not supported and "OpenSSL 3.0.16" in reason and "3.5" in reason
     with pytest.raises(TransportSecurityError, match="X25519MLKEM768"):
         pq_ssl_context()
+
+
+def test_the_probe_reads_the_groups_of_the_client_hello():
+    if ssl.OPENSSL_VERSION_INFO[:2] < (3, 5):
+        pytest.skip("needs OpenSSL 3.5+: " + ssl.OPENSSL_VERSION)
+    ctx = ssl.create_default_context()
+    groups, shares = transport.parse_client_hello_groups(transport._client_hello(ctx))
+    assert 0x001D in groups  # X25519
+    assert set(shares) <= set(groups) and shares
+    with pytest.raises(ValueError):
+        transport.parse_client_hello_groups(b"\x17\x03\x03\x00\x01\x00")
+
+
+def test_a_configuration_without_ml_kem_is_refused(monkeypatch):
+    """OpenSSL 3.5+ whose configuration does not offer X25519MLKEM768 (a crypto policy)."""
+    monkeypatch.setattr(transport.ssl, "OPENSSL_VERSION_INFO", (3, 5, 8, 0, 0))
+    monkeypatch.setattr(transport, "_default_offered_groups", lambda: (0x001D, 0x0017))
+    supported, reason = pq_tls_support()
+    assert not supported and "crypto policy" in reason
+    with pytest.raises(TransportSecurityError, match="crypto policy"):
+        pq_ssl_context()
+
+
+def test_a_crypto_policy_removing_ml_kem_is_detected(tmp_path):
+    """The probe in a fresh interpreter whose OpenSSL configuration drops the ML-KEM
+    groups, as Amazon Linux 2023's default crypto policy does."""
+    if not pq_tls_support()[0]:
+        pytest.skip("this interpreter does not offer ML-KEM: " + ssl.OPENSSL_VERSION)
+    conf = tmp_path / "openssl.cnf"
+    conf.write_text(
+        "openssl_conf = openssl_init\n[openssl_init]\nssl_conf = ssl_sect\n"
+        "[ssl_sect]\nsystem_default = system_default_sect\n"
+        "[system_default_sect]\nGroups = X25519:secp256r1\n"
+    )
+    code = "from atp.core.transport import pq_tls_support; print(pq_tls_support())"
+    out = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        env={"OPENSSL_CONF": str(conf), "PATH": "/usr/bin:/bin"},
+        check=True,
+    ).stdout
+    assert out.startswith("(False,") and "crypto policy" in out
 
 
 def test_client_uses_the_configured_context_for_https():
