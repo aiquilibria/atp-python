@@ -14,6 +14,13 @@ from uuid import UUID
 
 import httpx
 
+from atp.core.assessment_signature import (
+    evidence_hash as hash_evidence,
+)
+from atp.core.assessment_signature import (
+    sign_assessment,
+    verify_assessment_signature,
+)
 from atp.core.config import ATPConfig
 from atp.core.countersignature import sign_commit, verify_countersignature
 from atp.core.exceptions import (
@@ -1050,6 +1057,7 @@ class ATPClient:
                             ),
                             assessed_at=datetime.now(UTC),
                             assessor_task_id=assessor_task_id,
+                            evidence=raw_proof,  # the Proof the Challenge returned (§9.3)
                         )
                         logger.info(
                             f"Integrity assessment reported: "
@@ -1113,6 +1121,9 @@ class ATPClient:
         assessment: str,
         assessed_at: datetime,
         assessor_task_id: str | None = None,
+        *,
+        evidence: Any = None,
+        evidence_hash: str | None = None,
     ) -> AssessmentRecord | None:
         """
         Report a trust assessment verdict to the ATP Exchange.
@@ -1132,6 +1143,12 @@ class ATPClient:
             assessed_at: When the assessment was performed
             assessor_task_id: Optional: the assessor's own ATP task_id (links the
                 assessment to a challengeable proof of the assessment act itself)
+            evidence: Optional: the record examined (for Integrity, the Proof the
+                Challenge returned, as received); its hash is sent as ``evidence_hash``
+            evidence_hash: Optional: that hash, when the record is not at hand
+
+        The request is signed with the registered key (``assessor_signature``, spec
+        §9.3): ``"atp-assess|"`` + the canonical JSON of the request without it.
 
         Returns:
             AssessmentRecord on success, None if the Exchange returned 409 (duplicate)
@@ -1162,6 +1179,20 @@ class ATPClient:
         }
         if assessor_task_id is not None:
             payload["assessor_task_id"] = assessor_task_id
+        if evidence is not None:
+            computed = hash_evidence(evidence)
+            if evidence_hash is not None and evidence_hash != computed:
+                raise ValueError("evidence_hash is not the hash of evidence")
+            evidence_hash = computed
+        if evidence_hash is not None:
+            payload["evidence_hash"] = evidence_hash
+        key, did = self._signing_key, self.did
+        if key is None or did is None:
+            raise RuntimeError(
+                "An assessment is signed with the assessor's registered key (spec §9.3): "
+                "configure ATPConfig(signing_key=...) and register first"
+            )
+        payload["assessor_signature"] = sign_assessment(key, did, payload)
 
         try:
             response = await client.post("/api/v1/assess", json=payload)
@@ -1199,10 +1230,32 @@ class ATPClient:
                 assessment=getattr(assessment, "value", assessment),
                 assessed_at=assessed_at,
                 created_at=datetime.fromisoformat(data["recorded_at"]),
+                evidence_hash=evidence_hash,
+                assessor_signature=payload["assessor_signature"],
+                signed_request={k: v for k, v in payload.items() if k != "assessor_signature"},
             )
 
         except httpx.RequestError as e:
             raise ATPNetworkError(f"Network error reporting assessment: {e}")
+
+    async def verify_assessment(self, record: AssessmentRecord) -> bool:
+        """
+        Verify a read assessment's ``assessor_signature`` (spec §9.3) against the
+        assessor's key history: the key its ``kid`` names, of the assessor's DID,
+        valid when the Exchange received it (``created_at``).
+
+        Returns ``False`` for an unsigned record or a signature that does not verify.
+
+        Raises:
+            ATPError: If the assessor's key history cannot be fetched
+        """
+        if record.assessor_signature is None or record.signed_request is None:
+            return False
+        did = self.target_did(record.assessor_system_id)
+        keys = await self.get_key_history(record.assessor_system_id)
+        return verify_assessment_signature(
+            record.signed_request, record.assessor_signature, keys, record.created_at, did=did
+        )
 
     async def get_assessments(
         self,

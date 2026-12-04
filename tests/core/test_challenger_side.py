@@ -150,6 +150,8 @@ async def test_challenge_returns_full_proof_and_reports_verdict():
     assert verified
     assert received.model_dump(mode="json") == raw
     client.report_assessment.assert_awaited_once()
+    # §9.3: the evidence is the Proof the Challenge returned, as received.
+    assert client.report_assessment.call_args.kwargs["evidence"] == raw
 
 
 async def test_exchange_unreachable_during_verification_reports_nothing():

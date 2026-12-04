@@ -480,6 +480,7 @@ async def challenge_and_verify(
                 dimension=AssessmentDimension.INTEGRITY,
                 assessment=assessment,
                 assessed_at=datetime.now(UTC),
+                evidence=stored_proof,  # the Proof the Challenge returned (§9.3)
             )
             logger.info(
                 f"Integrity assessment ({assessment.value}) submitted to Exchange — "

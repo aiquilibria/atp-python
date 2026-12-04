@@ -17,6 +17,7 @@ from typing import Any
 
 import httpx
 
+from atp.core.assessment_signature import verify_assessment_signature
 from atp.core.client import ATPClient
 from atp.core.config import ATPConfig
 from atp.core.countersignature import verify_commit_signature
@@ -216,15 +217,30 @@ class FakeExchange:
         )
 
     def _assess(self, body: dict[str, Any]) -> httpx.Response:
+        # §9.3: the assessor's signature, with a key valid at receipt.
+        system = self.systems.get(body["assessor_system_id"])
+        if system is None:
+            return self._reject(404, "unknown assessor")
+        keys = [
+            RegisteredKey(k["kid"], VerifyingKey.from_jwk(k), valid_from=None)
+            for k in system["keys"]
+        ]
+        assessor_did = did_from_system_uri(self.system_uri(system["system_id"]))
+        unsigned = {k: v for k, v in body.items() if k != "assessor_signature"}
+        if not verify_assessment_signature(
+            unsigned, body.get("assessor_signature"), keys, datetime.now(UTC), did=assessor_did
+        ):
+            return self._reject(400, "assessor signature")
         key = (body["assessor_system_id"], body["assessed_task_id"], body["dimension"])
         if any(
             (a["assessor_system_id"], a["assessed_task_id"], a["dimension"]) == key
             for a in self.assessments
         ):
             return _json(409, {"error": "duplicate"})
-        self.assessments.append(body)
         now = canonical_timestamp(datetime.now(UTC))
-        return _json(201, {"assessment_id": str(uuid.uuid4()), "recorded_at": now})
+        assessment_id = str(uuid.uuid4())
+        self.assessments.append({**body, "assessment_id": assessment_id, "created_at": now})
+        return _json(201, {"assessment_id": assessment_id, "recorded_at": now})
 
 
 class Router(httpx.AsyncBaseTransport):

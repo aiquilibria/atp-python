@@ -129,6 +129,7 @@ See [`examples`](https://github.com/aiquilibria/atp-examples) for a complete Fas
 | `atp.core.verification` | Integrity checks that hash received objects as received (spec §5.1, §9.2) |
 | `atp.core.challenge` | `ChallengeHandler` — target side of `atp.challenge` (spec §12.2) |
 | `atp.core.countersignature` | System commit signature and ML-DSA-65 countersignature (spec §11.4, §11.6) |
+| `atp.core.assessment_signature` | Signed assessments: `assessor_signature`, `evidence_hash` (spec §9.3) |
 | `atp.core.keys` | ML-DSA-65/87 signing keys, JOSE AKP JWKs (spec §4.6, §13.3) |
 | `atp.core.identity` | did:web identities, key history, DID documents, caching key resolver (spec §4.5, §4.6) |
 | `atp.core.dagcbor`, `atp.core.ucan`, `atp.core.policy` | UCAN 1.0 envelopes, delegations, invocations, policy language |

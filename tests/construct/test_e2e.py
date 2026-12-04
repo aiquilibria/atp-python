@@ -8,6 +8,8 @@ import uuid
 import httpx
 import pytest
 
+from atp.core.hashing import hash_with_prefix
+
 from ._world import EXCHANGE
 from .scenario import CRM_TOKEN, run_scenario
 
@@ -45,6 +47,11 @@ async def test_delegation_through_a_construct(router, exchange, tmp_path):
     assert [(a["assessed_task_id"], a["assessment"]) for a in exchange.assessments] == [
         (t["A"], "verified")
     ]
+    # Signed by the Construct (verified at the Exchange), with the Proof examined (§9.3).
+    [finding] = exchange.assessments
+    assert finding["assessor_signature"]["kid"].startswith(out.construct.did + "#")
+    challenged_proof = await out.agent.store.get_record(t["A"])
+    assert finding["evidence_hash"] == hash_with_prefix(challenged_proof)
     assert len(out.crm_calls) == 2
     assert all(c.headers["authorization"] == f"Bearer {CRM_TOKEN}" for c in out.crm_calls)
 
