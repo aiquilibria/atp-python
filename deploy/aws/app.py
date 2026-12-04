@@ -22,7 +22,9 @@ Resources:
 
 Configure with context (``cdk.json`` or ``-c``): ``atp:exchangeUrl``,
 ``atp:constructName``, ``atp:routes`` (see ``atp.construct.routes_from_config``),
-``atp:proofTtlSeconds``, ``atp:challengeProbability``. Synthesize with ``cdk synth``;
+``atp:proofTtlSeconds``, ``atp:challengeProbability``; ``-c`` passes each value as a
+string, so ``atp:routes`` is then its JSON (``atp-construct deploy-info`` prints these
+for a grants file). Synthesize with ``cdk synth``;
 the stack is environment-agnostic, so synthesis performs no lookups against AWS.
 """
 
@@ -44,6 +46,14 @@ FUNCTION_NAME = "atp-construct"
 SECRET_PREFIX = "atp/construct/"
 SCHEDULE_PREFIX = "atp-"
 REPO_ROOT = str(Path(__file__).resolve().parents[2])
+
+
+def routes_context(value: object) -> list:
+    """``atp:routes`` from ``cdk.json`` (a list) or from ``-c`` (its JSON, a string)."""
+    routes = json.loads(value) if isinstance(value, str) else value
+    if not isinstance(routes, list):
+        raise ValueError("The context value atp:routes is a list of routes (or its JSON)")
+    return routes
 
 
 class ConstructStack(Stack):
@@ -154,7 +164,7 @@ class ConstructStack(Stack):
                 "ATP_BUCKET": proofs.bucket_name,
                 "ATP_KMS_KEY_ID": key.attr_arn,
                 "ATP_KID": "kms-1",
-                "ATP_ROUTES": json.dumps(ctx("atp:routes") or []),
+                "ATP_ROUTES": json.dumps(routes_context(ctx("atp:routes") or [])),
                 "ATP_SCHEDULER_ROLE_ARN": scheduler_role.role_arn,
                 "ATP_SCHEDULER_GROUP": "default",
                 "ATP_PROOF_TTL_SECONDS": str(proof_ttl),
