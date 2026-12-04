@@ -1,6 +1,7 @@
 """Fixtures: a fake Exchange, an httpx router, a Construct on the local backend, and the
 services it serves: a CRM over plain HTTP (proxied with a held credential), a notes
-MCP server (proxied), and an ATP-compliant knowledge-base Toolbox (linked)."""
+MCP server (proxied), and ATP-compliant Toolboxes it links to over HTTP (knowledge
+base), MCP (docs), and A2A (wiki)."""
 
 import json
 import time
@@ -27,7 +28,7 @@ from atp.core.config import ATPConfig
 from atp.core.identity import ExchangeResolver
 from atp.core.keys import SigningKey
 from atp.core.proof import new_task_id
-from atp.core.signed_requests import RequestVerifier, from_http_headers
+from atp.core.signed_requests import RequestVerifier, from_http_headers, from_meta
 from atp.core.ucan import decode_invocation
 
 from ._world import EXCHANGE, FakeExchange, Participant, Router
@@ -83,6 +84,8 @@ class Services:
     toolbox: Participant | None = None
     toolbox_calls: list[dict[str, Any]] = field(default_factory=list)
     linked_callers: list[str] = field(default_factory=list)
+    linked_requests: list[dict[str, Any]] = field(default_factory=list)  # MCP and A2A
+    tamper: bool = False  # the MCP and A2A Toolboxes return an outcome they did not commit
 
 
 @pytest.fixture
@@ -142,9 +145,59 @@ async def services(router, exchange) -> Services:
             },
         )
 
+    async def linked(
+        request: httpx.Request, envelope: Any, args: dict[str, Any]
+    ) -> tuple[str, dict[str, Any]]:
+        """Verify a linked call as a Toolbox does (§7.5), record the Task, return it."""
+        services.linked_requests.append(json.loads(request.content))
+        signed = from_meta(envelope)
+        assert signed is not None, "the Construct signs linked calls"
+        verifier = RequestVerifier(ExchangeResolver(toolbox.client), toolbox.did)
+        verified = await verifier.verify(signed, args=args)
+        assert verified.chain == []
+        services.linked_callers.append(verified.invocation.iss)
+        caller = envelope["atp_metadata"]["caller_task_id"]
+        assert verified.caller_task_id == caller
+        task_id = new_task_id()
+        proof = await toolbox.record(task_id, args, {"hits": [f"doc about {args.get('q')}"]})
+        outcome = proof.outcome
+        if services.tamper:
+            outcome = {**outcome, "result": {"response": {"hits": ["forged"]}}}
+        context = {"responder_system_uri": toolbox.system_uri, "responder_task_id": task_id}
+        return task_id, {"atp_metadata": context, "outcome": outcome}
+
+    async def docs_mcp(request: httpx.Request) -> httpx.Response:
+        message = json.loads(request.content)
+        assert message["method"] == "tools/call"
+        params = message["params"]
+        task_id, context = await linked(request, params["_meta"], params["arguments"])
+        response = context["outcome"]["result"]["response"]
+        result = {
+            "content": [{"type": "text", "text": json.dumps(response)}],
+            "structuredContent": response,
+            "_meta": {"_atp_task_id": task_id, **context},
+        }
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result})
+
+    async def wiki_a2a(request: httpx.Request) -> httpx.Response:
+        message = json.loads(request.content)
+        assert message["method"] == "message/send"
+        sent = message["params"]["message"]
+        _, context = await linked(request, sent["metadata"], sent["parts"][0]["data"])
+        reply = {
+            "kind": "message",
+            "role": "agent",
+            "messageId": "reply-1",
+            "parts": [{"kind": "data", "data": context["outcome"]["result"]["response"]}],
+            "metadata": context,
+        }
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": reply})
+
     router.mount("crm.test", crm)
     router.mount("mcp.test", mcp)
     router.mount("kb.test", kb)
+    router.mount("docs.test", docs_mcp)
+    router.mount("wiki.test", wiki_a2a)
     return services
 
 
@@ -154,6 +207,14 @@ def make_routes(services: Services) -> list[Route]:
         Route("/crm/contacts/read", HttpProxy("https://crm.test/contacts", "GET", secret="crm")),
         Route("/notes/create", McpProxy("https://mcp.test/", tool="create_note")),
         Route("/kb/search", Link("https://kb.test/", did=services.toolbox.did)),
+        Route(
+            "/docs/search",
+            Link("https://docs.test/mcp", did=services.toolbox.did, transport="mcp"),
+            "Search the documentation",
+        ),
+        Route(
+            "/wiki/search", Link("https://wiki.test/", did=services.toolbox.did, transport="a2a")
+        ),
     ]
 
 

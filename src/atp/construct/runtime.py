@@ -150,18 +150,25 @@ class AgentTarget:
 
 @dataclass(frozen=True)
 class Route:
-    """A served capability: calls within ``cmd`` are forwarded by ``forward``."""
+    """
+    A served capability: calls within ``cmd`` are forwarded by ``forward``;
+    ``description`` is shown to holders that list their capabilities (MCP
+    ``tools/list``).
+    """
 
     cmd: str
     forward: Forwarder
+    description: str | None = None
 
 
 def routes_from_config(entries: Iterable[dict[str, Any]]) -> list[Route]:
     """
-    Routes from configuration, each ``{"cmd": …}`` with one of
+    Routes from configuration, each ``{"cmd": …}`` (and optionally
+    ``"description"``) with one of
     ``"proxy": {"url", "method", "secret"}`` (``HttpProxy``),
     ``"mcp": {"url", "tool", "secret"}`` (``McpProxy``), or
-    ``"link": {"url", "did"}`` (``Link``).
+    ``"link": {"url", "did", "transport", "tool"}`` (``Link``; ``transport`` is
+    ``http``, ``mcp``, or ``a2a``).
     """
     routes = []
     for entry in entries:
@@ -170,7 +177,7 @@ def routes_from_config(entries: Iterable[dict[str, Any]]) -> list[Route]:
         if len(found) != 1:
             raise ValueError(f"a route names one of proxy, mcp, link: {entry!r}")
         forwarder: Forwarder = kinds[found[0]](**entry[found[0]])
-        routes.append(Route(validate_command(entry["cmd"]), forwarder))
+        routes.append(Route(validate_command(entry["cmd"]), forwarder, entry.get("description")))
     return routes
 
 
@@ -243,6 +250,18 @@ class ServedUse:
     @property
     def commit_pending(self) -> bool:
         return bool(self.context.get("commit_pending"))
+
+
+@dataclass(frozen=True)
+class PermittedCapability:
+    """
+    A capability a holder's chain permits: the command, the route that serves it,
+    and the policies of the chain's delegations, root first (conjunctive, §7.6).
+    """
+
+    cmd: str
+    route: Route
+    pol: list[list[Any]]
 
 
 @dataclass
@@ -714,6 +733,53 @@ class Construct:
         if not committed:
             meta["commit_pending"] = True
         return ServedUse(use_id, previous, proof.outcome, meta)
+
+    async def permitted(
+        self, signed: SignedEnvelopes, *, args: dict[str, Any]
+    ) -> list[PermittedCapability]:
+        """
+        The capabilities a signed listing request's chain permits (MCP ``tools/list``).
+
+        The request is verified as a served call is (§7.5 checks 1–5, §9.4) except
+        for the policy step, since a listing has no call parameters to test; the
+        policies are returned instead. ``R`` must be open and unexpired and must
+        have issued the chain's root delegation, as for a use. Listing is not a
+        use: nothing is forwarded or recorded, and the chain head is unchanged.
+
+        A request without delegations is permitted nothing (§4.3 restriction 1).
+
+        Raises:
+            SignedRequestError: a check of §7.5 or §9.4 failed.
+            ServeError: the chain is not rooted in this Construct, or ``R`` does not
+                permit it (unknown, closed, past its deadline, grant withdrawn).
+        """
+        verified = await self.verifier.verify(signed, args=args, listing=True)
+        chain = verified.chain
+        if not chain:
+            return []
+        if not same_principal(chain[0].iss, self.did):
+            raise ServeDeniedError("the chain is not rooted in this Construct")
+        task_id = verified.root_task_id or ""
+        record = self.task_record(task_id)
+        if record is None:
+            raise ServeDeniedError(f"no Task {task_id} was opened by this Construct")
+        if record["state"] != OPEN:
+            raise ServeDeniedError(f"Task {task_id} is closed")
+        if self._clock() >= record["deadline"]:
+            raise ServeDeniedError(f"Task {task_id} is past its deadline")
+        if str(chain[0].cid) not in record["grants"]:
+            raise ServeDeniedError("the chain is not rooted in a grant of this Task")
+        scope = verified.invocation.cmd
+        commands = {r.cmd for r in self.routes if command_covers(scope, r.cmd)}
+        if self.route_for(scope) is not None:
+            commands.add(scope)
+        pol = [list(d.pol) for d in chain]
+        found = []
+        for cmd in sorted(commands):
+            route = self.route_for(cmd)
+            if route is not None:
+                found.append(PermittedCapability(cmd, route, pol))
+        return found
 
     # -- close -----------------------------------------------------------
 

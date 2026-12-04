@@ -467,6 +467,7 @@ async def verify_chain(
     at: int,
     holder: str | None = None,
     invocation: Invocation | None = None,
+    apply_policy: bool = True,
 ) -> None:
     """
     Verify a delegation chain (spec §9.4), root first.
@@ -474,7 +475,9 @@ async def verify_chain(
     With ``invocation``, all eight steps are checked against it (``at`` is its
     ``iat``). Without one — a chain verified on receipt of a delegation — the steps
     that concern only the chain are checked at ``at``, and the last delegation's
-    ``aud`` must be ``holder``.
+    ``aud`` must be ``holder``. ``apply_policy=False`` skips step 6 for an
+    invocation that lists what the chain permits rather than exercising it (its
+    ``args`` are not a call's parameters).
 
     Raises:
         DelegationChainError: naming the first step that fails
@@ -531,7 +534,7 @@ async def verify_chain(
             raise DelegationChainError(5, "a delegation outlives its parent")
 
     # Step 6: policy.
-    if invocation is not None:
+    if invocation is not None and apply_policy:
         for d in chain:
             try:
                 if not evaluate(d.pol, invocation.args):
@@ -612,6 +615,7 @@ class RequestVerifier:
         args: dict[str, Any] | None = None,
         body: bytes | None = None,
         proofs: Iterable[Delegation | bytes | str] = (),
+        listing: bool = False,
     ) -> VerifiedRequest:
         """
         Run every receiver check of §7.5 on a signed request, before acting on it.
@@ -623,6 +627,9 @@ class RequestVerifier:
             body: Alternatively, the transport body that ``args`` binds by digest.
             proofs: The delegations presented alongside, when ``signed`` is not a
                 ``SignedEnvelopes``.
+            listing: The request asks what its chain permits (for example MCP
+                ``tools/list``) instead of exercising it: every check applies except
+                §9.4 step 6, since its ``args`` are not a call's parameters.
 
         Returns:
             The verified invocation and its delegation chain (root first).
@@ -720,7 +727,9 @@ class RequestVerifier:
                     "a delegated call carries meta.atp.caller_task_id, a version 4 UUID (§7.2)",
                     check="caller_task_id",
                 )
-            await verify_chain(self.resolver, ordered, at=iat, invocation=invocation)
+            await verify_chain(
+                self.resolver, ordered, at=iat, invocation=invocation, apply_policy=not listing
+            )
             chain = ordered
 
         self.replay_cache.record(invocation.iss, invocation.nonce, exp + self.max_skew, now)

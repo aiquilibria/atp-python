@@ -21,6 +21,7 @@ from atp.construct.forward import (
     HttpProxy,
     Link,
     McpProxy,
+    tool_name,
 )
 from atp.construct.ports import (
     ConditionFailedError,
@@ -40,6 +41,7 @@ from atp.construct.runtime import (
     Grant,
     OmissionReport,
     OpenedTask,
+    PermittedCapability,
     Route,
     ServeBusyError,
     ServeDeniedError,
@@ -73,6 +75,7 @@ __all__ = [
     "ObjectStore",
     "OmissionReport",
     "OpenedTask",
+    "PermittedCapability",
     "Route",
     "Scheduler",
     "SecretStore",
@@ -85,4 +88,5 @@ __all__ = [
     "asgi",
     "response_context",
     "routes_from_config",
+    "tool_name",
 ]

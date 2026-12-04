@@ -58,6 +58,42 @@ async def test_delegation_through_a_construct(router, exchange, tmp_path):
     assert verified, message
 
 
+async def test_delegation_through_a_construct_over_mcp(router, exchange, tmp_path):
+    """The subagent lists and calls its capability over MCP; the Construct links to the
+    knowledge-base Toolbox over MCP. The committed graph is that of §8.5."""
+    out = await run_scenario(router, EXCHANGE, "test-key", tmp_path, over_mcp=True)
+    t, construct = out.tasks, out.construct.system_id
+
+    # tools/list named exactly what the subagent's onward chain permits.
+    [tool] = out.listed
+    assert tool["name"] == "kb.search" and tool["description"] == "Search the knowledge base"
+    assert tool["_meta"]["atp/cmd"] == "/kb/search"
+    assert tool["_meta"]["atp/pol"] == [[["like", ".q", "*"]], [["like", ".q", "atp*"]]]
+
+    # The Construct reached the Toolbox with a signed MCP tools/call.
+    [kb_call] = out.kb_requests
+    assert kb_call["method"] == "tools/call" and kb_call["params"]["name"] == "kb.search"
+    assert kb_call["params"]["_meta"]["atp_metadata"]["caller_task_id"] == t["U3"]
+
+    assert deps_of(exchange, construct, t["R"]) == [t["A"], t["U3"]]
+    assert deps_of(exchange, out.agent.system_id, t["A"]) == [t["S"], t["U1"], t["U2"]]
+    assert deps_of(exchange, out.subagent.system_id, t["S"]) == [t["U3"]]
+    assert deps_of(exchange, construct, t["U3"]) == [t["R"], t["U2"], t["T"]]
+    [toolbox_dep] = [
+        d for d in exchange.sketch(construct, t["U3"])["dependencies"] if d["task_id"] == t["T"]
+    ]
+    assert toolbox_dep["evaluations"][0]["evaluation_result"] == "verified"
+    order = [task for system, task in exchange.commit_order if system == construct]
+    assert order == [t["U1"], t["U2"], t["U3"], t["R"]]
+    assert out.closed.omissions.omitted == {} and out.closed.challenged
+    # Listing recorded no use.
+    assert [u["task_id"] for u in out.construct.task_record(t["R"])["uses"]] == [
+        t["U1"],
+        t["U2"],
+        t["U3"],
+    ]
+
+
 async def test_an_omitted_use_is_detected_end_to_end(router, exchange, tmp_path):
     out = await run_scenario(
         router, EXCHANGE, "test-key", tmp_path, subagent_omits=True, challenge_probability=0.0

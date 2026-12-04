@@ -9,6 +9,8 @@ HTTP, header ``ATP-Invocation``        a served call; ``args`` are the JSON body
 MCP ``tools/call``                     a served call; the signed request in
                                        ``params._meta["atp/invocation"]``, ``args`` the
                                        tool ``arguments``
+MCP ``tools/list``                     the capabilities the caller's chain permits
+                                       (``initialize`` and ``ping`` are answered too)
 A2A ``message/send``                   a served call; the signed request in the
                                        message ``metadata["atp/invocation"]``, ``args``
                                        the first ``data`` part, or the canonical JSON
@@ -22,6 +24,19 @@ A served call is answered with the response context of §7.3 —
 ``CallToolResult`` (with ``_atp_task_id``, §7.4), or in the ``metadata`` of the A2A
 reply message. Every other request is refused.
 
+**Listing.** ``tools/list`` names one tool per command the caller's chain permits
+(``tool_name(cmd)``, with ``_meta["atp/cmd"]`` the command and ``_meta["atp/pol"]``
+the chain's policies). Its signed request is that of a call within the chain —
+``cmd`` the command whose capabilities are listed (within the last delegation's),
+``args`` the ``tools/list`` params without ``_meta``, ``prf`` the chain — and is
+verified as a call is, but for the policy step: a listing has no arguments to test
+(``Construct.permitted``). Checks 1–5 failing answer -32006, a chain or Task state
+that does not permit it -32007. A caller without a chain — unsigned, or signed
+without delegations — is listed no tools: listing is not a delegated call (§7.5
+check 6 leaves it to the receiver's rules), and the Construct serves only holders
+of a chain (§4.3), so an empty list is the exact answer; MCP clients list tools
+when they connect, which an error would break.
+
 ``asgi(app)`` adapts the handler to any ASGI server; ``atp.construct.aws`` adapts it
 to AWS Lambda.
 """
@@ -31,8 +46,9 @@ import logging
 import uuid
 from typing import Any
 
+from atp.construct.forward import tool_name
 from atp.construct.ports import HttpRequest, HttpResponse
-from atp.construct.runtime import Construct, ServedUse, ServeError
+from atp.construct.runtime import Construct, PermittedCapability, ServedUse, ServeError
 from atp.core.challenge import CHALLENGE_METHOD, ChallengeHandler, ChallengePolicy
 from atp.core.hashing import canonical_json
 from atp.core.parts import a2a_message_part, http_request_part, mcp_tools_call_part
@@ -56,6 +72,8 @@ METHOD_NOT_FOUND = -32601
 INVALID_PARAMS = -32602
 
 _ATP_META_KEYS = (META_INVOCATION_KEY, META_PROOFS_KEY)
+
+MCP_PROTOCOL_VERSION = "2025-06-18"
 
 
 def _json(status: int, value: Any) -> HttpResponse:
@@ -146,6 +164,14 @@ class ConstructApp:
             return _json(200, answer) if answer is not None else HttpResponse(204)
         if method == "tools/call":
             return await self._serve_mcp(message)
+        if method == "tools/list":
+            return await self._list_mcp(message)
+        if method == "initialize":
+            return self._initialize_mcp(message)
+        if method == "ping":
+            return _rpc_result(message.get("id"), {})
+        if isinstance(method, str) and method.startswith("notifications/") and "id" not in message:
+            return HttpResponse(202)
         if method == "message/send":
             return await self._serve_a2a(message)
         return _rpc_error(message.get("id"), METHOD_NOT_FOUND, "Method not found")
@@ -206,6 +232,49 @@ class ConstructApp:
         except (SignedRequestError, ServeError) as e:
             return _rpc_error(request_id, e.code, str(e))
         return _rpc_result(request_id, self._tool_result(used))
+
+    @staticmethod
+    def _initialize_mcp(message: dict[str, Any]) -> HttpResponse:
+        params = message.get("params")
+        requested = params.get("protocolVersion") if isinstance(params, dict) else None
+        return _rpc_result(
+            message.get("id"),
+            {
+                "protocolVersion": requested
+                if isinstance(requested, str)
+                else MCP_PROTOCOL_VERSION,
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {"name": "atp-construct", "version": "0.3"},
+            },
+        )
+
+    async def _list_mcp(self, message: dict[str, Any]) -> HttpResponse:
+        request_id = message.get("id")
+        params = message.get("params", {})
+        if not isinstance(params, dict):
+            return _rpc_error(request_id, INVALID_PARAMS, "params must be an object")
+        try:
+            signed = from_meta(params.get("_meta"))
+        except SignedRequestError as e:
+            return _rpc_error(request_id, e.code, str(e))
+        if signed is None:
+            return _rpc_result(request_id, {"tools": []})
+        args = {k: v for k, v in params.items() if k != "_meta"}
+        try:
+            permitted = await self.construct.permitted(signed, args=args)
+        except (SignedRequestError, ServeError) as e:
+            return _rpc_error(request_id, e.code, str(e))
+        return _rpc_result(request_id, {"tools": [self._tool(p) for p in permitted]})
+
+    @staticmethod
+    def _tool(permitted: PermittedCapability) -> dict[str, Any]:
+        return {
+            "name": tool_name(permitted.cmd),
+            "description": permitted.route.description
+            or f"The delegated capability {permitted.cmd} (ATP)",
+            "inputSchema": {"type": "object"},
+            "_meta": {"atp/cmd": permitted.cmd, "atp/pol": permitted.pol},
+        }
 
     @staticmethod
     def _tool_result(used: ServedUse) -> dict[str, Any]:

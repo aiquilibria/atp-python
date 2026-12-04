@@ -11,6 +11,9 @@ Construct proxies with a credential it holds; U3 is a call by the subagent, unde
 onward delegation, to an ATP-compliant knowledge-base Toolbox the Construct links to
 (its Task T). Every system verifies what it receives: delegations on receipt (§9.4),
 responses against committed sketches (§8.2).
+
+With ``over_mcp``, the subagent reaches the Construct over MCP — ``tools/list`` with
+its chain, then ``tools/call`` — and the Construct links to the Toolbox over MCP.
 """
 
 import json
@@ -44,8 +47,10 @@ from atp.core.signed_requests import (
     RequestVerifier,
     SignedEnvelopes,
     delegate,
+    from_meta,
     http_headers,
     invoke,
+    with_meta,
 )
 
 from ._world import Participant, Router, parse_proofs_header
@@ -64,6 +69,52 @@ class Outcome:
     closed: Any
     tasks: dict[str, str] = field(default_factory=dict)  # R, A, S, U1, U2, U3, T
     crm_calls: list[httpx.Request] = field(default_factory=list)
+    listed: list[dict[str, Any]] = field(default_factory=list)  # tools/list by the subagent
+    kb_requests: list[dict[str, Any]] = field(default_factory=list)
+
+
+async def _rpc_construct(method: str, params: dict[str, Any]) -> dict[str, Any]:
+    request = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+    async with httpx.AsyncClient() as http:
+        response = await http.post("https://construct.test/", json=request)
+    response.raise_for_status()
+    body: dict[str, Any] = response.json()
+    assert "result" in body, body
+    result: dict[str, Any] = body["result"]
+    return result
+
+
+async def _mcp_construct(
+    holder: Participant,
+    construct_did: str,
+    chain: list,
+    cmd: str,
+    args: dict[str, Any],
+    caller: str,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """List the tools the chain permits, then call one; returns the tools and the
+    response context in the ``CallToolResult``'s ``_meta``."""
+
+    def signed(arguments: dict[str, Any]) -> dict[str, Any]:
+        invocation = invoke(
+            holder.key,
+            iss=holder.did,
+            aud=construct_did,
+            cmd=cmd,
+            args=arguments,
+            chain=chain,
+            caller_task_id=caller,
+        )
+        return with_meta({}, SignedEnvelopes.of(invocation, chain))
+
+    listed = await _rpc_construct("tools/list", {"_meta": signed({})})
+    tools = listed["tools"]
+    [tool] = [t for t in tools if t["_meta"]["atp/cmd"] == cmd]
+    result = await _rpc_construct(
+        "tools/call", {"name": tool["name"], "arguments": args, "_meta": signed(args)}
+    )
+    context: dict[str, Any] = result["_meta"]
+    return tools, context
 
 
 async def _call_construct(
@@ -111,6 +162,7 @@ async def run_scenario(
     suffix: str = "",
     subagent_omits: bool = False,
     challenge_probability: float = 1.0,
+    over_mcp: bool = False,
 ) -> Outcome:
     def participant(name: str, kind: str, url: str | None = None) -> Participant:
         p = Participant(name + suffix, kind, url, base=exchange_url)
@@ -125,6 +177,8 @@ async def run_scenario(
     toolbox = await participant("e2e-kb-toolbox", "toolbox", "https://kb.test/challenge").register()
     tasks: dict[str, str] = {}
     crm_calls: list[httpx.Request] = []
+    listed: list[dict[str, Any]] = []
+    kb_requests: list[dict[str, Any]] = []
 
     # -- the Construct ------------------------------------------------------
     key = SigningKey.generate()
@@ -143,7 +197,13 @@ async def run_scenario(
         scheduler=scheduler,
         routes=[
             Route(CRM, HttpProxy("https://crm.test/contacts", "GET", secret="crm")),
-            Route(KB, Link("https://kb.test/", did=toolbox.did)),
+            Route(
+                KB,
+                Link("https://kb.test/mcp", did=toolbox.did, transport="mcp")
+                if over_mcp
+                else Link("https://kb.test/", did=toolbox.did),
+                "Search the knowledge base",
+            ),
         ],
         settings=Settings(challenge_probability=challenge_probability, hold_seconds=2.0),
     )
@@ -165,6 +225,26 @@ async def run_scenario(
                 json=await ChallengeHandler(toolbox.store, toolbox.client).handle(request.content),
             )
         body = json.loads(request.content)
+        kb_requests.append(body)
+        if request.url.path == "/mcp":  # an MCP Toolbox: tools/call, signed in _meta (§7.5)
+            params = body["params"]
+            verifier = RequestVerifier(ExchangeResolver(toolbox.client), toolbox.did)
+            signed = from_meta(params["_meta"])
+            assert signed is not None
+            await verifier.verify(signed, args=params["arguments"])
+            t = tasks["T"] = new_task_id()
+            query = {"q": params["arguments"]["q"]}
+            proof = await toolbox.record(t, query, {"hits": ["ATP spec §8.5"]})
+            meta = {
+                "_atp_task_id": t,
+                "atp_metadata": {
+                    "responder_system_uri": toolbox.system_uri,
+                    "responder_task_id": t,
+                },
+                "outcome": proof.outcome,
+            }
+            result = {"content": [{"type": "text", "text": "ATP spec §8.5"}], "_meta": meta}
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
         t = tasks["T"] = new_task_id()
         proof = await toolbox.record(t, {"q": body["q"]}, {"hits": ["ATP spec §8.5"]})
         return httpx.Response(
@@ -189,7 +269,13 @@ async def run_scenario(
             parse_proofs_header(request.headers.get("ATP-Proofs"))
         )
         s = tasks["S"] = new_task_id()
-        answer = await _call_construct(subagent, construct.did, chain, KB, {"q": body["q"]}, s)
+        if over_mcp:
+            tools, answer = await _mcp_construct(
+                subagent, construct.did, chain, KB, {"q": body["q"]}, s
+            )
+            listed.extend(tools)
+        else:
+            answer = await _call_construct(subagent, construct.did, chain, KB, {"q": body["q"]}, s)
         tasks["U3"] = answer["atp_metadata"]["responder_task_id"]
         u3 = await _verified(subagent, answer)
         proof = await subagent.record(s, body["q"], "found", [] if subagent_omits else [u3])
@@ -267,4 +353,6 @@ async def run_scenario(
         deadline=datetime.now(UTC) + timedelta(minutes=5),
     )
     tasks["R"] = closed.task_id
-    return Outcome(construct, agent, subagent, toolbox, closed, tasks, crm_calls)
+    return Outcome(
+        construct, agent, subagent, toolbox, closed, tasks, crm_calls, listed, kb_requests
+    )

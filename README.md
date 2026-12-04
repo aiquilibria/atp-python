@@ -204,6 +204,19 @@ served calls over HTTP (`ATP-Invocation`/`ATP-Proofs` headers), MCP (`tools/call
 bindings of §7.5. Scheduled events (`handle_event`) close Tasks whose agent never returns
 and retry pending commits.
 
+**Listing.** MCP `tools/list` names the capabilities the caller's chain permits, one tool
+per command (`crm.contacts.read` for `/crm/contacts/read`, with `_meta["atp/cmd"]` and the
+chain's policies in `_meta["atp/pol"]`). The listing is a signed request within the chain
+(`cmd` the command listed, `args` the `tools/list` params) and is verified as a call is,
+except that no policy is applied to it; it records no use. A caller without a chain is
+listed no tools.
+
+**Link.** `Link(url, did, transport=...)` forwards to an ATP-compliant Toolbox or Agent
+over `http` (signed body digest in `ATP-Invocation`), `mcp` (`tools/call`, signed request
+and request context in `params._meta`), or `a2a` (`message/send`, in the message
+`metadata`). The response context — the body, the `CallToolResult` `_meta`, or the reply
+`metadata` — is verified against the committed sketch before the result is returned.
+
 **Serve.** Each call is verified (signature, audience, time, nonce, `args`, and the chain
 of §9.4, including `cmd`, `pol`, and `max_depth`); the Construct checks that `R` is open,
 unexpired, and issued the chain's root delegation; claims the chain head with one
