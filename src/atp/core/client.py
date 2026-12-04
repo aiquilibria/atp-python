@@ -14,10 +14,9 @@ from uuid import UUID
 
 import httpx
 
+from atp.core.assessment_signature import evidence_hash as hash_evidence
 from atp.core.assessment_signature import (
-    evidence_hash as hash_evidence,
-)
-from atp.core.assessment_signature import (
+    is_evidence_hash,
     sign_assessment,
     verify_assessment_signature,
 )
@@ -1185,6 +1184,8 @@ class ATPClient:
                 raise ValueError("evidence_hash is not the hash of evidence")
             evidence_hash = computed
         if evidence_hash is not None:
+            if not is_evidence_hash(evidence_hash):
+                raise ValueError("evidence_hash is sha256: and 64 lowercase hex digits (§9.3)")
             payload["evidence_hash"] = evidence_hash
         key, did = self._signing_key, self.did
         if key is None or did is None:

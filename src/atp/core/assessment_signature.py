@@ -19,6 +19,7 @@ the read that a request carries (``ASSESSMENT_REQUEST_MEMBERS``, as read, absent
 at the record's ``created_at`` (the Exchange's receipt).
 """
 
+import re
 from datetime import datetime
 from typing import Any
 
@@ -28,6 +29,7 @@ from atp.core.identity import RegisteredKey
 from atp.core.keys import Signer, b64url_decode, signature_object
 
 ASSESSMENT_SIGNATURE_PREFIX = "atp-assess|"
+_EVIDENCE_HASH = re.compile(r"sha256:[0-9a-f]{64}")
 
 # The members of a POST /assess request (§9.3), signature excluded.
 ASSESSMENT_REQUEST_MEMBERS = (
@@ -45,6 +47,11 @@ ASSESSMENT_REQUEST_MEMBERS = (
 def evidence_hash(record: Any) -> str:
     """``evidence_hash`` of the record an assessor examined: ``sha256:`` of its canonical JSON."""
     return hash_with_prefix(record)
+
+
+def is_evidence_hash(value: Any) -> bool:
+    """True for a well-formed ``evidence_hash``: ``sha256:`` and 64 lowercase hex digits."""
+    return isinstance(value, str) and _EVIDENCE_HASH.fullmatch(value) is not None
 
 
 def assessment_signature_message(request: dict[str, Any]) -> bytes:
@@ -77,8 +84,11 @@ def verify_assessment_signature(
     True when ``signature`` is a valid ``assessor_signature`` over ``request`` by the
     key its ``kid`` names among ``keys`` (the assessor's key history), valid at ``at``
     (receipt by the Exchange). With ``did``, the ``kid`` must be a key of that DID.
+    A request whose ``evidence_hash`` is malformed is refused whatever its signature.
     """
     if not isinstance(signature, dict):
+        return False
+    if "evidence_hash" in request and not is_evidence_hash(request["evidence_hash"]):
         return False
     alg, kid, sig = signature.get("alg"), signature.get("kid"), signature.get("sig")
     if not isinstance(kid, str) or not isinstance(sig, str):
@@ -102,6 +112,7 @@ __all__ = [
     "ASSESSMENT_SIGNATURE_PREFIX",
     "assessment_signature_message",
     "evidence_hash",
+    "is_evidence_hash",
     "sign_assessment",
     "signed_assessment_request",
     "verify_assessment_signature",

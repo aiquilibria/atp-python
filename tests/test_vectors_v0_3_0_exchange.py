@@ -1,8 +1,9 @@
-"""ATP v0.3.0 (draft) Exchange vectors (spec §4.5, §4.6, §5.5, §11.4, §11.6).
+"""ATP v0.3.0 (draft) Exchange vectors (spec §4.5, §4.6, §5.5, §9.3, §11.4, §11.6).
 
 ``tests/vectors/vectors_v0.3.0_exchange.json`` is copied verbatim from the specification
 repository (``test-vectors/vectors_v0.3.0_exchange.json``, a draft file not yet committed
-there; SHA-256 f9d4837e828ad5f540cebd26107dc05310ee8f32b32579ff3650b33acfafe0fa), where
+there; copied 2026-12-04 with the ``assessment_signature`` cases of §9.3 at spec commit
+c517707, SHA-256 05c3015d5c43c2422a9775c815ba15715d2d564095f612e612cc312cedcbfc90), where
 ``test-vectors/generate_v0.3.0_exchange.py`` produces it independently of this SDK
 (dilithium-py, deterministic ML-DSA). Refresh it from there; do not edit it by hand.
 """
@@ -13,13 +14,18 @@ from pathlib import Path
 
 import pytest
 
+from atp.core.assessment_signature import (
+    assessment_signature_message,
+    evidence_hash,
+    verify_assessment_signature,
+)
 from atp.core.countersignature import (
     commit_signature_message,
     countersignature_message,
     verify_commit_signature,
     verify_countersignature,
 )
-from atp.core.hashing import compute_proof_hash
+from atp.core.hashing import canonical_json, compute_proof_hash
 from atp.core.identity import (
     did_document_url,
     did_from_system_uri,
@@ -234,3 +240,72 @@ def test_commit_signature_negatives(case):
     assert not verify_commit_signature(
         case["system_signature"], SCS["proof_hash"], HISTORY, AT, did=SYSTEM["did"]
     )
+
+
+# ---------------------------------------------------------------------------
+# Signed assessments (§9.3)
+# ---------------------------------------------------------------------------
+
+AS = VECTORS["assessment_signature"]
+ASSESSOR = AS["assessor"]
+ASSESSOR_HISTORY = parse_key_list([{**ASSESSOR["key"]["jwk"], "kid": ASSESSOR["key"]["kid"]}])
+RECEIVED = datetime(2026, 12, 7, 11, 0, 2, tzinfo=UTC)
+
+
+def test_assessor_key_from_seed():
+    key = SigningKey(bytes.fromhex(ASSESSOR["key"]["seed_hex"]), kid=ASSESSOR["key"]["kid"])
+    assert key.public_key == VerifyingKey.from_jwk(ASSESSOR["key"]["jwk"])
+
+
+@pytest.mark.parametrize("case", AS["cases"], ids=lambda c: c["name"])
+def test_assessment_signature_verifies(case):
+    unsigned = case["request_without_signature"]
+    assert canonical_json(unsigned) == case["canonical"]
+    assert assessment_signature_message(unsigned).decode() == case["message"]
+    request = case["request"]
+    assert request == {**unsigned, "assessor_signature": case["assessor_signature"]}
+    assert assessment_signature_message(request).decode() == case["message"]
+    assert verify_assessment_signature(
+        request, request["assessor_signature"], ASSESSOR_HISTORY, RECEIVED, did=ASSESSOR["did"]
+    )
+    if "evidence_record" in case:
+        assert evidence_hash(case["evidence_record"]) == unsigned["evidence_hash"]
+
+
+def test_assessment_signature_of_a_seeded_key_verifies_for_any_signer():
+    """The SDK's own signature over a vector request verifies (ML-DSA is hedged here)."""
+    from atp.core.assessment_signature import sign_assessment
+
+    key = SigningKey(bytes.fromhex(ASSESSOR["key"]["seed_hex"]), kid=ASSESSOR["key"]["kid"])
+    unsigned = AS["cases"][0]["request_without_signature"]
+    signature = sign_assessment(key, ASSESSOR["did"], unsigned)
+    assert signature["kid"] == AS["cases"][0]["assessor_signature"]["kid"]
+    assert verify_assessment_signature(
+        unsigned, signature, ASSESSOR_HISTORY, RECEIVED, did=ASSESSOR["did"]
+    )
+
+
+@pytest.mark.parametrize("case", AS["negative"], ids=lambda c: c["name"])
+def test_assessment_signature_negatives(case):
+    assert case["expect"] in ("invalid", "rejected")
+    request = case["request"]
+    assert not verify_assessment_signature(
+        request, request.get("assessor_signature"), ASSESSOR_HISTORY, RECEIVED, did=ASSESSOR["did"]
+    )
+
+
+KV = AS["key_validity"]
+
+
+@pytest.mark.parametrize("case", KV["cases"], ids=lambda c: f"{c['kid']}-{c['expect']}")
+def test_assessment_key_validity_at_receipt(case):
+    history = parse_key_list(KV["key_history"])
+    received = datetime.fromisoformat(KV["received_at"].replace("Z", "+00:00"))
+    for kid, seed in KV["seeds_hex"].items():
+        [entry] = [k for k in history if k.kid == kid]
+        assert SigningKey(bytes.fromhex(seed), kid=kid).public_key == entry.key
+    request = case["request"]
+    accepted = verify_assessment_signature(
+        request, request["assessor_signature"], history, received, did=ASSESSOR["did"]
+    )
+    assert accepted == (case["expect"] == "accepted"), case["reason"]
