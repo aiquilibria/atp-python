@@ -1,0 +1,10 @@
+{
+  "app": "python3 app.py",
+  "context": {
+    "atp:exchangeUrl": "https://exchange.aiquilibria.com",
+    "atp:constructName": "construct",
+    "atp:routes": [],
+    "atp:proofTtlSeconds": 7776000,
+    "atp:challengeProbability": 0.1
+  }
+}

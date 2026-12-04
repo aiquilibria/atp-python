@@ -1,0 +1,209 @@
+"""
+AWS CDK app: the ATP Construct runtime as one Lambda function behind a function URL.
+
+Resources:
+
+- KMS key ``ML_DSA_65`` (``SIGN_VERIFY``): the Construct's registered key (spec §4.6);
+  the private key never leaves KMS.
+- DynamoDB table (partition key ``pk``, TTL ``expires_at``): Task records with the
+  chain head, commit states, and the nonce cache (spec §7.5, §8.5).
+- S3 bucket with Object Lock: Proofs, each retained until its ``expires_at`` (§5.1).
+- Secrets Manager: the Exchange API key, and credentials of proxied services under
+  ``atp/construct/`` (their values are set by the operator, never in this template).
+- EventBridge Scheduler role: one-time schedules that close Tasks whose agent never
+  returns and retry pending commits.
+- Lambda (container image of this repository) with a function URL. The URL needs no
+  AWS authentication: every served call is a signed request whose chain the runtime
+  verifies (§7.5, §9.4), and Challenges are signed requests too (§10).
+
+Configure with context (``cdk.json`` or ``-c``): ``atp:exchangeUrl``,
+``atp:constructName``, ``atp:routes`` (see ``atp.construct.routes_from_config``),
+``atp:proofTtlSeconds``, ``atp:challengeProbability``. Synthesize with ``cdk synth``.
+"""
+
+import json
+
+import aws_cdk as cdk
+from aws_cdk import Duration, RemovalPolicy, Stack
+from aws_cdk import aws_dynamodb as dynamodb
+from aws_cdk import aws_iam as iam
+from aws_cdk import aws_kms as kms
+from aws_cdk import aws_lambda as lambda_
+from aws_cdk import aws_s3 as s3
+from aws_cdk import aws_secretsmanager as secretsmanager
+from constructs import Construct
+
+FUNCTION_NAME = "atp-construct"
+SECRET_PREFIX = "atp/construct/"
+SCHEDULE_PREFIX = "atp-"
+
+
+class ConstructStack(Stack):
+    def __init__(self, scope: Construct, construct_id: str, **kwargs) -> None:
+        super().__init__(scope, construct_id, **kwargs)
+        ctx = self.node.try_get_context
+        proof_ttl = int(ctx("atp:proofTtlSeconds") or 7776000)
+
+        key = kms.CfnKey(
+            self,
+            "SigningKey",
+            description="ATP Construct registered key (ML-DSA-65)",
+            key_spec="ML_DSA_65",
+            key_usage="SIGN_VERIFY",
+            enable_key_rotation=False,  # rotation is a key change at the Exchange (§4.6)
+            key_policy={
+                "Version": "2012-10-17",
+                "Statement": [
+                    {
+                        "Sid": "AccountAdministers",
+                        "Effect": "Allow",
+                        "Principal": {"AWS": f"arn:{self.partition}:iam::{self.account}:root"},
+                        "Action": "kms:*",
+                        "Resource": "*",
+                    }
+                ],
+            },
+        )
+        key.apply_removal_policy(RemovalPolicy.RETAIN)
+
+        table = dynamodb.Table(
+            self,
+            "State",
+            partition_key=dynamodb.Attribute(name="pk", type=dynamodb.AttributeType.STRING),
+            billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
+            time_to_live_attribute="expires_at",
+            point_in_time_recovery_specification=dynamodb.PointInTimeRecoverySpecification(
+                point_in_time_recovery_enabled=True
+            ),
+            removal_policy=RemovalPolicy.RETAIN,
+        )
+
+        proofs = s3.Bucket(
+            self,
+            "Proofs",
+            object_lock_enabled=True,
+            versioned=True,
+            encryption=s3.BucketEncryption.S3_MANAGED,
+            block_public_access=s3.BlockPublicAccess.BLOCK_ALL,
+            enforce_ssl=True,
+            removal_policy=RemovalPolicy.RETAIN,
+            lifecycle_rules=[
+                # Proofs are retained per object until expires_at; afterward the
+                # lifecycle removes them (Challenges are then answered -32002, §12.2).
+                s3.LifecycleRule(
+                    expiration=Duration.seconds(proof_ttl).plus(Duration.days(1)),
+                    noncurrent_version_expiration=Duration.days(1),
+                )
+            ],
+        )
+
+        api_key = secretsmanager.Secret(
+            self,
+            "ExchangeApiKey",
+            secret_name=SECRET_PREFIX + "exchange-api-key",
+            description="ATP Exchange API key of the Construct (set the value after deploy)",
+        )
+
+        function_arn = self.format_arn(
+            service="lambda",
+            resource="function",
+            resource_name=FUNCTION_NAME,
+            arn_format=cdk.ArnFormat.COLON_RESOURCE_NAME,
+        )
+        scheduler_role = iam.Role(
+            self,
+            "SchedulerRole",
+            assumed_by=iam.ServicePrincipal("scheduler.amazonaws.com"),
+            description="EventBridge Scheduler invokes the ATP Construct",
+        )
+        scheduler_role.add_to_policy(
+            iam.PolicyStatement(actions=["lambda:InvokeFunction"], resources=[function_arn])
+        )
+
+        function = lambda_.DockerImageFunction(
+            self,
+            "Runtime",
+            function_name=FUNCTION_NAME,
+            code=lambda_.DockerImageCode.from_image_asset(
+                "../..",
+                file="deploy/aws/Dockerfile",
+                exclude=[".venv", ".git", "deploy/aws/cdk.out"],
+            ),
+            architecture=lambda_.Architecture.ARM_64,
+            memory_size=512,
+            timeout=Duration.seconds(60),
+            environment={
+                "ATP_EXCHANGE_URL": ctx("atp:exchangeUrl"),
+                "ATP_CONSTRUCT_NAME": ctx("atp:constructName") or "construct",
+                "ATP_API_KEY_SECRET": api_key.secret_name,
+                "ATP_SECRET_PREFIX": SECRET_PREFIX,
+                "ATP_TABLE": table.table_name,
+                "ATP_BUCKET": proofs.bucket_name,
+                "ATP_KMS_KEY_ID": key.attr_arn,
+                "ATP_KID": "kms-1",
+                "ATP_ROUTES": json.dumps(ctx("atp:routes") or []),
+                "ATP_SCHEDULER_ROLE_ARN": scheduler_role.role_arn,
+                "ATP_SCHEDULER_GROUP": "default",
+                "ATP_PROOF_TTL_SECONDS": str(proof_ttl),
+                "ATP_CHALLENGE_PROBABILITY": str(ctx("atp:challengeProbability") or 0),
+            },
+        )
+        url = function.add_function_url(auth_type=lambda_.FunctionUrlAuthType.NONE)
+
+        table.grant_read_write_data(function)
+        proofs.grant_read(function)
+        function.add_to_role_policy(
+            iam.PolicyStatement(
+                actions=["s3:PutObject", "s3:PutObjectRetention"],
+                resources=[proofs.arn_for_objects("proofs/*")],
+            )
+        )
+        function.add_to_role_policy(
+            iam.PolicyStatement(actions=["kms:Sign", "kms:GetPublicKey"], resources=[key.attr_arn])
+        )
+        function.add_to_role_policy(
+            iam.PolicyStatement(
+                actions=["secretsmanager:GetSecretValue"],
+                resources=[
+                    self.format_arn(
+                        service="secretsmanager",
+                        resource="secret",
+                        resource_name=SECRET_PREFIX + "*",
+                        arn_format=cdk.ArnFormat.COLON_RESOURCE_NAME,
+                    )
+                ],
+            )
+        )
+        function.add_to_role_policy(
+            iam.PolicyStatement(
+                actions=[
+                    "scheduler:CreateSchedule",
+                    "scheduler:UpdateSchedule",
+                    "scheduler:DeleteSchedule",
+                ],
+                resources=[
+                    self.format_arn(
+                        service="scheduler",
+                        resource="schedule",
+                        resource_name=f"default/{SCHEDULE_PREFIX}*",
+                    )
+                ],
+            )
+        )
+        function.add_to_role_policy(
+            iam.PolicyStatement(actions=["iam:PassRole"], resources=[scheduler_role.role_arn])
+        )
+        function.add_to_role_policy(  # the registered url is the function URL
+            iam.PolicyStatement(actions=["lambda:GetFunctionUrlConfig"], resources=[function_arn])
+        )
+
+        cdk.CfnOutput(self, "ConstructUrl", value=url.url)
+        cdk.CfnOutput(self, "SigningKeyArn", value=key.attr_arn)
+        cdk.CfnOutput(self, "ApiKeySecret", value=api_key.secret_name)
+        cdk.CfnOutput(self, "StateTable", value=table.table_name)
+        cdk.CfnOutput(self, "ProofBucket", value=proofs.bucket_name)
+
+
+app = cdk.App()
+ConstructStack(app, "AtpConstruct")
+app.synth()
