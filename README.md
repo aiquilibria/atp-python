@@ -254,7 +254,10 @@ key-value store with conditional writes, an object store with retention, secrets
 `deploy/aws` holds an AWS CDK app (Lambda container behind a function URL, DynamoDB,
 S3 with Object Lock in `COMPLIANCE` mode, a KMS ML-DSA-65 key, Secrets Manager, and a
 scheduler role, with a function policy limited to the calls the runtime makes on those
-resources); `atp.construct.aws.lambda_handler` is the function's entry point.
+resources); `atp.construct.aws.lambda_handler` is the function's entry point. With the
+context value `atp:hosted` the same app synthesizes the stack of hosted Constructs, one
+per organization account behind an API Gateway custom domain with post-quantum TLS
+(`deploy/aws/HOSTED.md`).
 
 ```bash
 # The image: Debian 13 (OpenSSL 3.5) with the Lambda runtime interface client, from uv.lock.
