@@ -21,8 +21,9 @@ Resources:
   AWS authentication: every served call is a signed request whose chain the runtime
   verifies (§7.5, §9.4), and Challenges are signed requests too (§10).
 
-With the context value ``atp:hosted`` this app synthesizes the stack of hosted
-Constructs instead (``hosted.py``; see ``HOSTED.md``).
+Hosted Constructs (one organization account, N Constructs) are deployed from
+release-time CloudFormation templates instead: ``hosted.py``,
+``scripts/release_templates.py``, and ``HOSTED.md``.
 
 Configure with context (``cdk.json`` or ``-c``): ``atp:exchangeUrl``,
 ``atp:constructName``, ``atp:routes`` (see ``atp.construct.routes_from_config``),
@@ -241,11 +242,5 @@ class ConstructStack(Stack):
 
 if __name__ == "__main__":
     app = cdk.App()
-    hosted = app.node.try_get_context("atp:hosted")
-    if hosted:  # hosted Constructs of one organization (hosted.py, HOSTED.md)
-        from hosted import HostedConfig, HostedConstructsStack
-
-        HostedConstructsStack(app, "AtpHosted", config=HostedConfig.from_context(hosted))
-    else:
-        ConstructStack(app, "AtpConstruct")
+    ConstructStack(app, "AtpConstruct")
     app.synth()

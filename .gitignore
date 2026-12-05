@@ -12,3 +12,4 @@ htmlcov
 deploy/aws/cdk.out
 deploy/aws/.cdk-cli
 
+dist

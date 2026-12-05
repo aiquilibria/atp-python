@@ -1,54 +1,51 @@
 """
-AWS CDK stack for hosted Constructs: one stack per organization account, N Constructs
-behind one hostname, everything pay-per-use (no load balancer, no container service).
+Release-time CloudFormation templates of hosted Constructs (template contract v2).
 
-Clients reach ``https://<organization>.<parentDomain>/<construct-id>/…`` through the
-Exchange's TLS passthrough (routed by SNI, never decrypted) to this account's API
-Gateway REST API, where TLS terminates on a REGIONAL custom domain with a hybrid
-post-quantum security policy (X25519MLKEM768, spec §7.7). A Lambda proxy integration
-routes ``/<construct-id>`` and everything below it to that Construct's function.
+Two templates, synthesized once per release (``scripts/release_templates.py``) and
+deployed by the Exchange through the CloudFormation API alone: every input is a
+template Parameter, nothing is read from CDK context at deploy time, and no CDK
+asset or bootstrap stack is referenced (the runtime image comes from ``ImageUri``).
 
-Shared by the Constructs of the organization:
+``OrganizationStack`` (``atp-org.template.json``), one per organization account:
 
-- The REST API (its default ``execute-api`` endpoint disabled, so callers cannot
-  bypass the custom domain) and the custom domain with a root base path mapping.
-- DynamoDB table (partition key ``pk``, TTL ``expires_at``); each Construct keeps
-  its items under ``<construct-id>#`` and IAM confines it there
-  (``dynamodb:LeadingKeys``).
+- The REGIONAL custom domain ``<OrganizationSlug>.<ParentDomain>`` with the hybrid
+  post-quantum security policy (X25519MLKEM768, spec §7.7) and endpoint access mode
+  ``STRICT``; clients reach it through the Exchange's TLS passthrough (routed by
+  SNI, never decrypted).
+- The DynamoDB table (partition key ``pk``, TTL ``expires_at``) shared by the
+  Constructs, each confined to its keys ``<construct-id>#…`` (``dynamodb:LeadingKeys``).
+- The S3 bucket of Proofs, Object Lock in ``COMPLIANCE`` mode, shared by the
+  Constructs, each confined to ``proofs/<construct-id>/*``. No role is granted
+  ``s3:ListBucket``: whether a Proof exists and when it expires is recorded in the
+  table, S3 holds the content (``atp.construct.stores.ObjectProofStore``).
 
-Per Construct ``<id>``:
+``ConstructStack`` (``atp-construct.template.json``), one per Construct, in the same
+account, with the organization stack's outputs passed as parameters:
 
-- KMS key ``ML_DSA_65`` (``SIGN_VERIFY``) whose key policy lets only the Construct's
-  runtime role sign (the account administers the key but cannot sign with it).
-- Runtime role (least privilege) and the Lambda function ``atp-<id>`` (container
-  image of this repository, ``Dockerfile``, arm64).
-- S3 bucket with Object Lock in ``COMPLIANCE`` mode for its Proofs. A bucket per
-  Construct, not a prefix in a shared bucket: a missing Proof must read as
-  ``NoSuchKey``, which needs ``s3:ListBucket`` on the bucket, and that permission
-  cannot be confined to a prefix for ``GetObject``.
-- Secrets Manager: the Exchange API key at ``atp/exchange/<id>/api-key`` and the
-  credentials of proxied services under ``atp/construct/<id>/``.
-- EventBridge Scheduler: the schedule group ``atp-<id>`` and a role that may invoke
-  only this function, for schedules from that group only.
+- The Lambda function ``atp-<ConstructId>`` (container image ``ImageUri``, arm64), its
+  runtime role under the guardrail path ``/atp-construct-runtime/``, and its log group.
+- KMS key ``ML_DSA_65`` (``SIGN_VERIFY``) whose key policy lets only the runtime role
+  sign (the account administers the key but cannot sign with it).
+- Secrets Manager: the Exchange API key ``atp/exchange/<ConstructId>/api-key`` and the
+  prefix ``atp/construct/<ConstructId>/`` for credentials of proxied services.
+- EventBridge Scheduler: the schedule group ``atp-<ConstructId>`` and a role that may
+  invoke only this function, for schedules of that group only.
+- The Construct's REST API (default ``execute-api`` endpoint disabled) mapped on the
+  organization's domain at the base path ``<ConstructId>``: ``/<ConstructId>`` and
+  everything below it reach the function, which sees the path as the client sent it.
 
-Configure with the context value ``atp:hosted`` (an object in ``cdk.json``, or its
-JSON with ``-c``); see ``HOSTED.md`` for the parameters, outputs, and the
-registration contract. The stack is environment-agnostic: synthesis performs no
-lookups against AWS.
+See ``HOSTED.md`` for the parameters, outputs, release layout, and upgrades.
 """
 
+import hashlib
 import json
 import re
-from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 import aws_cdk as cdk
-from aws_cdk import Duration, RemovalPolicy, Stack
+from aws_cdk import CfnParameter, Fn, RemovalPolicy, Stack
 from aws_cdk import aws_apigateway as apigw
-from aws_cdk import aws_certificatemanager as acm
 from aws_cdk import aws_dynamodb as dynamodb
-from aws_cdk import aws_ecr_assets as ecr_assets
 from aws_cdk import aws_iam as iam
 from aws_cdk import aws_kms as kms
 from aws_cdk import aws_lambda as lambda_
@@ -58,20 +55,31 @@ from aws_cdk import aws_scheduler as scheduler
 from aws_cdk import aws_secretsmanager as secretsmanager
 from constructs import Construct
 
-REPO_ROOT = str(Path(__file__).resolve().parents[2])
+TEMPLATE_CONTRACT = "2"
+ORG_TEMPLATE = "atp-org.template.json"
+CONSTRUCT_TEMPLATE = "atp-construct.template.json"
 
 # Hybrid ML-KEM (X25519MLKEM768) on TLS 1.3, TLS 1.2 with forward-secret suites only.
-# Emitted as "SecurityPolicy_TLS13_1_2_PFS_PQ_2025_09" (botocore apigateway model).
-SECURITY_POLICY = apigw.SecurityPolicy.TLS13_1_2_PFS_PQ_2025_09
 SECURITY_POLICY_NAME = "SecurityPolicy_TLS13_1_2_PFS_PQ_2025_09"
 STAGE = "live"
 KID = "kms-1"
 DEFAULT_PARENT_DOMAIN = "aiquilibria.net"
 DEFAULT_PROOF_TTL = 7776000  # 90 days
+DEFAULT_PROOF_RETENTION_DAYS = 92  # the longest Proof TTL in days, rounded up, plus one
 
-DNS_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
-CONSTRUCT_ID = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$")
-CERTIFICATE_ARN = re.compile(r"^arn:aws[a-z-]*:acm:[a-z0-9-]+:\d{12}:certificate/[A-Za-z0-9-]+$")
+LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+DNS_LABEL = rf"^{LABEL}$"
+DOMAIN_NAME = rf"^(?:{LABEL}\.)+{LABEL}$"
+CONSTRUCT_ID = r"^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$"
+CERTIFICATE_ARN = r"^arn:aws[a-z-]*:acm:[a-z0-9-]+:\d{12}:certificate/[A-Za-z0-9-]+$"
+IMAGE_URI = (
+    r"^\d{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com(?:\.cn)?/[a-z0-9._/-]+@sha256:[a-f0-9]{64}$"
+)
+HTTPS_URL = r"^https://[^\s/]+(?:/\S*)?$"
+REGISTRAR_ARN = r"^$|^arn:aws[a-z-]*:iam::\d{12}:.+$"
+BUCKET_NAME = r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
+TABLE_NAME = r"^[A-Za-z0-9_.-]{3,255}$"
+PROBABILITY = r"^(?:0(?:\.\d+)?|1(?:\.0+)?)$"
 
 # The account administers each key but cannot sign with it (nor grant signing).
 KEY_ADMIN_ACTIONS = [
@@ -98,128 +106,106 @@ KEY_ADMIN_ACTIONS = [
     "kms:Verify",
 ]
 
-
 # IAM path of Construct runtime roles; the Exchange's guardrail SCP matches
 # arn:aws:iam::*:role/atp-construct-runtime/* (aqlbr HOSTED_RUNTIME_ROLE_PATTERN).
 RUNTIME_ROLE_PATH = "/atp-construct-runtime/"
 
-
-@dataclass(frozen=True)
-class HostedConstruct:
-    """One Construct of the organization."""
-
-    id: str
-    name: str
-    routes: list[Any] = field(default_factory=list)
-    challenge_probability: float = 0.0
-    memory_size: int = 512
-
-    @property
-    def logical(self) -> str:
-        """The id in CloudFormation logical ids and output names (``gateway-eu`` → ``GatewayEu``)."""
-        return "".join(part[:1].upper() + part[1:] for part in self.id.split("-"))
+# Synthesis context: no construct paths, no CDK version reporting in the templates.
+# Findings of CDK's template validation fail the release.
+SYNTH_CONTEXT = {
+    "aws:cdk:enable-path-metadata": False,
+    "aws:cdk:version-reporting": False,
+    "@aws-cdk/core:validateAgainstDefaultRules": True,
+}
 
 
-@dataclass(frozen=True)
-class HostedConfig:
-    """The ``atp:hosted`` context value."""
+def _stack_props(version: str, what: str) -> dict[str, Any]:
+    return {
+        # No bootstrap stack and no assets: synthesis fails if a template needs either.
+        "synthesizer": cdk.BootstraplessSynthesizer(),
+        "analytics_reporting": False,
+        "description": (
+            f"ATP hosted Constructs: {what} (atp-python {version}, "
+            f"template contract v{TEMPLATE_CONTRACT})"
+        ),
+    }
 
-    organization: str
-    certificate_arn: str
-    exchange_url: str
-    constructs: list[HostedConstruct]
-    parent_domain: str = DEFAULT_PARENT_DOMAIN
-    proof_ttl_seconds: int = DEFAULT_PROOF_TTL
-    registrar_arn: str | None = None
 
-    @property
-    def hostname(self) -> str:
-        return f"{self.organization}.{self.parent_domain}"
+def _logical_id(construct: Construct, logical_id: str) -> None:
+    """A plain logical id: logical ids are part of the upgrade contract (HOSTED.md)."""
+    child = construct.node.default_child
+    assert isinstance(child, cdk.CfnElement)
+    child.override_logical_id(logical_id)
 
-    @classmethod
-    def from_context(cls, value: object) -> "HostedConfig":
-        raw = json.loads(value) if isinstance(value, str) else value
-        if not isinstance(raw, dict):
-            raise ValueError("The context value atp:hosted is an object (or its JSON)")
-        organization = str(raw.get("organization", ""))
-        if not DNS_LABEL.match(organization):
-            raise ValueError(f"organization {organization!r} is not a DNS label")
-        parent = str(raw.get("parentDomain") or DEFAULT_PARENT_DOMAIN).lower().rstrip(".")
-        if not all(DNS_LABEL.match(label) for label in parent.split(".")) or "." not in parent:
-            raise ValueError(f"parentDomain {parent!r} is not a domain name")
-        certificate = str(raw.get("certificateArn", ""))
-        if not CERTIFICATE_ARN.match(certificate):
-            raise ValueError("certificateArn is the ARN of an ACM certificate")
-        exchange_url = str(raw.get("exchangeUrl", ""))
-        if not exchange_url.startswith("https://"):
-            raise ValueError("exchangeUrl is an https URL")
-        registrar = raw.get("registrarArn")
-        if registrar is not None and not re.match(r"^arn:aws[a-z-]*:iam::\d{12}:", str(registrar)):
-            raise ValueError("registrarArn is the ARN of an IAM principal")
-        entries = raw.get("constructs")
-        if not isinstance(entries, list) or not entries:
-            raise ValueError("constructs lists at least one Construct")
-        constructs = []
-        for entry in entries:
-            if not isinstance(entry, dict):
-                raise ValueError("each Construct is an object")
-            cid = str(entry.get("id", ""))
-            if not CONSTRUCT_ID.match(cid):
-                raise ValueError(f"Construct id {cid!r}: 1-40 of a-z, 0-9, and inner hyphens")
-            routes = entry.get("routes", [])
-            routes = json.loads(routes) if isinstance(routes, str) else routes
-            if not isinstance(routes, list):
-                raise ValueError(f"routes of {cid} is a list")
-            constructs.append(
-                HostedConstruct(
-                    id=cid,
-                    name=str(entry.get("name") or cid),
-                    routes=routes,
-                    challenge_probability=float(entry.get("challengeProbability", 0)),
-                    memory_size=int(entry.get("memorySize", 512)),
-                )
-            )
-        ids = [c.id for c in constructs]
-        if len(set(ids)) != len(ids):
-            raise ValueError("Construct ids are distinct")
-        logical = [c.logical for c in constructs]
-        if len(set(logical)) != len(logical):
-            raise ValueError(f"Construct ids map to the same output names: {logical}")
-        return cls(
-            organization=organization,
-            certificate_arn=certificate,
-            exchange_url=exchange_url,
-            constructs=constructs,
-            parent_domain=parent,
-            proof_ttl_seconds=int(raw.get("proofTtlSeconds", DEFAULT_PROOF_TTL)),
-            registrar_arn=str(registrar) if registrar is not None else None,
+
+def _output(stack: Stack, name: str, value: str, description: str) -> None:
+    """Output ``name``. Outputs are kept in a separate scope, since an output may share
+    its name with a parameter (``ConstructId``, ``ExchangeUrl``)."""
+    outputs = stack.node.try_find_child("Outputs") or Construct(stack, "Outputs")
+    output = cdk.CfnOutput(outputs, name, value=value, description=description)
+    output.override_logical_id(name)
+
+
+class OrganizationStack(Stack):
+    """The organization template: the domain, table, and bucket its Constructs share."""
+
+    def __init__(self, scope: Construct, construct_id: str, *, version: str, **kwargs: Any):
+        super().__init__(scope, construct_id, **_stack_props(version, "organization"), **kwargs)
+        slug = CfnParameter(
+            self,
+            "OrganizationSlug",
+            type="String",
+            allowed_pattern=DNS_LABEL,
+            description="The organization's slug, a DNS label: the hostname's first label",
         )
+        CfnParameter(
+            self,
+            "ParentDomain",
+            type="String",
+            default=DEFAULT_PARENT_DOMAIN,
+            allowed_pattern=DOMAIN_NAME,
+            description="Parent domain of the hostname <OrganizationSlug>.<ParentDomain>",
+        )
+        certificate = CfnParameter(
+            self,
+            "CertificateArn",
+            type="String",
+            allowed_pattern=CERTIFICATE_ARN,
+            description="ACM certificate of the hostname, in this account and region",
+        )
+        exchange = CfnParameter(
+            self,
+            "ExchangeUrl",
+            type="String",
+            allowed_pattern=HTTPS_URL,
+            description="The Exchange (https); passed on to each Construct stack",
+        )
+        retention = CfnParameter(
+            self,
+            "ProofRetentionDays",
+            type="Number",
+            default=DEFAULT_PROOF_RETENTION_DAYS,
+            min_value=2,
+            max_value=3653,
+            description=(
+                "Days after which the bucket's lifecycle expires a Proof: at least the "
+                "longest ProofTtlSeconds of its Constructs, in days rounded up, plus one"
+            ),
+        )
+        hostname = Fn.sub("${OrganizationSlug}.${ParentDomain}")
 
-
-def api_key_secret(cid: str) -> str:
-    return f"atp/exchange/{cid}/api-key"
-
-
-def secret_prefix(cid: str) -> str:
-    return f"atp/construct/{cid}/"
-
-
-def schedule_group(cid: str) -> str:
-    return f"atp-{cid}"
-
-
-def function_name(cid: str) -> str:
-    return f"atp-{cid}"
-
-
-class HostedConstructsStack(Stack):
-    """The Constructs of one organization, in its account (see the module docstring)."""
-
-    def __init__(
-        self, scope: Construct, construct_id: str, *, config: HostedConfig, **kwargs: Any
-    ) -> None:
-        super().__init__(scope, construct_id, **kwargs)
-        self.config = config
+        domain = apigw.CfnDomainName(
+            self,
+            "Domain",
+            domain_name=hostname,
+            regional_certificate_arn=certificate.value_as_string,
+            endpoint_configuration=apigw.CfnDomainName.EndpointConfigurationProperty(
+                types=["REGIONAL"]
+            ),
+            security_policy=SECURITY_POLICY_NAME,
+            # SNI and Host must name this domain (the passthrough keeps both).
+            endpoint_access_mode="STRICT",
+        )
 
         table = dynamodb.Table(
             self,
@@ -232,90 +218,230 @@ class HostedConstructsStack(Stack):
             ),
             removal_policy=RemovalPolicy.RETAIN,
         )
+        _logical_id(table, "State")
 
-        api = apigw.RestApi(
+        bucket = s3.CfnBucket
+        proofs = bucket(
             self,
-            "Api",
-            rest_api_name=f"atp-{config.organization}",
-            description=f"ATP Constructs of {config.organization}",
-            endpoint_types=[apigw.EndpointType.REGIONAL],
-            # Only the custom domain serves the API: its TLS is post-quantum.
-            disable_execute_api_endpoint=True,
-            # Bodies reach the function as their exact bytes (base64), which a
-            # digest-bound signed request needs (§7.5).
-            binary_media_types=["*/*"],
-            cloud_watch_role=False,
-            deploy_options=apigw.StageOptions(stage_name=STAGE),
-        )
-        api.node.try_remove_child("Endpoint")  # the execute-api URL, disabled above
-        rest_api = api.node.default_child
-        assert isinstance(rest_api, apigw.CfnRestApi)
-        rest_api.security_policy = SECURITY_POLICY_NAME
-        rest_api.endpoint_access_mode = "STRICT"
-
-        domain = apigw.DomainName(
-            self,
-            "Domain",
-            domain_name=config.hostname,
-            certificate=acm.Certificate.from_certificate_arn(
-                self, "Certificate", config.certificate_arn
+            "Proofs",
+            object_lock_enabled=True,
+            versioning_configuration=bucket.VersioningConfigurationProperty(status="Enabled"),
+            object_lock_configuration=bucket.ObjectLockConfigurationProperty(
+                object_lock_enabled="Enabled",
+                # Each Proof is written with a retention date (its expires_at);
+                # this default covers an object written without one.
+                rule=bucket.ObjectLockRuleProperty(
+                    default_retention=bucket.DefaultRetentionProperty(mode="COMPLIANCE", days=1)
+                ),
             ),
-            endpoint_type=apigw.EndpointType.REGIONAL,
-            security_policy=SECURITY_POLICY,
-            # SNI and Host must name this domain (the passthrough keeps both).
-            endpoint_access_mode=apigw.EndpointAccessMode.STRICT,
+            bucket_encryption=bucket.BucketEncryptionProperty(
+                server_side_encryption_configuration=[
+                    bucket.ServerSideEncryptionRuleProperty(
+                        server_side_encryption_by_default=bucket.ServerSideEncryptionByDefaultProperty(
+                            sse_algorithm="AES256"
+                        )
+                    )
+                ]
+            ),
+            public_access_block_configuration=bucket.PublicAccessBlockConfigurationProperty(
+                block_public_acls=True,
+                block_public_policy=True,
+                ignore_public_acls=True,
+                restrict_public_buckets=True,
+            ),
+            ownership_controls=bucket.OwnershipControlsProperty(
+                rules=[bucket.OwnershipControlsRuleProperty(object_ownership="BucketOwnerEnforced")]
+            ),
+            lifecycle_configuration=bucket.LifecycleConfigurationProperty(
+                rules=[
+                    # A Proof is retained until its expires_at (Object Lock); the
+                    # lifecycle then removes it, and a Challenge is answered -32002
+                    # from the table's record (§12.2).
+                    bucket.RuleProperty(
+                        id="ExpireProofs",
+                        status="Enabled",
+                        prefix="proofs/",
+                        expiration_in_days=retention.value_as_number,
+                        noncurrent_version_expiration=bucket.NoncurrentVersionExpirationProperty(
+                            noncurrent_days=1
+                        ),
+                    )
+                ]
+            ),
         )
-        apigw.BasePathMapping(
-            self, "Mapping", domain_name=domain, rest_api=api, stage=api.deployment_stage
+        proofs.apply_removal_policy(RemovalPolicy.RETAIN)
+        s3.CfnBucketPolicy(
+            self,
+            "ProofsPolicy",
+            bucket=proofs.ref,
+            policy_document={
+                "Version": "2012-10-17",
+                "Statement": [
+                    {
+                        "Sid": "TlsOnly",
+                        "Effect": "Deny",
+                        "Principal": {"AWS": "*"},
+                        "Action": "s3:*",
+                        "Resource": [proofs.attr_arn, Fn.join("", [proofs.attr_arn, "/*"])],
+                        "Condition": {"Bool": {"aws:SecureTransport": "false"}},
+                    }
+                ],
+            },
         )
 
-        cdk.CfnOutput(self, "Hostname", value=config.hostname)
-        cdk.CfnOutput(
+        _output(self, "TemplateVersion", version, "atp-python release of this template")
+        _output(self, "OrganizationSlug", slug.value_as_string, "The organization's slug")
+        _output(self, "Hostname", hostname, "Hostname of the Constructs (pass to Constructs)")
+        _output(
             self,
             "RegionalDomainName",
-            value=domain.domain_name_alias_domain_name,
-            description="Upstream of the TLS passthrough (API Gateway regional domain)",
+            domain.attr_regional_domain_name,
+            "Upstream of the TLS passthrough (API Gateway regional domain)",
         )
-        cdk.CfnOutput(
+        _output(
             self,
             "RegionalHostedZoneId",
-            value=domain.domain_name_alias_hosted_zone_id,
-            description="Hosted zone id of the regional domain (for an alias record)",
+            domain.attr_regional_hosted_zone_id,
+            "Hosted zone id of the regional domain (for an alias record)",
         )
-        cdk.CfnOutput(self, "StateTable", value=table.table_name)
+        _output(self, "StateTableName", table.table_name, "Shared table (pass to Constructs)")
+        _output(self, "StateTableArn", table.table_arn, "Shared table ARN")
+        _output(self, "ProofBucketName", proofs.ref, "Shared Proof bucket (pass to Constructs)")
+        _output(self, "ProofBucketArn", proofs.attr_arn, "Shared Proof bucket ARN")
+        _output(self, "ExchangeUrl", exchange.value_as_string, "The Exchange (pass to Constructs)")
 
-        image = lambda_.DockerImageCode.from_image_asset(
-            REPO_ROOT,
-            file="deploy/aws/Dockerfile",
-            platform=ecr_assets.Platform.LINUX_ARM64,
-            ignore_mode=cdk.IgnoreMode.DOCKER,  # the repository's .dockerignore
-        )
-        for hosted in config.constructs:
-            self._construct(hosted, api, table, image)
 
-    def _construct(
+class ConstructStack(Stack):
+    """The Construct template: one Construct of the organization (see the module docstring)."""
+
+    def __init__(
         self,
-        hosted: HostedConstruct,
-        api: apigw.RestApi,
-        table: dynamodb.Table,
-        image: lambda_.DockerImageCode,
-    ) -> None:
-        config = self.config
-        cid, logical = hosted.id, hosted.logical
-        name = function_name(cid)
-        group_name = schedule_group(cid)
-        function_arn = self.format_arn(
-            service="lambda",
-            resource="function",
-            resource_name=name,
-            arn_format=cdk.ArnFormat.COLON_RESOURCE_NAME,
+        scope: Construct,
+        construct_id: str,
+        *,
+        version: str,
+        image_uri: str | None = None,
+        **kwargs: Any,
+    ):
+        super().__init__(scope, construct_id, **_stack_props(version, "Construct"), **kwargs)
+        cid = CfnParameter(
+            self,
+            "ConstructId",
+            type="String",
+            allowed_pattern=CONSTRUCT_ID,
+            description="1-40 of a-z, 0-9, inner hyphens: path /<id>, function atp-<id>",
         )
+        name = CfnParameter(
+            self,
+            "ConstructName",
+            type="String",
+            default="",
+            max_length=256,
+            description="The registered system name (default: the ConstructId)",
+        )
+        image_default: dict[str, Any] = {}
+        if image_uri is not None:
+            if not re.match(IMAGE_URI, image_uri):
+                raise ValueError(f"image_uri {image_uri!r} is not an ECR image pinned by digest")
+            image_default["default"] = image_uri
+        image = CfnParameter(
+            self,
+            "ImageUri",
+            type="String",
+            allowed_pattern=IMAGE_URI,
+            description="The runtime image, pinned by digest (default: this release's image)",
+            **image_default,
+        )
+        hostname = CfnParameter(
+            self,
+            "Hostname",
+            type="String",
+            allowed_pattern=DOMAIN_NAME,
+            description="Output Hostname of the organization stack",
+        )
+        table_name = CfnParameter(
+            self,
+            "StateTableName",
+            type="String",
+            allowed_pattern=TABLE_NAME,
+            description="Output StateTableName of the organization stack",
+        )
+        bucket_name = CfnParameter(
+            self,
+            "ProofBucketName",
+            type="String",
+            allowed_pattern=BUCKET_NAME,
+            description="Output ProofBucketName of the organization stack",
+        )
+        exchange = CfnParameter(
+            self,
+            "ExchangeUrl",
+            type="String",
+            allowed_pattern=HTTPS_URL,
+            description="Output ExchangeUrl of the organization stack",
+        )
+        CfnParameter(
+            self,
+            "ProofTtlSeconds",
+            type="Number",
+            default=DEFAULT_PROOF_TTL,
+            min_value=60,
+            description=(
+                "Proof retention registered and enforced: at most the organization "
+                "stack's ProofRetentionDays minus one day"
+            ),
+        )
+        probability = CfnParameter(
+            self,
+            "ChallengeProbability",
+            type="String",
+            default="0",
+            allowed_pattern=PROBABILITY,
+            description="Probability of challenging the agent at each close (0 to 1)",
+        )
+        memory = CfnParameter(
+            self,
+            "MemorySize",
+            type="Number",
+            default=512,
+            min_value=128,
+            max_value=10240,
+            description="Function memory (MB)",
+        )
+        routes = CfnParameter(
+            self,
+            "Routes",
+            type="String",
+            default="[]",
+            description="JSON list of routes (atp.construct.routes_from_config)",
+        )
+        registrar = CfnParameter(
+            self,
+            "RegistrarArn",
+            type="String",
+            default="",
+            allowed_pattern=REGISTRAR_ARN,
+            description="IAM principal allowed to invoke the function (registration); optional",
+        )
+        has_name = cdk.CfnCondition(
+            self, "HasName", expression=Fn.condition_not(Fn.condition_equals(name, ""))
+        )
+        has_registrar = cdk.CfnCondition(
+            self, "HasRegistrar", expression=Fn.condition_not(Fn.condition_equals(registrar, ""))
+        )
+
+        function_name = Fn.sub("atp-${ConstructId}")
+        group_name = Fn.sub("atp-${ConstructId}")
+        api_key_secret = Fn.sub("atp/exchange/${ConstructId}/api-key")
+        url = Fn.sub("https://${Hostname}/${ConstructId}")
+        arn = "arn:${AWS::Partition}:%s:${AWS::Region}:${AWS::AccountId}:%s"
+        function_arn = Fn.sub(arn % ("lambda", "function:atp-${ConstructId}"))
 
         role = iam.Role(
             self,
-            f"{logical}Role",
+            "RuntimeRole",
             assumed_by=iam.ServicePrincipal("lambda.amazonaws.com"),
-            description=f"Runtime of the ATP Construct {cid}",
+            description="Runtime of an ATP Construct",
             # The organization's guardrail SCP lets only roles under this path sign with KMS.
             path=RUNTIME_ROLE_PATH,
             managed_policies=[
@@ -324,11 +450,12 @@ class HostedConstructsStack(Stack):
                 )
             ],
         )
+        _logical_id(role, "RuntimeRole")
 
         key = kms.CfnKey(
             self,
-            f"{logical}Key",
-            description=f"ATP Construct {cid} registered key (ML-DSA-65)",
+            "Key",
+            description=Fn.sub("ATP Construct ${ConstructId} registered key (ML-DSA-65)"),
             key_spec="ML_DSA_65",
             key_usage="SIGN_VERIFY",
             enable_key_rotation=False,  # rotation is a key change at the Exchange (§4.6)
@@ -338,7 +465,9 @@ class HostedConstructsStack(Stack):
                     {
                         "Sid": "AccountAdministers",
                         "Effect": "Allow",
-                        "Principal": {"AWS": f"arn:{self.partition}:iam::{self.account}:root"},
+                        "Principal": {
+                            "AWS": Fn.sub("arn:${AWS::Partition}:iam::${AWS::AccountId}:root")
+                        },
                         "Action": KEY_ADMIN_ACTIONS,
                         "Resource": "*",
                     },
@@ -362,38 +491,18 @@ class HostedConstructsStack(Stack):
         )
         key.apply_removal_policy(RemovalPolicy.RETAIN)
 
-        proofs = s3.Bucket(
-            self,
-            f"{logical}Proofs",
-            object_lock_enabled=True,
-            versioned=True,
-            object_lock_default_retention=s3.ObjectLockRetention.compliance(Duration.days(1)),
-            encryption=s3.BucketEncryption.S3_MANAGED,
-            block_public_access=s3.BlockPublicAccess.BLOCK_ALL,
-            enforce_ssl=True,
-            removal_policy=RemovalPolicy.RETAIN,
-            lifecycle_rules=[
-                # Each Proof is retained until its expires_at; the lifecycle then
-                # removes it (Challenges are answered -32002, §12.2). Lifecycle rules
-                # count whole days: the retention rounded up, plus one.
-                s3.LifecycleRule(
-                    expiration=Duration.days(-(-config.proof_ttl_seconds // 86400) + 1),
-                    noncurrent_version_expiration=Duration.days(1),
-                )
-            ],
-        )
-
         api_key = secretsmanager.Secret(
             self,
-            f"{logical}ExchangeApiKey",
-            secret_name=api_key_secret(cid),
-            description=f"ATP Exchange API key of the Construct {cid} (set by the Exchange)",
+            "ExchangeApiKey",
+            secret_name=api_key_secret,
+            description="ATP Exchange API key of the Construct (set by the Exchange)",
         )
+        _logical_id(api_key, "ExchangeApiKey")
 
-        group = scheduler.CfnScheduleGroup(self, f"{logical}Schedules", name=group_name)
+        group = scheduler.CfnScheduleGroup(self, "Schedules", name=group_name)
         scheduler_role = iam.Role(
             self,
-            f"{logical}SchedulerRole",
+            "SchedulerRole",
             assumed_by=iam.ServicePrincipal(
                 "scheduler.amazonaws.com",
                 conditions={
@@ -401,141 +510,269 @@ class HostedConstructsStack(Stack):
                     "ArnEquals": {"aws:SourceArn": group.attr_arn},
                 },
             ),
-            description=f"EventBridge Scheduler invokes the ATP Construct {cid}",
+            description="EventBridge Scheduler invokes an ATP Construct",
         )
-        scheduler_role.add_to_policy(
-            iam.PolicyStatement(actions=["lambda:InvokeFunction"], resources=[function_arn])
-        )
-
-        function = lambda_.DockerImageFunction(
+        _logical_id(scheduler_role, "SchedulerRole")
+        scheduler_policy = iam.Policy(
             self,
-            f"{logical}Runtime",
-            function_name=name,
-            code=image,
-            role=role,
-            architecture=lambda_.Architecture.ARM_64,
-            memory_size=hosted.memory_size,
-            timeout=Duration.seconds(60),
-            log_group=logs.LogGroup(
-                self,
-                f"{logical}Logs",
-                log_group_name=f"/aws/lambda/{name}",
-                retention=logs.RetentionDays.THREE_MONTHS,
-                removal_policy=RemovalPolicy.DESTROY,
-            ),
-            environment={
-                "ATP_EXCHANGE_URL": config.exchange_url,
-                "ATP_CONSTRUCT_NAME": hosted.name,
-                "ATP_CONSTRUCT_URL": f"https://{config.hostname}/{cid}",
-                "ATP_PATH_PREFIX": f"/{cid}",
-                "ATP_API_KEY_SECRET": api_key_secret(cid),
-                "ATP_SECRET_PREFIX": secret_prefix(cid),
-                "ATP_TABLE": table.table_name,
-                "ATP_TABLE_PREFIX": f"{cid}#",
-                "ATP_BUCKET": proofs.bucket_name,
-                "ATP_KMS_KEY_ID": key.attr_arn,
-                "ATP_KID": KID,
-                "ATP_ROUTES": json.dumps(hosted.routes),
-                "ATP_SCHEDULER_ROLE_ARN": scheduler_role.role_arn,
-                "ATP_SCHEDULER_GROUP": group_name,
-                "ATP_PROOF_TTL_SECONDS": str(config.proof_ttl_seconds),
-                "ATP_CHALLENGE_PROBABILITY": str(hosted.challenge_probability),
-            },
+            "SchedulerPolicy",
+            roles=[scheduler_role],
+            statements=[
+                iam.PolicyStatement(actions=["lambda:InvokeFunction"], resources=[function_arn])
+            ],
+        )
+        _logical_id(scheduler_policy, "SchedulerPolicy")
+
+        log_group = logs.CfnLogGroup(
+            self,
+            "Logs",
+            log_group_name=Fn.sub("/aws/lambda/atp-${ConstructId}"),
+            retention_in_days=90,
         )
 
         # Least privilege: exactly the calls of atp.construct.aws, on this Construct's
-        # resources (and to its keys of the shared table).
-        role.add_to_policy(
+        # resources and on its keys of the shared table and bucket. No s3:ListBucket:
+        # whether a Proof exists is read from the table.
+        policy = iam.Policy(self, "RuntimePolicy", roles=[role])
+        _logical_id(policy, "RuntimePolicy")
+        policy.add_statements(
             iam.PolicyStatement(
                 actions=["dynamodb:GetItem", "dynamodb:PutItem"],
-                resources=[table.table_arn],
-                conditions={"ForAllValues:StringLike": {"dynamodb:LeadingKeys": [f"{cid}#*"]}},
-            )
-        )
-        role.add_to_policy(
+                resources=[Fn.sub(arn % ("dynamodb", "table/${StateTableName}"))],
+                conditions={
+                    "ForAllValues:StringLike": {
+                        "dynamodb:LeadingKeys": [Fn.sub("${ConstructId}#*")]
+                    }
+                },
+            ),
             iam.PolicyStatement(
                 actions=["s3:GetObject", "s3:PutObject", "s3:PutObjectRetention"],
-                resources=[proofs.arn_for_objects("proofs/*")],
-            )
-        )
-        role.add_to_policy(  # a missing Proof reads as NoSuchKey, not AccessDenied
-            iam.PolicyStatement(actions=["s3:ListBucket"], resources=[proofs.bucket_arn])
-        )
-        role.add_to_policy(
-            iam.PolicyStatement(actions=["kms:Sign", "kms:GetPublicKey"], resources=[key.attr_arn])
-        )
-        role.add_to_policy(
+                resources=[
+                    Fn.sub("arn:${AWS::Partition}:s3:::${ProofBucketName}/proofs/${ConstructId}/*")
+                ],
+            ),
+            iam.PolicyStatement(actions=["kms:Sign", "kms:GetPublicKey"], resources=[key.attr_arn]),
             iam.PolicyStatement(
                 actions=["secretsmanager:GetSecretValue"],
                 resources=[
                     api_key.secret_arn,
-                    self.format_arn(
-                        service="secretsmanager",
-                        resource="secret",
-                        resource_name=secret_prefix(cid) + "*",
-                        arn_format=cdk.ArnFormat.COLON_RESOURCE_NAME,
-                    ),
+                    Fn.sub(arn % ("secretsmanager", "secret:atp/construct/${ConstructId}/*")),
                 ],
-            )
-        )
-        role.add_to_policy(
+            ),
             iam.PolicyStatement(
                 actions=[
                     "scheduler:CreateSchedule",
                     "scheduler:UpdateSchedule",
                     "scheduler:DeleteSchedule",
                 ],
-                resources=[
-                    self.format_arn(
-                        service="scheduler",
-                        resource="schedule",
-                        resource_name=f"{group_name}/*",
-                    )
-                ],
-            )
-        )
-        role.add_to_policy(
+                resources=[Fn.sub(arn % ("scheduler", "schedule/atp-${ConstructId}/*"))],
+            ),
             iam.PolicyStatement(
                 actions=["iam:PassRole"],
                 resources=[scheduler_role.role_arn],
                 conditions={"StringEquals": {"iam:PassedToService": "scheduler.amazonaws.com"}},
+            ),
+        )
+
+        function = lambda_.CfnFunction(
+            self,
+            "Runtime",
+            function_name=function_name,
+            package_type="Image",
+            code=lambda_.CfnFunction.CodeProperty(image_uri=image.value_as_string),
+            architectures=["arm64"],
+            role=role.role_arn,
+            memory_size=memory.value_as_number,
+            timeout=60,
+            logging_config=lambda_.CfnFunction.LoggingConfigProperty(
+                log_group=log_group.ref, log_format="Text"
+            ),
+            environment=lambda_.CfnFunction.EnvironmentProperty(
+                variables={
+                    "ATP_EXCHANGE_URL": exchange.value_as_string,
+                    "ATP_CONSTRUCT_NAME": Fn.condition_if(
+                        has_name.logical_id, name.value_as_string, cid.value_as_string
+                    ).to_string(),
+                    "ATP_CONSTRUCT_URL": url,
+                    "ATP_PATH_PREFIX": Fn.sub("/${ConstructId}"),
+                    "ATP_API_KEY_SECRET": api_key_secret,
+                    "ATP_SECRET_PREFIX": Fn.sub("atp/construct/${ConstructId}/"),
+                    "ATP_TABLE": table_name.value_as_string,
+                    "ATP_TABLE_PREFIX": Fn.sub("${ConstructId}#"),
+                    "ATP_BUCKET": bucket_name.value_as_string,
+                    "ATP_PROOF_PREFIX": Fn.sub("proofs/${ConstructId}/"),
+                    "ATP_KMS_KEY_ID": key.attr_arn,
+                    "ATP_KID": KID,
+                    "ATP_ROUTES": routes.value_as_string,
+                    "ATP_SCHEDULER_ROLE_ARN": scheduler_role.role_arn,
+                    "ATP_SCHEDULER_GROUP": group_name,
+                    "ATP_PROOF_TTL_SECONDS": Fn.sub("${ProofTtlSeconds}"),
+                    "ATP_CHALLENGE_PROBABILITY": probability.value_as_string,
+                }
+            ),
+        )
+        # The function starts only once its role may write its logs, read its key and
+        # secrets, and reach its keys of the table and bucket.
+        function.node.add_dependency(log_group, policy)
+
+        # The Construct's REST API, served only through the organization's domain at
+        # the base path <ConstructId>. API Gateway leaves the base path in the event's
+        # path, so the function sees /<ConstructId>/… as the client sent it.
+        api = apigw.CfnRestApi(
+            self,
+            "Api",
+            name=function_name,
+            description=Fn.sub("ATP Construct ${ConstructId}"),
+            endpoint_configuration=apigw.CfnRestApi.EndpointConfigurationProperty(
+                types=["REGIONAL"]
+            ),
+            # Only the custom domain serves the API: its TLS is post-quantum.
+            disable_execute_api_endpoint=True,
+            security_policy=SECURITY_POLICY_NAME,
+            endpoint_access_mode="STRICT",
+            # Bodies reach the function as their exact bytes (base64), which a
+            # digest-bound signed request needs (§7.5).
+            binary_media_types=["*/*"],
+        )
+        integration = apigw.CfnMethod.IntegrationProperty(
+            type="AWS_PROXY",
+            integration_http_method="POST",
+            uri=Fn.sub(
+                "arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/"
+                "functions/${Function}/invocations",
+                {"Function": function.attr_arn},
+            ),
+        )
+        proxy = apigw.CfnResource(
+            self,
+            "ProxyResource",
+            rest_api_id=api.ref,
+            parent_id=api.attr_root_resource_id,
+            path_part="{proxy+}",
+        )
+        methods = [
+            apigw.CfnMethod(
+                self,
+                logical,
+                rest_api_id=api.ref,
+                resource_id=resource_id,
+                http_method="ANY",
+                authorization_type="NONE",  # every served call is a signed request (§7.5)
+                integration=integration,
+            )
+            for logical, resource_id in (
+                ("RootMethod", api.attr_root_resource_id),  # /<ConstructId>
+                ("ProxyMethod", proxy.ref),  # /<ConstructId>/…
+            )
+        ]
+        # A new deployment per release, so that an upgrade redeploys the stage.
+        deployment = apigw.CfnDeployment(
+            self,
+            "Deployment" + hashlib.sha256(version.encode()).hexdigest()[:10],
+            rest_api_id=api.ref,
+            description=f"atp-python {version}",
+        )
+        deployment.node.add_dependency(*methods)
+        stage = apigw.CfnStage(
+            self, "Stage", rest_api_id=api.ref, deployment_id=deployment.ref, stage_name=STAGE
+        )
+        mapping = apigw.CfnBasePathMapping(
+            self,
+            "Mapping",
+            domain_name=hostname.value_as_string,
+            base_path=cid.value_as_string,
+            rest_api_id=api.ref,
+            stage=STAGE,
+        )
+        mapping.node.add_dependency(stage)
+
+        lambda_.CfnPermission(
+            self,
+            "ApiInvokes",
+            action="lambda:InvokeFunction",
+            function_name=function.attr_arn,
+            principal="apigateway.amazonaws.com",
+            source_arn=Fn.sub(arn % ("execute-api", "${Api}/" + STAGE + "/*/*"), {"Api": api.ref}),
+        )
+        registrar_invokes = lambda_.CfnPermission(
+            self,
+            "RegistrarInvokes",
+            action="lambda:InvokeFunction",
+            function_name=function.attr_arn,
+            principal=registrar.value_as_string,
+        )
+        registrar_invokes.cfn_options.condition = has_registrar
+        # The default "" never reaches Principal: the condition omits the permission.
+        cdk.Validations.of(registrar_invokes).acknowledge(
+            cdk.Acknowledgment(
+                id="CloudFormation-Validate::W1030", reason="RegistrarArn is used only when set"
             )
         )
 
-        # /<id> and everything below it; the path reaches the function unchanged.
-        integration = apigw.LambdaIntegration(function, proxy=True, allow_test_invoke=False)
-        resource = api.root.add_resource(cid)
-        resource.add_method("ANY", integration)
-        resource.add_resource("{proxy+}").add_method("ANY", integration)
+        _output(self, "TemplateVersion", version, "atp-python release of this template")
+        _output(self, "ConstructId", cid.value_as_string, "The Construct id")
+        _output(self, "Url", url, "The registered url")
+        _output(self, "FunctionName", function.ref, "The function")
+        _output(self, "FunctionArn", function.attr_arn, "Invoke with the register event")
+        _output(self, "KeyArn", key.attr_arn, "ML-DSA-65 key (public key by kms:GetPublicKey)")
+        _output(self, "ApiKeySecretName", api_key_secret, "Exchange API key secret (set its value)")
+        _output(self, "ApiKeySecretArn", api_key.secret_arn, "Exchange API key secret ARN")
+        _output(self, "RuntimeRoleArn", role.role_arn, "The runtime role")
+        _output(self, "RestApiId", api.ref, "The Construct's REST API")
+        _output(self, "ScheduleGroupName", group.ref, "The Construct's schedule group")
 
-        if config.registrar_arn:  # the one-shot registration (HOSTED.md)
-            function.add_permission(
-                f"{logical}Registrar",
-                principal=iam.ArnPrincipal(config.registrar_arn),
-                action="lambda:InvokeFunction",
-            )
 
-        cdk.CfnOutput(
-            self,
-            f"{logical}Url",
-            value=f"https://{config.hostname}/{cid}",
-            description=f"Construct {cid}: registered url",
-        )
-        cdk.CfnOutput(
-            self,
-            f"{logical}FunctionArn",
-            value=function.function_arn,
-            description=f"Construct {cid}: function (invoke with the register event)",
-        )
-        cdk.CfnOutput(
-            self,
-            f"{logical}KeyArn",
-            value=key.attr_arn,
-            description=f"Construct {cid}: ML-DSA-65 key (public key by kms:GetPublicKey)",
-        )
-        cdk.CfnOutput(
-            self,
-            f"{logical}ApiKeySecret",
-            value=api_key_secret(cid),
-            description=f"Construct {cid}: Exchange API key secret (set its value)",
-        )
+# Markers of a template that needs CDK at deploy time: asset parameters, the bootstrap
+# stack (its version parameter and check rule, its staging bucket and repository),
+# and CDK metadata.
+_CDK_MARKERS = (
+    "AssetParameters",
+    "BootstrapVersion",
+    "CheckBootstrapVersion",
+    "cdk-hnb659fds",
+    "aws:asset:",
+    "aws:cdk:path",
+    "CDKMetadata",
+    "cdk-assets",
+    "container-assets",
+)
+
+
+def deployment_problems(template: dict[str, Any]) -> list[str]:
+    """What would make ``template`` need CDK, Docker, or a bootstrap stack to deploy."""
+    text = json.dumps(template)
+    problems = [f"references {m!r}" for m in _CDK_MARKERS if m in text]
+    for name, resource in template.get("Resources", {}).items():
+        kind = str(resource.get("Type", ""))
+        if kind == "AWS::CDK::Metadata":
+            problems.append(f"resource {name} is CDK metadata")
+        if kind.startswith("Custom::") or kind == "AWS::CloudFormation::CustomResource":
+            problems.append(f"resource {name} is a custom resource (a CDK-deployed handler)")
+        if kind == "AWS::Lambda::Function" and "ImageUri" not in json.dumps(
+            resource.get("Properties", {}).get("Code", {})
+        ):
+            problems.append(f"function {name} has no ImageUri")
+    for name, parameter in template.get("Parameters", {}).items():
+        if str(parameter.get("Type", "")).startswith("AWS::SSM::Parameter::Value"):
+            problems.append(f"parameter {name} reads SSM (a bootstrap stack)")
+    return problems
+
+
+def synthesize(version: str, image_uri: str | None, outdir: str) -> dict[str, dict[str, Any]]:
+    """
+    Synthesize both templates; returns ``{file name: template}``. Raises
+    ``ValueError`` if a template references a CDK asset or the bootstrap stack.
+    """
+    app = cdk.App(outdir=outdir, context=SYNTH_CONTEXT)
+    org = OrganizationStack(app, "AtpOrganization", version=version)
+    construct = ConstructStack(app, "AtpConstruct", version=version, image_uri=image_uri)
+    assembly = app.synth()
+    templates = {
+        ORG_TEMPLATE: assembly.get_stack_by_name(org.stack_name).template,
+        CONSTRUCT_TEMPLATE: assembly.get_stack_by_name(construct.stack_name).template,
+    }
+    for name, template in templates.items():
+        problems = deployment_problems(template)
+        if problems:
+            raise ValueError(f"{name}: {'; '.join(problems)}")
+    return templates
