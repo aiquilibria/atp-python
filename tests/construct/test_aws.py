@@ -4,6 +4,7 @@ tested with botocore's Stubber (exact request parameters) and with a botocore ho
 signs with a local ML-DSA-65 key (requests still validated against the KMS model)."""
 
 import asyncio
+import base64
 import json
 from datetime import UTC, datetime, timedelta
 
@@ -381,3 +382,146 @@ async def test_http_request_from_a_base64_function_url_event():
     }
     request = aws._http_request(event)
     assert request == HttpRequest("POST", "/x", {"a": "b"}, b"\x00\x01")
+
+
+# ---------------------------------------------------------------------------
+# Hosted: API Gateway REST API proxy events, the path prefix, registration
+# ---------------------------------------------------------------------------
+
+
+def hosted_env(**extra) -> dict[str, str]:
+    return env_for(
+        ATP_CONSTRUCT_URL="https://acme.aiquilibria.net/gateway",
+        ATP_PATH_PREFIX="/gateway",
+        ATP_TABLE_PREFIX="gateway#",
+        ATP_SCHEDULER_GROUP="default",
+        **extra,
+    )
+
+
+def rest_event(method: str, path: str, headers: dict[str, str], body: bytes) -> dict:
+    """An API Gateway REST API Lambda proxy event (payload 1.0) with ``*/*`` binary."""
+    return {
+        "resource": "/gateway/{proxy+}",
+        "path": path,
+        "httpMethod": method,
+        "headers": dict(headers),
+        "multiValueHeaders": {k: [v] for k, v in headers.items()},
+        "queryStringParameters": None,
+        "pathParameters": {"proxy": path.removeprefix("/gateway/")},
+        "requestContext": {
+            "resourcePath": "/gateway/{proxy+}",
+            "httpMethod": method,
+            "path": path,
+            "domainName": "acme.aiquilibria.net",
+            "stage": "live",
+        },
+        "body": base64.b64encode(body).decode(),
+        "isBase64Encoded": True,
+    }
+
+
+def test_dynamodb_key_prefix(aws_env):
+    kv = aws.DynamoKeyValueStore(TABLE, client=aws_env["dynamodb"], prefix="gateway#")
+    other = aws.DynamoKeyValueStore(TABLE, client=aws_env["dynamodb"], prefix="crm#")
+    kv.put("task:r", {"head": None}, expect=None)
+    assert other.get("task:r") is None
+    assert other.put("task:r", {"head": "x"}, expect=None) == 1
+    stored = aws_env["dynamodb"].get_item(TableName=TABLE, Key={"pk": {"S": "gateway#task:r"}})
+    assert json.loads(stored["Item"]["value"]["S"]) == {"head": None}
+
+
+def test_rest_api_request_mapping():
+    headers = {"Content-Type": "application/json", "ATP-Proofs": "b"}
+    event = rest_event("POST", "/gateway/crm/read", headers, b"\x00\xff{}")
+    event["multiValueHeaders"]["ATP-Proofs"] = ["a", "b"]  # sent on two lines
+    request = aws._http_request(event)
+    assert (request.method, request.path, request.body) == (
+        "POST",
+        "/gateway/crm/read",
+        b"\x00\xff{}",
+    )
+    assert request.header("atp-proofs") == "a,b"
+    assert aws._within("/gateway", "/gateway") and aws._within("/gateway/x", "/gateway/")
+    assert not aws._within("/gatewayx", "/gateway") and not aws._within("/", "/gateway")
+    assert aws._within("/anything", "")
+
+
+async def test_hosted_construct_serves_rest_api_events(
+    aws_env, router, exchange, services, agent, clock, monkeypatch
+):
+    monkeypatch.setattr(aws, "_app", None)
+    fake_kms = FakeKms()
+    app = await aws.app_from_env(
+        hosted_env(), clients=aws_clients(aws_env, fake_kms), function_arn=FUNCTION_ARN
+    )
+    construct = app.construct
+    assert exchange.systems[construct.system_id]["url"] == "https://acme.aiquilibria.net/gateway"
+
+    opened = await construct.open_task(
+        agent_target(agent),
+        {"q": "contacts"},
+        [Grant("/crm/contacts/read", [["==", ".region", "EU"]])],
+        deadline=datetime.now(UTC) + timedelta(minutes=10),
+    )
+    # The Task record lives under the Construct's prefix of the shared table.
+    item = aws_env["dynamodb"].get_item(
+        TableName=TABLE, Key={"pk": {"S": f"gateway#task:{opened.task_id}"}}
+    )
+    assert "Item" in item
+
+    headers, body = agent.signed_http(
+        construct.did, opened.delegations, "/crm/contacts/read", {"region": "EU"}, new_task_id()
+    )
+    event = rest_event("POST", "/gateway/crm/contacts/read", headers, body)
+    answer = await aws.handle_lambda_event(event, app, path_prefix="/gateway")
+    assert answer["statusCode"] == 200, answer
+    assert answer["isBase64Encoded"] is False
+    use = json.loads(answer["body"])["atp_metadata"]["responder_task_id"]
+    assert exchange.sketch(construct.system_id, use)["dependencies"][0]["task_id"] == opened.task_id
+
+    # Another Construct's path never reaches this one.
+    outside = rest_event("POST", "/crm-eu/x", headers, body)
+    refused = await aws.handle_lambda_event(outside, app, path_prefix="/gateway")
+    assert refused["statusCode"] == 404
+
+
+def test_register_event_and_first_invocation(aws_env, router, exchange, monkeypatch):
+    """The one-shot registration: the first invocation registers with a KMS key_proof."""
+    monkeypatch.setattr(aws, "_app", None)
+    monkeypatch.setattr(aws, "_registration", None)
+    fake_kms = FakeKms()
+    clients = aws_clients(aws_env, fake_kms)
+    for name, value in hosted_env().items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(aws.boto3, "client", lambda service, *a, **k: clients[service])
+
+    class Context:
+        invoked_function_arn = FUNCTION_ARN
+
+    answer = aws.lambda_handler({"atp_construct": "register"}, Context())
+    assert answer["registered"] is True
+    system = exchange.systems[answer["system_id"]]
+    assert system["type"] == "construct"
+    assert answer["url"] == "https://acme.aiquilibria.net/gateway"
+    assert answer["key"]["kid"] == "kms-1" and answer["key"]["alg"] == "ML-DSA-65"
+    raw = fake_kms.key.public_key().public_bytes_raw()
+    assert answer["key"]["public_key"] == base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+    assert [k["kid"] for k in system["keys"]] == ["kms-1"]
+    assert answer["did"] and answer["system_uri"].endswith(answer["system_id"])
+    # The key_proof was signed by KMS (spec §4.5).
+    assert [s["Message"][:14] for s in fake_kms.signs][:1] == [b"atp-key-proof|"]
+    # Again on a warm instance: the same registration, without registering anew.
+    signs = len(fake_kms.signs)
+    assert aws.lambda_handler({"atp_construct": "register"}, Context()) == answer
+    assert len(fake_kms.signs) == signs
+
+    # An API Gateway call under the prefix reaches the runtime; outside it, refused.
+    served = aws.lambda_handler(
+        rest_event("POST", "/gateway", {"content-type": "application/json"}, b"{}"), Context()
+    )
+    assert served["statusCode"] == 401  # unsigned (§7.5)
+    outside = aws.lambda_handler(
+        rest_event("POST", "/other/x", {"content-type": "application/json"}, b"{}"), Context()
+    )
+    assert outside["statusCode"] == 404

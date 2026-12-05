@@ -19,9 +19,11 @@ AWS backend of the Construct runtime (extra ``aws``: ``pip install atp-python[aw
                             completion
 =========================  ==========================================================
 
-``lambda_handler`` serves a Lambda function URL (payload format 2.0) and the
-scheduler's events with ``ConstructApp``; ``construct_from_env`` builds the
-Construct from the environment (see the deployment under ``deploy/aws``).
+``lambda_handler`` serves HTTP calls with ``ConstructApp`` (a Lambda function URL,
+payload format 2.0, or an API Gateway REST API Lambda proxy integration, payload
+format 1.0), the scheduler's events, and the one-shot ``register`` event;
+``construct_from_env`` builds the Construct from the environment (see the
+deployments under ``deploy/aws``: ``app.py`` and ``HOSTED.md``).
 """
 
 import asyncio
@@ -39,12 +41,14 @@ from botocore.exceptions import ClientError
 from cryptography.hazmat.primitives.serialization import load_der_public_key
 
 from atp.construct.app import ConstructApp
-from atp.construct.ports import ConditionFailedError, HttpRequest, Item
-from atp.construct.runtime import Construct, Settings, routes_from_config
+from atp.construct.ports import ConditionFailedError, HttpRequest, HttpResponse, Item
+from atp.construct.runtime import EVENT, Construct, Settings, routes_from_config
 from atp.core.client import ATPClient
 from atp.core.config import ATPConfig
 from atp.core.exceptions import ATPKeyError
-from atp.core.keys import ML_DSA_65, VerifyingKey, validate_kid
+from atp.core.hashing import canonical_timestamp
+from atp.core.keys import ML_DSA_65, VerifyingKey, registration_entry, validate_kid
+from atp.core.models import SystemRegistration
 
 KMS_KEY_SPEC = "ML_DSA_65"
 KMS_SIGNING_ALGORITHM = "ML_DSA_SHAKE_256"
@@ -66,16 +70,22 @@ class DynamoKeyValueStore:
     TTL attribute ``expires_at``. Items: ``pk``, ``value`` (JSON), ``version``,
     ``expires_at``. DynamoDB deletes expired items lazily, so reads and creates also
     treat an item whose ``expires_at`` has passed as absent.
+
+    ``prefix`` is prepended to every ``pk``: Constructs that share a table each keep
+    their items under a distinct prefix (``<construct-id>#`` in the hosted
+    deployment, where IAM confines each Construct to its prefix with
+    ``dynamodb:LeadingKeys``).
     """
 
-    def __init__(self, table: str, *, client: Any = None, clock: Any = time.time):
+    def __init__(self, table: str, *, client: Any = None, clock: Any = time.time, prefix: str = ""):
         self.table = table
         self.client = client or boto3.client("dynamodb")
         self._clock = clock
+        self.prefix = prefix
 
     def get(self, key: str) -> Item | None:
         response = self.client.get_item(
-            TableName=self.table, Key={"pk": {"S": key}}, ConsistentRead=True
+            TableName=self.table, Key={"pk": {"S": self.prefix + key}}, ConsistentRead=True
         )
         item = response.get("Item")
         if item is None:
@@ -94,7 +104,7 @@ class DynamoKeyValueStore:
     ) -> int:
         version = 1 if expect is None else expect + 1
         item: dict[str, Any] = {
-            "pk": {"S": key},
+            "pk": {"S": self.prefix + key},
             "value": {"S": json.dumps(value, separators=(",", ":"), sort_keys=True)},
             "version": {"N": str(version)},
         }
@@ -344,6 +354,7 @@ def construct_from_env(
     ``ATP_API_KEY_SECRET``          Secrets Manager id of the Exchange API key (or
                                     ``ATP_API_KEY``)
     ``ATP_TABLE``, ``ATP_BUCKET``   the DynamoDB table and the Object Lock bucket
+    ``ATP_TABLE_PREFIX``            prefix of this Construct's keys in a shared table
     ``ATP_KMS_KEY_ID``, ``ATP_KID``  the ML-DSA-65 key and its registered ``kid``
     ``ATP_ROUTES``                  JSON list of routes (``routes_from_config``)
     ``ATP_SECRET_PREFIX``           prefix of the credentials of proxied services
@@ -399,7 +410,9 @@ def construct_from_env(
     return Construct(
         client=atp_client,
         signer=signer,
-        kv=DynamoKeyValueStore(env["ATP_TABLE"], client=client("dynamodb")),
+        kv=DynamoKeyValueStore(
+            env["ATP_TABLE"], client=client("dynamodb"), prefix=env.get("ATP_TABLE_PREFIX", "")
+        ),
         objects=S3ObjectStore(env["ATP_BUCKET"], client=client("s3")),
         secrets=secrets,
         scheduler=scheduler,
@@ -423,6 +436,9 @@ def _function_url(env: Mapping[str, str], clients: Mapping[str, Any]) -> str | N
 
 
 _app: ConstructApp | None = None
+_registration: SystemRegistration | None = None
+
+REGISTER_EVENT = "register"  # {"atp_construct": "register"}: the one-shot registration
 
 
 async def app_from_env(
@@ -431,35 +447,107 @@ async def app_from_env(
     clients: Mapping[str, Any] | None = None,
     function_arn: str | None = None,
 ) -> ConstructApp:
-    """The Lambda's ``ConstructApp``, built and registered once per instance."""
-    global _app
+    """
+    The Lambda's ``ConstructApp``, built and registered once per instance: the
+    registration (idempotent at the Exchange) carries the KMS key in ``keys`` and a
+    ``key_proof`` signed by KMS (spec §4.5).
+    """
+    global _app, _registration
     if _app is None:
         env = os.environ if env is None else env
         construct = construct_from_env(env, clients=clients, function_arn=function_arn)
-        await construct.start(
+        _registration = await construct.start(
             env.get("ATP_CONSTRUCT_NAME", "construct"), url=_function_url(env, clients or {})
         )
         _app = ConstructApp(construct)
     return _app
 
 
+def registration_result(app: ConstructApp) -> dict[str, Any]:
+    """
+    The answer to the one-shot ``register`` event: the Exchange's registration of
+    this Construct and the key it registered (no private material).
+    """
+    if _registration is None:
+        raise RuntimeError("The Construct is not registered")
+    return {
+        "registered": True,
+        "system_id": _registration.system_id,
+        "system_uri": _registration.system_uri,
+        "did": _registration.did,
+        "registered_at": canonical_timestamp(_registration.registered_at),
+        "url": _registration.url,
+        "url_verified": _registration.url_verified,
+        "proof_ttl_seconds": _registration.proof_ttl_seconds,
+        "key": registration_entry(app.construct.signer),
+    }
+
+
+def _header_values(event: dict[str, Any]) -> dict[str, str]:
+    """
+    The request headers. API Gateway's payload 1.0 keeps only the last value of a
+    repeated header in ``headers`` and every value in ``multiValueHeaders``; repeated
+    values are joined with commas (RFC 9110 §5.3), so ``ATP-Proofs`` sent on several
+    lines reads as one list.
+    """
+    headers = {str(k): str(v) for k, v in (event.get("headers") or {}).items()}
+    for name, values in (event.get("multiValueHeaders") or {}).items():
+        if isinstance(values, list) and values:
+            headers[str(name)] = ",".join(str(v) for v in values)
+    return headers
+
+
 def _http_request(event: dict[str, Any]) -> HttpRequest:
     body = event.get("body") or ""
     raw = base64.b64decode(body) if event.get("isBase64Encoded") else body.encode("utf-8")
-    method = event.get("requestContext", {}).get("http", {}).get("method", "POST")
-    return HttpRequest(method, event.get("rawPath", "/"), dict(event.get("headers") or {}), raw)
+    if "httpMethod" in event:  # API Gateway REST API, Lambda proxy integration (1.0)
+        method, path = str(event["httpMethod"]), str(event.get("path") or "/")
+    else:  # a Lambda function URL (2.0)
+        method = event.get("requestContext", {}).get("http", {}).get("method", "POST")
+        path = str(event.get("rawPath", "/"))
+    return HttpRequest(method, path, _header_values(event), raw)
 
 
-async def handle_lambda_event(event: dict[str, Any], app: ConstructApp) -> dict[str, Any]:
-    """Answer a function URL request (payload 2.0), or handle a scheduled event."""
-    if "requestContext" in event and "http" in event["requestContext"]:
-        response = await app.handle(_http_request(event))
+def _is_http(event: dict[str, Any]) -> bool:
+    context = event.get("requestContext")
+    if not isinstance(context, dict):
+        return False
+    return "http" in context or "httpMethod" in event
+
+
+def _within(path: str, prefix: str) -> bool:
+    """True when ``path`` is ``prefix`` or below it (``/a`` covers ``/a/b``, not ``/ab``)."""
+    prefix = prefix.rstrip("/")
+    return not prefix or path == prefix or path.startswith(prefix + "/")
+
+
+async def handle_lambda_event(
+    event: dict[str, Any], app: ConstructApp, *, path_prefix: str | None = None
+) -> dict[str, Any]:
+    """
+    Answer an HTTP call (function URL or API Gateway proxy), handle a scheduled
+    event, or answer the one-shot ``register`` event.
+
+    ``path_prefix`` (default: ``ATP_PATH_PREFIX``): the path under which this
+    Construct is served, ``/<construct-id>`` when Constructs share a hostname; a
+    call outside it is answered 404. The path is passed on unchanged, as the
+    caller sent it.
+    """
+    if _is_http(event):
+        request = _http_request(event)
+        prefix = os.environ.get("ATP_PATH_PREFIX", "") if path_prefix is None else path_prefix
+        if not _within(request.path, prefix):
+            response = HttpResponse(404, b'{"error":{"code":-32600,"message":"Not found"}}')
+        else:
+            response = await app.handle(request)
         return {
             "statusCode": response.status,
             "headers": response.headers,
             "body": response.body.decode("utf-8"),
             "isBase64Encoded": False,
         }
+    if event.get(EVENT) == REGISTER_EVENT:
+        return registration_result(app)
     return await app.handle_event(event)
 
 
@@ -484,4 +572,5 @@ __all__ = [
     "external_mu",
     "handle_lambda_event",
     "lambda_handler",
+    "registration_result",
 ]
