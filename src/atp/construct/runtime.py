@@ -102,6 +102,7 @@ from atp.core.signed_requests import (
     delegate,
     verify_chain,
 )
+from atp.core.transport import transport_security_error
 from atp.core.ucan import (
     Delegation,
     UCANError,
@@ -623,8 +624,9 @@ class Construct:
         try:
             response = await self.invoke_agent(opened)
         except (httpx.HTTPError, ValueError, ATPError) as e:
+            reason = transport_security_error(e, opened.agent.url) or e
             return await self.close_task(
-                opened.task_id, None, error={"code": "agent_unavailable", "message": str(e)}
+                opened.task_id, None, error={"code": "agent_unavailable", "message": str(reason)}
             )
         return await self.close_task(opened.task_id, response)
 
@@ -706,8 +708,9 @@ class Construct:
         try:
             forwarded = await route.forward.forward(context)
         except (httpx.HTTPError, ATPError, KeyError, ValueError) as e:
-            logger.warning(f"Forwarding {invocation.cmd} for use {use_id} failed: {e}")
-            forwarded = Forwarded(None, "error", {"code": "forward_failed", "message": str(e)})
+            reason = transport_security_error(e) or e
+            logger.warning(f"Forwarding {invocation.cmd} for use {use_id} failed: {reason}")
+            forwarded = Forwarded(None, "error", {"code": "forward_failed", "message": str(reason)})
 
         recorded_invocation = {
             "method": "query",
@@ -914,7 +917,9 @@ class Construct:
             async with self.http(url, 30.0) as http:
                 response = await http.get(url)
         except httpx.HTTPError as e:
-            raise ATPError(f"could not reach {url}: {e}") from e
+            raise (
+                transport_security_error(e, url) or ATPError(f"could not reach {url}: {e}")
+            ) from e
         if response.status_code == 404:
             return None
         if response.status_code in (401, 403):

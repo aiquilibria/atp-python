@@ -63,10 +63,22 @@ from atp.core.signed_requests import (
     challenge_invocation,
     with_jsonrpc_params,
 )
-from atp.core.transport import is_loopback, pq_ssl_context
+from atp.core.transport import is_loopback, pq_ssl_context, transport_security_error
 from atp.core.verification import check_proof_hashes, compare_with_sketch, verify_outcome
 
 logger = logging.getLogger(__name__)
+
+
+def _network_error(message: str, error: httpx.RequestError) -> ATPError:
+    """
+    The error to raise for a failed request: a ``TransportSecurityError`` when the
+    server refused the TLS handshake with a §7.7 alert, else ``ATPNetworkError``.
+    """
+    try:
+        url: str | None = str(error.request.url)
+    except RuntimeError:  # no request attached
+        url = None
+    return transport_security_error(error, url) or ATPNetworkError(message)
 
 
 class ATPClient:
@@ -415,7 +427,7 @@ class ATPClient:
             return registration
 
         except httpx.RequestError as e:
-            raise ATPNetworkError(f"Network error during registration: {e}")
+            raise _network_error(f"Network error during registration: {e}", e) from e
         except (KeyError, ValueError) as e:
             raise ATPRegistrationError(f"Invalid response from backend: {e}")
 
@@ -553,7 +565,7 @@ class ATPClient:
             return commit
 
         except httpx.RequestError as e:
-            raise ATPNetworkError(f"Network error during commit: {e}")
+            raise _network_error(f"Network error during commit: {e}", e) from e
         except (KeyError, ValueError) as e:
             raise ATPCommitError(f"Invalid response from backend: {e}")
 
@@ -601,7 +613,7 @@ class ATPClient:
             return Commit.from_api_response(data)
 
         except httpx.RequestError as e:
-            raise ATPNetworkError(f"Network error during commit query: {e}")
+            raise _network_error(f"Network error during commit query: {e}", e) from e
         except (KeyError, ValueError) as e:
             raise ATPQueryError(f"Invalid response from backend: {e}")
 
@@ -659,7 +671,7 @@ class ATPClient:
             return [Commit.from_api_response(item) for item in data]
 
         except httpx.RequestError as e:
-            raise ATPNetworkError(f"Network error during commit query: {e}")
+            raise _network_error(f"Network error during commit query: {e}", e) from e
         except (KeyError, ValueError) as e:
             raise ATPQueryError(f"Invalid response from backend: {e}")
 
@@ -715,7 +727,7 @@ class ATPClient:
             return Commit.from_api_response(data)
 
         except httpx.RequestError as e:
-            raise ATPNetworkError(f"Network error during commit query: {e}")
+            raise _network_error(f"Network error during commit query: {e}", e) from e
         except (KeyError, ValueError) as e:
             raise ATPQueryError(f"Invalid response from backend: {e}")
 
@@ -760,7 +772,7 @@ class ATPClient:
             return System.from_api_response(data)
 
         except httpx.RequestError as e:
-            raise ATPNetworkError(f"Network error during system query: {e}")
+            raise _network_error(f"Network error during system query: {e}", e) from e
         except (KeyError, ValueError) as e:
             raise ATPQueryError(f"Invalid response from backend: {e}")
 
@@ -1072,7 +1084,7 @@ class ATPClient:
                 return proof, verified, message
 
         except httpx.RequestError as e:
-            raise ATPNetworkError(f"Network error during challenge: {e}")
+            raise _network_error(f"Network error during challenge: {e}", e) from e
         except ATPQueryError:
             # Re-raise our custom exceptions
             raise
@@ -1241,7 +1253,7 @@ class ATPClient:
             )
 
         except httpx.RequestError as e:
-            raise ATPNetworkError(f"Network error reporting assessment: {e}")
+            raise _network_error(f"Network error reporting assessment: {e}", e) from e
 
     async def verify_assessment(self, record: AssessmentRecord) -> bool:
         """
@@ -1308,7 +1320,7 @@ class ATPClient:
             return AssessmentsResponse.from_api_response(data)
 
         except httpx.RequestError as e:
-            raise ATPNetworkError(f"Network error querying assessments: {e}")
+            raise _network_error(f"Network error querying assessments: {e}", e) from e
         except (KeyError, ValueError) as e:
             raise ATPQueryError(f"Invalid response from backend: {e}")
 
@@ -1396,7 +1408,7 @@ class ATPClient:
             ) as public:
                 response = await public.get(url)
         except httpx.RequestError as e:
-            raise ATPNetworkError(f"Network error querying {url}: {e}")
+            raise _network_error(f"Network error querying {url}: {e}", e) from e
         if response.status_code == 404:
             raise ATPNotFoundError(f"{system_uri} not found")
         if response.status_code != 200:
@@ -1423,7 +1435,7 @@ class ATPClient:
             ) as public:
                 response = await public.get(url)
         except httpx.RequestError as e:
-            raise ATPNetworkError(f"Network error querying {url}: {e}")
+            raise _network_error(f"Network error querying {url}: {e}", e) from e
         if response.status_code == 404:
             raise ATPNotFoundError(f"{system_uri} not found")
         if response.status_code != 200:
@@ -1505,7 +1517,7 @@ class ATPClient:
         try:
             response = await client.post(f"/api/v1/systems/{system_id}/keys", json=payload)
         except httpx.RequestError as e:
-            raise ATPNetworkError(f"Network error changing keys: {e}")
+            raise _network_error(f"Network error changing keys: {e}", e) from e
         if response.status_code == 401:
             raise ATPAuthError("Invalid API key")
         if response.status_code not in (200, 201):
@@ -1556,7 +1568,7 @@ class ATPClient:
         try:
             response = await client.get(path)
         except httpx.RequestError as e:
-            raise ATPNetworkError(f"Network error querying {path}: {e}")
+            raise _network_error(f"Network error querying {path}: {e}", e) from e
         if response.status_code == 401:
             raise ATPAuthError("Invalid API key")
         if response.status_code == 404:
@@ -1598,7 +1610,7 @@ class ATPClient:
             return parse_key_list(response.json())
 
         except httpx.RequestError as e:
-            raise ATPNetworkError(f"Network error fetching exchange keys: {e}")
+            raise _network_error(f"Network error fetching exchange keys: {e}", e) from e
         except ValueError as e:
             raise ATPQueryError(f"Invalid exchange keys from backend: {e}")
 

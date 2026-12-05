@@ -36,6 +36,7 @@ from atp.core.proof import (
 )
 from atp.core.signed_requests import SignedEnvelopes, invoke
 from atp.core.storage import ProofStore
+from atp.core.transport import transport_security_error
 from atp.core.ucan import Delegation
 from atp.core.verification import check_proof_hashes, compare_with_sketch
 
@@ -455,7 +456,8 @@ async def challenge_and_verify(
 
             stored_proof = data["result"]
     except Exception as e:
-        return {}, False, f"Challenge request failed: {e}"
+        reason = transport_security_error(e, agent_url) or e
+        return {}, False, f"Challenge request failed: {reason}"
 
     # The result is the full Proof of spec §5.1, verified exactly as received.
     try:

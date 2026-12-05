@@ -37,6 +37,13 @@ Note on enforcement:
 Deployments that configure TLS another way (for example an OpenSSL configuration
 file with ``Groups = X25519MLKEM768``) pass that context as
 ``ATPConfig(tls_context=...)``.
+
+Refusals by the server (§7.7): an ATP server or relay refuses a handshake without
+ML-KEM key exchange with the TLS alert ``insufficient_security`` (71), and a hostname
+it does not serve with ``unrecognized_name`` (112). ``transport_security_error``
+recognizes either alert in a failed connection and the SDK raises it as a
+``TransportSecurityError`` that says which it was, rather than a generic network
+error.
 """
 
 import functools
@@ -62,7 +69,82 @@ _KEY_SHARE_EXT = 51
 
 
 class TransportSecurityError(ATPError):
-    """Post-quantum TLS 1.3 (spec §7.7) cannot be configured with this Python and OpenSSL."""
+    """
+    Post-quantum TLS 1.3 (spec §7.7) cannot be configured with this Python and
+    OpenSSL, or the server refused the handshake with a §7.7 alert (``alert`` is then
+    ``"insufficient_security"`` or ``"unrecognized_name"``).
+    """
+
+    def __init__(self, message: str, *, alert: str | None = None):
+        super().__init__(message)
+        self.alert = alert
+
+
+# TLS alerts by which ATP servers and relays refuse a handshake (§7.7): the alert, its
+# OpenSSL reason (``ssl.SSLError.reason``), and what it means for the client.
+TLS_ALERTS = {
+    "TLSV1_ALERT_INSUFFICIENT_SECURITY": (
+        "insufficient_security",
+        71,
+        "the server requires ML-KEM key exchange (X25519MLKEM768), which this client did not offer",
+    ),
+    "TLSV1_UNRECOGNIZED_NAME": (
+        "unrecognized_name",
+        112,
+        "the server does not serve this hostname",
+    ),
+}
+
+
+def _causes(error: BaseException) -> Iterable[BaseException]:
+    """``error`` and the exceptions it was raised from or during, without cycles."""
+    seen: set[int] = set()
+    pending: list[BaseException] = [error]
+    while pending:
+        current = pending.pop(0)
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        yield current
+        pending.extend(e for e in (current.__cause__, current.__context__) if e is not None)
+        pending.extend(a for a in current.args if isinstance(a, BaseException))
+
+
+def tls_alert(error: BaseException) -> str | None:
+    """
+    The OpenSSL reason of a §7.7 refusal in ``error`` or its causes
+    (``TLSV1_ALERT_INSUFFICIENT_SECURITY`` or ``TLSV1_UNRECOGNIZED_NAME``), or
+    ``None``. Recognizes ``ssl.SSLError`` and, for wrappers that keep only its
+    text (as some HTTP libraries do), its message.
+    """
+    for cause in _causes(error):
+        reason = getattr(cause, "reason", None) if isinstance(cause, ssl.SSLError) else None
+        if reason in TLS_ALERTS:
+            return str(reason)
+        text = str(cause).upper().replace(" ", "_")
+        for name in TLS_ALERTS:
+            if name in text:
+                return name
+    return None
+
+
+def transport_security_error(
+    error: BaseException, url: str | None = None
+) -> TransportSecurityError | None:
+    """
+    A ``TransportSecurityError`` for a connection the server refused with a §7.7
+    alert (``insufficient_security`` or ``unrecognized_name``), else ``None``.
+    """
+    reason = tls_alert(error)
+    if reason is None:
+        return None
+    alert, code, meaning = TLS_ALERTS[reason]
+    host = urlsplit(url).hostname if url else None
+    where = f" ({host})" if host else ""
+    return TransportSecurityError(
+        f"TLS handshake refused{where}: {meaning} (TLS alert {alert}, {code}; spec §7.7)",
+        alert=alert,
+    )
 
 
 def _client_hello(context: ssl.SSLContext) -> bytes:
@@ -222,6 +304,7 @@ def is_loopback(url: str) -> bool:
 
 
 __all__ = [
+    "TLS_ALERTS",
     "DEFAULT_GROUPS",
     "PERMITTED_GROUPS",
     "GROUP_CODES",
@@ -233,4 +316,6 @@ __all__ = [
     "parse_client_hello_groups",
     "pq_ssl_context",
     "pq_tls_support",
+    "tls_alert",
+    "transport_security_error",
 ]
