@@ -99,6 +99,11 @@ KEY_ADMIN_ACTIONS = [
 ]
 
 
+# IAM path of Construct runtime roles; the Exchange's guardrail SCP matches
+# arn:aws:iam::*:role/atp-construct-runtime/* (aqlbr HOSTED_RUNTIME_ROLE_PATTERN).
+RUNTIME_ROLE_PATH = "/atp-construct-runtime/"
+
+
 @dataclass(frozen=True)
 class HostedConstruct:
     """One Construct of the organization."""
@@ -311,6 +316,8 @@ class HostedConstructsStack(Stack):
             f"{logical}Role",
             assumed_by=iam.ServicePrincipal("lambda.amazonaws.com"),
             description=f"Runtime of the ATP Construct {cid}",
+            # The organization's guardrail SCP lets only roles under this path sign with KMS.
+            path=RUNTIME_ROLE_PATH,
             managed_policies=[
                 iam.ManagedPolicy.from_aws_managed_policy_name(
                     "service-role/AWSLambdaBasicExecutionRole"

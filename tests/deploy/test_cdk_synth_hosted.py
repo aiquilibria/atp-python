@@ -354,3 +354,12 @@ def test_app_synthesizes_the_self_deploy_stack_without_hosted_context() -> None:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     assert hasattr(module, "ConstructStack")
+
+
+@pytest.mark.parametrize("prefix", ["Gateway", "CrmEu"])
+def test_runtime_role_is_under_the_guardrail_path(template: Any, prefix: str) -> None:
+    # The Exchange's guardrail SCP lets only arn:aws:iam::*:role/atp-construct-runtime/* sign.
+    role = _resources(template, "AWS::IAM::Role")[
+        _logical(template, "AWS::IAM::Role", f"{prefix}Role")
+    ]
+    assert role["Path"] == "/atp-construct-runtime/"
