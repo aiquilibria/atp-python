@@ -121,7 +121,8 @@ def test_function_policy_is_least_privilege(template: Any) -> None:
     assert objects["Resource"] == {
         "Fn::Join": ["", [{"Fn::GetAtt": [bucket_id, "Arn"]}, "/proofs/*"]]
     }
-    assert _statement(statements, "s3:ListBucket")["Resource"] == {"Fn::GetAtt": [bucket_id, "Arn"]}
+    # Proof existence and expiry are read from DynamoDB (ObjectProofStore's index).
+    assert not any("s3:ListBucket" in json.dumps(s["Action"]) for s in statements)
 
     secrets = _statement(statements, "secretsmanager:GetSecretValue")
     assert json.dumps(secrets["Resource"]).endswith(':secret:atp/construct/*"]]}')
@@ -142,7 +143,6 @@ def test_function_policy_is_least_privilege(template: Any) -> None:
         "s3:GetObject",
         "s3:PutObject",
         "s3:PutObjectRetention",
-        "s3:ListBucket",
         "kms:Sign",
         "kms:GetPublicKey",
         "secretsmanager:GetSecretValue",

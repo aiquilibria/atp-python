@@ -7,7 +7,7 @@ AWS backend of the Construct runtime (extra ``aws``: ``pip install atp-python[aw
                             and ``expires_at`` as the table's TTL attribute
 ``S3ObjectStore``           S3 with Object Lock: ``PutObject`` with
                             ``If-None-Match: *`` and a retention date per object
-                            (``COMPLIANCE`` by default)
+                            (``COMPLIANCE`` by default); needs no ``ListBucket``
 ``SecretsManagerSecrets``   AWS Secrets Manager: ``GetSecretValue``
 ``KmsSigner``               AWS KMS with a ``ML_DSA_65`` key (``SIGN_VERIFY``): ``Sign``
                             with ``ML_DSA_SHAKE_256``; messages up to 4096 bytes are
@@ -43,6 +43,7 @@ from cryptography.hazmat.primitives.serialization import load_der_public_key
 from atp.construct.app import ConstructApp
 from atp.construct.ports import ConditionFailedError, HttpRequest, HttpResponse, Item
 from atp.construct.runtime import EVENT, Construct, Settings, routes_from_config
+from atp.construct.stores import PROOF_PREFIX
 from atp.core.client import ATPClient
 from atp.core.config import ATPConfig
 from atp.core.exceptions import ATPKeyError
@@ -140,6 +141,12 @@ class S3ObjectStore:
     An ``ObjectStore`` in an S3 bucket created with Object Lock. Each object is
     written once (``If-None-Match: *``) with a retention date; in ``COMPLIANCE``
     mode no user, including the account root, can delete or overwrite it before.
+
+    The store needs ``s3:GetObject``, ``s3:PutObject``, and
+    ``s3:PutObjectRetention`` on its keys only. Without ``s3:ListBucket`` S3
+    answers a missing key with ``AccessDenied``, which ``get`` raises rather than
+    reading as absent: the runtime asks only for Proofs its index holds
+    (``ObjectProofStore``). ``NoSuchKey`` (granted ``ListBucket``) reads as absent.
     """
 
     def __init__(
@@ -355,6 +362,9 @@ def construct_from_env(
                                     ``ATP_API_KEY``)
     ``ATP_TABLE``, ``ATP_BUCKET``   the DynamoDB table and the Object Lock bucket
     ``ATP_TABLE_PREFIX``            prefix of this Construct's keys in a shared table
+    ``ATP_PROOF_PREFIX``            prefix of its Proofs in the bucket (default
+                                    ``proofs/``; ``proofs/<construct-id>/`` in a
+                                    shared bucket)
     ``ATP_KMS_KEY_ID``, ``ATP_KID``  the ML-DSA-65 key and its registered ``kid``
     ``ATP_ROUTES``                  JSON list of routes (``routes_from_config``)
     ``ATP_SECRET_PREFIX``           prefix of the credentials of proxied services
@@ -418,6 +428,7 @@ def construct_from_env(
         scheduler=scheduler,
         routes=routes_from_config(json.loads(env.get("ATP_ROUTES", "[]"))),
         settings=settings,
+        proof_prefix=env.get("ATP_PROOF_PREFIX", PROOF_PREFIX),
     )
 
 

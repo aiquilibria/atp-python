@@ -27,7 +27,14 @@ from atp.construct import (  # noqa: E402
     aws,  # noqa: E402
 )
 from atp.construct.ports import ConditionFailedError  # noqa: E402
-from atp.core.proof import new_task_id  # noqa: E402
+from atp.construct.stores import ObjectProofStore  # noqa: E402
+from atp.core.exceptions import ATPProofExpiredError, ATPStorageError  # noqa: E402
+from atp.core.proof import (  # noqa: E402
+    build_invocation,
+    build_outcome,
+    build_proof,
+    new_task_id,
+)
 
 from ._world import Participant  # noqa: E402
 from .conftest import CRM_TOKEN, agent_target  # noqa: E402
@@ -157,6 +164,62 @@ def test_s3_object_lock_store(aws_env):
     assert head["ObjectLockRetainUntilDate"] >= until.replace(microsecond=0)
     with pytest.raises(s3.exceptions.ClientError):
         s3.delete_object(Bucket=BUCKET, Key="proofs/a.json", VersionId=head["VersionId"])
+
+
+def test_s3_get_without_list_bucket_raises_access_denied():
+    """Without s3:ListBucket a missing key answers AccessDenied: never read as absent."""
+    s3 = boto3.client("s3", region_name=REGION, aws_access_key_id="a", aws_secret_access_key="b")
+    store = aws.S3ObjectStore(BUCKET, client=s3)
+    with Stubber(s3) as stub:
+        stub.add_client_error("get_object", "AccessDenied", http_status_code=403)
+        with pytest.raises(s3.exceptions.ClientError):
+            store.get("proofs/gateway/missing")
+        stub.add_client_error("get_object", "NoSuchKey", http_status_code=404)
+        assert store.get("proofs/gateway/missing") is None
+
+
+async def test_proof_existence_and_expiry_come_from_the_index(aws_env):
+    """A shared bucket, prefix proofs/<construct-id>/: S3 holds the content, DynamoDB
+    answers whether a Proof exists and whether it expired, so S3 is never asked for a
+    missing key (which, without ListBucket, would read AccessDenied)."""
+    clock = Clock(datetime.now(UTC).timestamp())
+    s3 = aws_env["s3"]
+    gets: list[str] = []
+    s3.meta.events.register(
+        "before-parameter-build.s3.GetObject", lambda params, **kw: gets.append(params["Key"])
+    )
+    kv = aws.DynamoKeyValueStore(TABLE, client=aws_env["dynamodb"], clock=clock, prefix="gw#")
+    store = ObjectProofStore(
+        aws.S3ObjectStore(BUCKET, client=s3), kv, prefix="proofs/gw/", clock=clock
+    )
+    proof = build_proof(
+        system_uri="https://exchange.test/systems/c0ffee",
+        task_id=new_task_id(),
+        invocation=build_invocation("q"),
+        outcome=build_outcome("r"),
+        ttl_seconds=3600,
+        system_type="construct",
+    )
+    await store.save(proof)
+    head = s3.head_object(Bucket=BUCKET, Key=f"proofs/gw/{proof.task_id}")
+    assert head["ObjectLockMode"] == "COMPLIANCE"
+    item = aws_env["dynamodb"].get_item(
+        TableName=TABLE, Key={"pk": {"S": f"gw#proof:{proof.task_id}"}}
+    )["Item"]
+    assert int(item["expires_at"]["N"]) > proof.expires_at.timestamp() + 86400  # tombstone
+    assert await store.get_record(proof.task_id) == json.loads(proof.model_dump_json())
+    assert gets == [f"proofs/gw/{proof.task_id}"]
+
+    assert await store.get_record(new_task_id()) is None
+    assert len(gets) == 1  # the index answered; S3 was not asked
+    with pytest.raises(ATPStorageError):
+        await store.save(proof)
+
+    clock.now += 3601
+    with pytest.raises(ATPProofExpiredError):
+        await store.get_record(proof.task_id)
+    assert await store.expired_at(proof.task_id) == proof.expires_at
+    assert len(gets) == 1
 
 
 def test_secrets_manager(aws_env):
@@ -319,7 +382,7 @@ async def test_construct_serves_and_commits_on_aws(
     # Committed with a system signature made by KMS (the fake Exchange verified it).
     assert exchange.sketch(construct.system_id, use)["dependencies"][0]["task_id"] == opened.task_id
     assert services.crm_calls[-1].headers["authorization"] == f"Bearer {CRM_TOKEN}"
-    stored = aws_env["s3"].head_object(Bucket=BUCKET, Key=f"proofs/{use}.json")
+    stored = aws_env["s3"].head_object(Bucket=BUCKET, Key=f"proofs/{use}")
     assert stored["ObjectLockMode"] == "COMPLIANCE"
     assert {s["MessageType"] for s in fake_kms.signs} >= {"RAW"}
     assert construct.kv.get(f"task:{opened.task_id}").value["head"] == use
@@ -394,6 +457,7 @@ def hosted_env(**extra) -> dict[str, str]:
         ATP_CONSTRUCT_URL="https://acme.aiquilibria.net/gateway",
         ATP_PATH_PREFIX="/gateway",
         ATP_TABLE_PREFIX="gateway#",
+        ATP_PROOF_PREFIX="proofs/gateway/",
         ATP_SCHEDULER_GROUP="default",
         **extra,
     )

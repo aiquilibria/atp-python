@@ -57,7 +57,7 @@ from atp.construct.ports import (
     Scheduler,
     SecretStore,
 )
-from atp.construct.stores import KVReplayCache, ObjectProofStore
+from atp.construct.stores import PROOF_PREFIX, KVReplayCache, ObjectProofStore
 from atp.core.client import ATPClient
 from atp.core.dagcbor import DagCborError
 from atp.core.exceptions import ATPChallengeError, ATPCommitError, ATPError, ATPNotFoundError
@@ -360,7 +360,8 @@ class Construct:
         client: An ``ATPClient`` for the Exchange; its signing key is ``signer``.
         signer: The registered ML-DSA-65 key (a ``SigningKey`` or a key service).
         kv: Key-value store with conditional writes.
-        objects: Object store with retention, for Proofs.
+        objects: Object store with retention, for Proofs (their content; whether a
+            Proof exists and when it expires is recorded in ``kv``).
         secrets: Credentials for proxied services.
         scheduler: Optional; without one, pending commits are retried by a task on
             the running event loop and an overdue ``R`` is refused at use but not
@@ -370,6 +371,8 @@ class Construct:
         recognized_exchanges: Further Exchanges whose systems may call.
         clock: Wall clock in seconds (for tests).
         rng: Random source of the challenge coin (for tests).
+        proof_prefix: Object key prefix of the Proofs (``proofs/<construct-id>/``
+            when the Constructs of an organization share a bucket).
     """
 
     def __init__(
@@ -386,6 +389,7 @@ class Construct:
         recognized_exchanges: Iterable[str] = (),
         clock: Any = time.time,
         rng: random.Random | None = None,
+        proof_prefix: str = PROOF_PREFIX,
     ):
         self.client = client
         self.signer = signer
@@ -396,7 +400,7 @@ class Construct:
         self.routes = list(routes)
         self.settings = settings or Settings()
         self.resolver = ExchangeResolver(client, recognized_exchanges=recognized_exchanges)
-        self.proofs = ObjectProofStore(objects)
+        self.proofs = ObjectProofStore(objects, kv, prefix=proof_prefix, clock=clock)
         self.replay_cache = KVReplayCache(kv)
         self._clock = clock
         self._rng = rng or random.SystemRandom()

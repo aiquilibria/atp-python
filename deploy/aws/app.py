@@ -7,9 +7,10 @@ Resources:
   the private key never leaves KMS.
 - DynamoDB table (partition key ``pk``, TTL ``expires_at``): Task records with the
   chain head, commit states, and the nonce cache (spec §7.5, §8.5).
-- S3 bucket with Object Lock in ``COMPLIANCE`` mode: Proofs, each retained until its
-  ``expires_at`` (§5.1); a one-day default retention covers any object written without
-  its date.
+- S3 bucket with Object Lock in ``COMPLIANCE`` mode: Proofs under ``proofs/``, each
+  retained until its ``expires_at`` (§5.1); a one-day default retention covers any
+  object written without its date. The runtime has no ``s3:ListBucket``: whether a
+  Proof exists and when it expires is recorded in the table.
 - Secrets Manager: the Exchange API key, and credentials of proxied services under
   ``atp/construct/`` (their values are set by the operator, never in this template).
 - EventBridge Scheduler role: one-time schedules that close Tasks whose agent never
@@ -187,9 +188,6 @@ class ConstructStack(Stack):
                 actions=["s3:GetObject", "s3:PutObject", "s3:PutObjectRetention"],
                 resources=[proofs.arn_for_objects("proofs/*")],
             )
-        )
-        function.add_to_role_policy(  # a missing Proof reads as NoSuchKey, not AccessDenied
-            iam.PolicyStatement(actions=["s3:ListBucket"], resources=[proofs.bucket_arn])
         )
         function.add_to_role_policy(
             iam.PolicyStatement(actions=["kms:Sign", "kms:GetPublicKey"], resources=[key.attr_arn])
