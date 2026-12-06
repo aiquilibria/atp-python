@@ -176,6 +176,12 @@ class ConstructStack(Stack):
                 "ATP_CHALLENGE_PROBABILITY": str(ctx("atp:challengeProbability") or 0),
             },
         )
+        # cfn-lint W3005 (redundant DependsOn): the CDK adds DependsOn on the service
+        # role, which the function's Role already references by GetAtt. The CDK emits
+        # it, the dependency is correct, and only this resource is exempted.
+        function_resource = function.node.default_child
+        assert isinstance(function_resource, cdk.CfnResource)
+        function_resource.add_metadata("cfn-lint", {"config": {"ignore_checks": ["W3005"]}})
         url = function.add_function_url(auth_type=lambda_.FunctionUrlAuthType.NONE)
 
         # Least privilege: exactly the calls of atp.construct.aws, on these resources.

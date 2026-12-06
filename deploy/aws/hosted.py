@@ -612,8 +612,9 @@ class ConstructStack(Stack):
             ),
         )
         # The function starts only once its role may write its logs, read its key and
-        # secrets, and reach its keys of the table and bucket.
-        function.node.add_dependency(log_group, policy)
+        # secrets, and reach its keys of the table and bucket. LoggingConfig already
+        # references the log group, so only the policy needs DependsOn.
+        function.node.add_dependency(policy)
 
         # The Construct's REST API, served only through the organization's domain at
         # the base path <ConstructId>. API Gateway leaves the base path in the event's

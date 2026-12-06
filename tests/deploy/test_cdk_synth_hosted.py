@@ -320,7 +320,8 @@ def test_function(construct: dict[str, Any]) -> None:
     assert function["Architectures"] == ["arm64"]
     assert function["FunctionName"] == {"Fn::Sub": "atp-${ConstructId}"}
     assert function["Role"] == {"Fn::GetAtt": ["RuntimeRole", "Arn"]}
-    assert set(construct["Resources"]["Runtime"]["DependsOn"]) == {"Logs", "RuntimePolicy"}
+    assert construct["Resources"]["Runtime"]["DependsOn"] == ["RuntimePolicy"]
+    assert function["LoggingConfig"]["LogGroup"] == {"Ref": "Logs"}
     env = function["Environment"]["Variables"]
     assert env["ATP_CONSTRUCT_URL"] == {"Fn::Sub": "https://${Hostname}/${ConstructId}"}
     assert env["ATP_PATH_PREFIX"] == {"Fn::Sub": "/${ConstructId}"}
