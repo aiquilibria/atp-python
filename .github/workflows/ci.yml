@@ -18,3 +18,41 @@ jobs:
       - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
       - run: uv run --extra dev pytest -q
       - run: uv run --extra dev ruff check src tests
+
+  # cfn-lint of the CloudFormation templates: the two hosted templates of a release and
+  # the self-deploy stack, synthesized with the CDK libraries of deploy/aws/requirements.txt
+  # (on the runner's Node.js) as the release workflow does. Runs only when a change
+  # touches their sources. Errors and warnings fail; scripts/lint_templates.sh pins
+  # cfn-lint, and any exemption is per rule on its resource, with its reason.
+  templates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Changes to the templates' sources
+        id: changes
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          paths='^(deploy/aws/|src/atp/construct/|scripts/release_templates\.py$|scripts/lint_templates\.sh$|\.github/workflows/ci\.yml$)'
+          # A new branch (no previous commit) or an unknown base: lint.
+          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ] \
+              || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            echo "lint=true" >> "$GITHUB_OUTPUT"
+          elif git diff --name-only "$BASE" "$GITHUB_SHA" | grep -Eq "$paths"; then
+            echo "lint=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "lint=false" >> "$GITHUB_OUTPUT"
+            echo "No changes to the templates' sources: cfn-lint skipped" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        if: steps.changes.outputs.lint == 'true'
+
+      - name: Synthesize and lint the templates (cfn-lint)
+        if: steps.changes.outputs.lint == 'true'
+        run: scripts/lint_templates.sh

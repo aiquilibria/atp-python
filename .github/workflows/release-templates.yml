@@ -2,8 +2,9 @@
 #
 # On a version tag vX.Y.Z: build the arm64 runtime image (deploy/aws/Dockerfile) and
 # push it to the Exchange's ECR repository, record its digest, synthesize the two
-# CloudFormation templates with ImageUri defaulting to that digest, and upload them
-# with a manifest to s3://<releases bucket>/atp-python/<version>/.
+# CloudFormation templates with ImageUri defaulting to that digest, lint them with
+# cfn-lint (scripts/lint_templates.sh), and upload them with a manifest to
+# s3://<releases bucket>/atp-python/<version>/.
 #
 # Repository variables (Settings → Variables), all required:
 #   ATP_RELEASE_REGION     region of the ECR repository and the releases bucket
@@ -113,6 +114,12 @@ jobs:
         run: |
           uv run --no-project --with-requirements deploy/aws/requirements.txt \
             python scripts/release_templates.py --version "$VERSION" --image-uri "$IMAGE_URI"
+
+      - name: Lint the templates (cfn-lint)
+        run: |
+          scripts/lint_templates.sh \
+            "dist/templates/$VERSION/atp-org.template.json" \
+            "dist/templates/$VERSION/atp-construct.template.json"
 
       - name: Upload the templates
         run: |

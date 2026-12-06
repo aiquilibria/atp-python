@@ -424,11 +424,33 @@ context raises `TransportSecurityError`; allow the group in the policy, or pass
 > into the signed handshake, so it cannot be downgraded in transit. On these Pythons the client
 > does not itself refuse a non-compliant server that still accepts classical key exchange.
 
-## 🧪 Tests
+## 🛠️ Development
 
 ```bash
+# Tests, lint, format, and types
 uv run --extra dev pytest
+uv run --extra dev ruff check src tests scripts deploy
+uv run --extra dev ruff format --check src tests scripts deploy
+uv run --extra dev --extra serve mypy src
+
+# cfn-lint of the CloudFormation templates: synthesizes the two hosted templates and
+# the self-deploy stack (needs Node.js; the CDK libraries come through uv), then runs
+# the pinned cfn-lint. Errors and warnings fail.
+scripts/lint_templates.sh
 ```
+
+**Pre-commit hook.** `scripts/install-hooks.sh` installs a git pre-commit hook that runs
+`scripts/pre-commit.sh`: ruff check, ruff format --check, mypy, and pytest, and, when the
+staged changes touch `deploy/aws/`, `src/atp/construct/`, or
+`scripts/release_templates.py`, template synthesis and cfn-lint (skipped with a message
+when Node.js is not installed). The scripts call `uv`; set `UV` to use another uv
+command, for example `UV="uvx --from uv uv"`. `git commit --no-verify` skips the hook.
+
+**CI.** `.github/workflows/ci.yml` runs the tests and ruff, and, for changes to those
+paths, synthesizes the templates and runs cfn-lint; the release workflow lints the
+templates it uploads. cfn-lint is pinned in `scripts/lint_templates.sh`. An exemption
+from a cfn-lint rule is made per rule on the resource, with its reason (`cfn-lint`
+metadata, as on the self-deploy stack's function).
 
 ## 📖 Protocol
 
