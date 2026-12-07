@@ -406,8 +406,9 @@ def test_deploy_info_prints_cdk_parameters(workdir, exchange, capsys) -> None:
     assert context["atp:constructName"] == "gateway"
     assert json.loads(context["atp:routes"]) == load_grants(workdir / "grants.json").route_entries()
     assert context["atp:proofTtlSeconds"] == "7776000"
-    assert "secretsmanager create-secret --name atp/construct/crm" in out
-    assert "put-secret-value --secret-id atp/construct/exchange-api-key" in out
+    assert "ssm put-parameter --name /atp/construct/crm --type SecureString" in out
+    assert "ssm put-parameter --name /atp/construct/exchange-api-key --type SecureString" in out
+    assert "secretsmanager" not in out
     # Registered with a file key: the stack's KMS key is added as kms-1.
     assert "rotate-key --kms-key-arn <SigningKeyArn> --new-kid kms-1" in out
 

@@ -1,7 +1,7 @@
 """
-Release-time CloudFormation templates of hosted Constructs (template contract v2).
+Release-time CloudFormation templates of hosted Constructs (template contract v3).
 
-Two templates, synthesized once per release (``scripts/release_templates.py``) and
+Three templates, synthesized once per release (``scripts/release_templates.py``) and
 deployed by the Exchange through the CloudFormation API alone: every input is a
 template Parameter, nothing is read from CDK context at deploy time, and no CDK
 asset or bootstrap stack is referenced (the runtime image comes from ``ImageUri``).
@@ -17,17 +17,32 @@ asset or bootstrap stack is referenced (the runtime image comes from ``ImageUri`
 - The S3 bucket of Proofs, Object Lock in ``COMPLIANCE`` mode, shared by the
   Constructs, each confined to ``proofs/<construct-id>/*``. No role is granted
   ``s3:ListBucket``: whether a Proof exists and when it expires is recorded in the
-  table, S3 holds the content (``atp.construct.stores.ObjectProofStore``).
+  table, S3 holds the content (``atp.construct.stores.ObjectProofStore``). Object
+  Lock's default retention is fixed at 31 days and every Construct's Proof TTL at
+  30 days; neither is a parameter.
+
+``UserStack`` (``atp-user.template.json``), one per member who hosts Constructs:
+
+- The member's KMS key ``ML_DSA_65`` (``SIGN_VERIFY``), registered by every personal
+  Construct of the member. Its key policy lets only runtime roles under the IAM path
+  ``/atp-construct-runtime/<UserId>/`` sign, so one member's Construct cannot sign as
+  another's; the account administers the key but cannot sign with it.
+- No secret: the member's Exchange API key is the ``SecureString`` parameter
+  ``/atp/<UserId>/exchange-api-key``, written by the Exchange (CloudFormation cannot
+  create a ``SecureString``, and a template never holds a secret).
+
+The key's scope is a *key owner*, one segment of the role path and the parameter
+path (``_owner_key``). An owner is a member (``UserId``, a UUID) for now; a shared
+Construct would get a dedicated key under an owner segment that is never a UUID.
 
 ``ConstructStack`` (``atp-construct.template.json``), one per Construct, in the same
-account, with the organization stack's outputs passed as parameters:
+account, with the organization and user stacks' outputs passed as parameters:
 
 - The Lambda function ``atp-<ConstructId>`` (container image ``ImageUri``, arm64), its
-  runtime role under the guardrail path ``/atp-construct-runtime/``, and its log group.
-- KMS key ``ML_DSA_65`` (``SIGN_VERIFY``) whose key policy lets only the runtime role
-  sign (the account administers the key but cannot sign with it).
-- Secrets Manager: the Exchange API key ``atp/exchange/<ConstructId>/api-key`` and the
-  prefix ``atp/construct/<ConstructId>/`` for credentials of proxied services.
+  runtime role under ``/atp-construct-runtime/<UserId>/``, and its log group.
+- Signing with its member's key (``UserKeyArn``); the ``kid`` is derived from the key.
+- Parameter Store: the member's API key and the credentials of proxied services under
+  ``/atp/<UserId>/<ConstructId>/``, both ``SecureString`` with the AWS managed key.
 - EventBridge Scheduler: the schedule group ``atp-<ConstructId>`` and a role that may
   invoke only this function, for schedules of that group only.
 - The Construct's REST API (default ``execute-api`` endpoint disabled) mapped on the
@@ -52,25 +67,29 @@ from aws_cdk import aws_lambda as lambda_
 from aws_cdk import aws_logs as logs
 from aws_cdk import aws_s3 as s3
 from aws_cdk import aws_scheduler as scheduler
-from aws_cdk import aws_secretsmanager as secretsmanager
 from constructs import Construct
 
-TEMPLATE_CONTRACT = "2"
+TEMPLATE_CONTRACT = "3"
 ORG_TEMPLATE = "atp-org.template.json"
+USER_TEMPLATE = "atp-user.template.json"
 CONSTRUCT_TEMPLATE = "atp-construct.template.json"
 
 # Hybrid ML-KEM (X25519MLKEM768) on TLS 1.3, TLS 1.2 with forward-secret suites only.
 SECURITY_POLICY_NAME = "SecurityPolicy_TLS13_1_2_PFS_PQ_2025_09"
 STAGE = "live"
-KID = "kms-1"
 DEFAULT_PARENT_DOMAIN = "aiquilibria.net"
-DEFAULT_PROOF_TTL = 7776000  # 90 days
-DEFAULT_PROOF_RETENTION_DAYS = 92  # the longest Proof TTL in days, rounded up, plus one
+PROOF_TTL_SECONDS = 2592000  # 30 days, every Construct's proof_ttl_seconds
+PROOF_RETENTION_DAYS = 31  # Object Lock default and lifecycle: the TTL plus one day
+KEY_PENDING_WINDOW_DAYS = 7  # the shortest: a deleted user stack's key goes soon
 
 LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 DNS_LABEL = rf"^{LABEL}$"
 DOMAIN_NAME = rf"^(?:{LABEL}\.)+{LABEL}$"
 CONSTRUCT_ID = r"^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$"
+# A member's id at the Exchange (a lowercase UUID): the key owner of personal Constructs.
+USER_ID = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+KMS_KEY_ARN = r"^arn:aws[a-z-]*:kms:[a-z0-9-]+:\d{12}:key/[0-9a-f-]{36}$"
+ROLE_ARNS = r"^$|^arn:aws[a-z-]*:iam::\d{12}:role/atp-construct-runtime/\S+$"
 CERTIFICATE_ARN = r"^arn:aws[a-z-]*:acm:[a-z0-9-]+:\d{12}:certificate/[A-Za-z0-9-]+$"
 IMAGE_URI = (
     r"^\d{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com(?:\.cn)?/[a-z0-9._/-]+@sha256:[a-f0-9]{64}$"
@@ -81,7 +100,9 @@ BUCKET_NAME = r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
 TABLE_NAME = r"^[A-Za-z0-9_.-]{3,255}$"
 PROBABILITY = r"^(?:0(?:\.\d+)?|1(?:\.0+)?)$"
 
-# The account administers each key but cannot sign with it (nor grant signing).
+# The account administers each key but cannot sign with it (nor grant signing), nor
+# read its public key: Sign and GetPublicKey are for the owner's runtime roles only (the
+# public key is in the register answer and the Exchange's key history).
 KEY_ADMIN_ACTIONS = [
     "kms:CancelKeyDeletion",
     "kms:CreateAlias",
@@ -90,7 +111,6 @@ KEY_ADMIN_ACTIONS = [
     "kms:DisableKey",
     "kms:EnableKey",
     "kms:GetKeyPolicy",
-    "kms:GetPublicKey",
     "kms:ListAliases",
     "kms:ListGrants",
     "kms:ListKeyPolicies",
@@ -107,8 +127,13 @@ KEY_ADMIN_ACTIONS = [
 ]
 
 # IAM path of Construct runtime roles; the Exchange's guardrail SCP matches
-# arn:aws:iam::*:role/atp-construct-runtime/* (aqlbr HOSTED_RUNTIME_ROLE_PATTERN).
+# arn:aws:iam::*:role/atp-construct-runtime/* (aqlbr HOSTED_RUNTIME_ROLE_PATTERN). Each
+# key owner has a path below it: /atp-construct-runtime/<owner>/.
 RUNTIME_ROLE_PATH = "/atp-construct-runtime/"
+# Parameter Store root: /atp/<owner>/exchange-api-key, /atp/<owner>/<construct-id>/<name>.
+PARAMETER_ROOT = "/atp/"
+API_KEY_PARAMETER = "exchange-api-key"
+SIGN_ACTIONS = ["kms:Sign", "kms:GetPublicKey"]
 
 # Synthesis context: no construct paths, no CDK version reporting in the templates.
 # Findings of CDK's template validation fail the release.
@@ -146,6 +171,156 @@ def _output(stack: Stack, name: str, value: str, description: str) -> None:
     output.override_logical_id(name)
 
 
+def owner_role_path(owner: str) -> str:
+    """The IAM path of the runtime roles of a key owner (``owner``: a ``Fn::Sub`` term)."""
+    return f"{RUNTIME_ROLE_PATH}{owner}/"
+
+
+def owner_parameter_path(owner: str) -> str:
+    """The Parameter Store path of a key owner (``owner``: a ``Fn::Sub`` term)."""
+    return f"{PARAMETER_ROOT}{owner}/"
+
+
+def _owner_key(
+    stack: Stack,
+    *,
+    owner: str,
+    description: str,
+    alias: str,
+    extra_signers: list[Any] | None = None,
+) -> kms.CfnKey:
+    """
+    The ML-DSA-65 key of a key owner: only runtime roles under the owner's path may
+    ``Sign`` or ``GetPublicKey`` (``aws:PrincipalArn``, so the policy holds before any
+    such role exists), and the account administers the key without signing or
+    granting. ``extra_signers`` are key policy statements (or ``Fn::If`` of one) that
+    let further principals sign, for a key change in progress.
+
+    ``owner`` is a ``Fn::Sub`` term (``${UserId}``); a shared Construct's key would
+    use a different owner term with the same policy.
+    """
+    runtime_roles = Fn.sub(
+        "arn:${AWS::Partition}:iam::${AWS::AccountId}:role" + owner_role_path(owner) + "*"
+    )
+    key = kms.CfnKey(
+        stack,
+        "Key",
+        description=Fn.sub(description),
+        key_spec="ML_DSA_65",
+        key_usage="SIGN_VERIFY",
+        enable_key_rotation=False,  # rotation is a key change at the Exchange (§4.6)
+        pending_window_in_days=KEY_PENDING_WINDOW_DAYS,
+        key_policy={
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Sid": "AccountAdministers",
+                    "Effect": "Allow",
+                    "Principal": {
+                        "AWS": Fn.sub("arn:${AWS::Partition}:iam::${AWS::AccountId}:root")
+                    },
+                    "Action": KEY_ADMIN_ACTIONS,
+                    "Resource": "*",
+                },
+                {
+                    # The account principal with a condition: IAM must also allow the
+                    # role (its runtime policy names this key), and only roles under
+                    # the owner's path qualify.
+                    "Sid": "OwnerRuntimesSign",
+                    "Effect": "Allow",
+                    "Principal": {
+                        "AWS": Fn.sub("arn:${AWS::Partition}:iam::${AWS::AccountId}:root")
+                    },
+                    "Action": SIGN_ACTIONS,
+                    "Resource": "*",
+                    "Condition": {"ArnLike": {"aws:PrincipalArn": runtime_roles}},
+                },
+                *(extra_signers or []),
+            ],
+        },
+    )
+    # Deleting the stack schedules the key's deletion (shortest window); a replacement
+    # (which a change set check refuses) would keep the old key.
+    key.apply_removal_policy(RemovalPolicy.DESTROY)
+    key.cfn_options.update_replace_policy = cdk.CfnDeletionPolicy.RETAIN
+    kms.CfnAlias(stack, "KeyAlias", alias_name=Fn.sub(alias), target_key_id=key.ref)
+    return key
+
+
+class UserStack(Stack):
+    """The user template: the signing key of one member's personal Constructs."""
+
+    def __init__(self, scope: Construct, construct_id: str, *, version: str, **kwargs: Any):
+        super().__init__(scope, construct_id, **_stack_props(version, "user"), **kwargs)
+        user = CfnParameter(
+            self,
+            "UserId",
+            type="String",
+            allowed_pattern=USER_ID,
+            description="The member's id at the Exchange (a lowercase UUID)",
+        )
+        CfnParameter(
+            self,
+            "OrganizationSlug",
+            type="String",
+            allowed_pattern=DNS_LABEL,
+            description="The organization's slug (names the key's alias)",
+        )
+        reassigned = CfnParameter(
+            self,
+            "ReassignedRoleArns",
+            type="String",
+            default="",
+            allowed_pattern=ROLE_ARNS,
+            description=(
+                "Comma-separated runtime role ARNs of Constructs being reassigned to this "
+                "member, allowed to sign during their key change; empty otherwise"
+            ),
+        )
+        has_reassigned = cdk.CfnCondition(
+            self,
+            "HasReassigned",
+            expression=Fn.condition_not(Fn.condition_equals(reassigned.value_as_string, "")),
+        )
+        # A key change (spec §4.6) signs its key_proof with the new key too, from the
+        # runtime role still under the previous owner's path: named here directly, so
+        # the key policy alone lets it sign while the deployer reassigns.
+        reassigning = Fn.condition_if(
+            has_reassigned.logical_id,
+            {
+                "Sid": "ReassignedRuntimesSign",
+                "Effect": "Allow",
+                "Principal": {"AWS": Fn.split(",", reassigned.value_as_string)},
+                "Action": SIGN_ACTIONS,
+                "Resource": "*",
+            },
+            Fn.ref("AWS::NoValue"),
+        )
+        key = _owner_key(
+            self,
+            owner="${UserId}",
+            description="ATP hosted Constructs of member ${UserId} (ML-DSA-65)",
+            alias="alias/atp/${OrganizationSlug}/${UserId}",
+            extra_signers=[reassigning],
+        )
+
+        _output(self, "TemplateVersion", version, "atp-python release of this template")
+        _output(self, "UserId", user.value_as_string, "The member (pass to Constructs)")
+        _output(self, "KeyArn", key.attr_arn, "The member's key (pass to Constructs as UserKeyArn)")
+        _output(
+            self,
+            "RuntimeRolePath",
+            Fn.sub(owner_role_path("${UserId}")),
+            "IAM path of the member's Construct runtime roles",
+        )
+        _output(
+            self,
+            "ApiKeyParameterName",
+            Fn.sub(owner_parameter_path("${UserId}") + API_KEY_PARAMETER),
+            "SecureString the Exchange writes with the member's API key",
+        )
+
+
 class OrganizationStack(Stack):
     """The organization template: the domain, table, and bucket its Constructs share."""
 
@@ -179,18 +354,6 @@ class OrganizationStack(Stack):
             type="String",
             allowed_pattern=HTTPS_URL,
             description="The Exchange (https); passed on to each Construct stack",
-        )
-        retention = CfnParameter(
-            self,
-            "ProofRetentionDays",
-            type="Number",
-            default=DEFAULT_PROOF_RETENTION_DAYS,
-            min_value=2,
-            max_value=3653,
-            description=(
-                "Days after which the bucket's lifecycle expires a Proof: at least the "
-                "longest ProofTtlSeconds of its Constructs, in days rounded up, plus one"
-            ),
         )
         hostname = Fn.sub("${OrganizationSlug}.${ParentDomain}")
 
@@ -228,10 +391,12 @@ class OrganizationStack(Stack):
             versioning_configuration=bucket.VersioningConfigurationProperty(status="Enabled"),
             object_lock_configuration=bucket.ObjectLockConfigurationProperty(
                 object_lock_enabled="Enabled",
-                # Each Proof is written with a retention date (its expires_at);
-                # this default covers an object written without one.
+                # Each Proof is written with a retention date (its expires_at, 30 days
+                # out); this default covers an object written without one.
                 rule=bucket.ObjectLockRuleProperty(
-                    default_retention=bucket.DefaultRetentionProperty(mode="COMPLIANCE", days=1)
+                    default_retention=bucket.DefaultRetentionProperty(
+                        mode="COMPLIANCE", days=PROOF_RETENTION_DAYS
+                    )
                 ),
             ),
             bucket_encryption=bucket.BucketEncryptionProperty(
@@ -261,7 +426,7 @@ class OrganizationStack(Stack):
                         id="ExpireProofs",
                         status="Enabled",
                         prefix="proofs/",
-                        expiration_in_days=retention.value_as_number,
+                        expiration_in_days=PROOF_RETENTION_DAYS,
                         noncurrent_version_expiration=bucket.NoncurrentVersionExpirationProperty(
                             noncurrent_days=1
                         ),
@@ -331,6 +496,20 @@ class ConstructStack(Stack):
             allowed_pattern=CONSTRUCT_ID,
             description="1-40 of a-z, 0-9, inner hyphens: path /<id>, function atp-<id>",
         )
+        CfnParameter(
+            self,
+            "UserId",
+            type="String",
+            allowed_pattern=USER_ID,
+            description="Output UserId of the user stack of the member who hosts it",
+        )
+        user_key = CfnParameter(
+            self,
+            "UserKeyArn",
+            type="String",
+            allowed_pattern=KMS_KEY_ARN,
+            description="Output KeyArn of the same user stack",
+        )
         name = CfnParameter(
             self,
             "ConstructName",
@@ -380,17 +559,6 @@ class ConstructStack(Stack):
             allowed_pattern=HTTPS_URL,
             description="Output ExchangeUrl of the organization stack",
         )
-        CfnParameter(
-            self,
-            "ProofTtlSeconds",
-            type="Number",
-            default=DEFAULT_PROOF_TTL,
-            min_value=60,
-            description=(
-                "Proof retention registered and enforced: at most the organization "
-                "stack's ProofRetentionDays minus one day"
-            ),
-        )
         probability = CfnParameter(
             self,
             "ChallengeProbability",
@@ -432,7 +600,10 @@ class ConstructStack(Stack):
 
         function_name = Fn.sub("atp-${ConstructId}")
         group_name = Fn.sub("atp-${ConstructId}")
-        api_key_secret = Fn.sub("atp/exchange/${ConstructId}/api-key")
+        owner = "${UserId}"  # the key owner: the member (shared Constructs: later)
+        api_key_parameter = Fn.sub(owner_parameter_path(owner) + API_KEY_PARAMETER)
+        parameter_prefix = Fn.sub(owner_parameter_path(owner) + "${ConstructId}/")
+        parameter_arn = "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter"
         url = Fn.sub("https://${Hostname}/${ConstructId}")
         arn = "arn:${AWS::Partition}:%s:${AWS::Region}:${AWS::AccountId}:%s"
         function_arn = Fn.sub(arn % ("lambda", "function:atp-${ConstructId}"))
@@ -442,8 +613,10 @@ class ConstructStack(Stack):
             "RuntimeRole",
             assumed_by=iam.ServicePrincipal("lambda.amazonaws.com"),
             description="Runtime of an ATP Construct",
-            # The organization's guardrail SCP lets only roles under this path sign with KMS.
-            path=RUNTIME_ROLE_PATH,
+            # The organization's guardrail SCP lets only roles under
+            # /atp-construct-runtime/ sign with KMS; the member's key, only roles under
+            # the member's path.
+            path=Fn.sub(owner_role_path(owner)),
             managed_policies=[
                 iam.ManagedPolicy.from_aws_managed_policy_name(
                     "service-role/AWSLambdaBasicExecutionRole"
@@ -451,53 +624,6 @@ class ConstructStack(Stack):
             ],
         )
         _logical_id(role, "RuntimeRole")
-
-        key = kms.CfnKey(
-            self,
-            "Key",
-            description=Fn.sub("ATP Construct ${ConstructId} registered key (ML-DSA-65)"),
-            key_spec="ML_DSA_65",
-            key_usage="SIGN_VERIFY",
-            enable_key_rotation=False,  # rotation is a key change at the Exchange (§4.6)
-            key_policy={
-                "Version": "2012-10-17",
-                "Statement": [
-                    {
-                        "Sid": "AccountAdministers",
-                        "Effect": "Allow",
-                        "Principal": {
-                            "AWS": Fn.sub("arn:${AWS::Partition}:iam::${AWS::AccountId}:root")
-                        },
-                        "Action": KEY_ADMIN_ACTIONS,
-                        "Resource": "*",
-                    },
-                    {
-                        "Sid": "RuntimeSigns",
-                        "Effect": "Allow",
-                        "Principal": {"AWS": role.role_arn},
-                        "Action": ["kms:Sign", "kms:GetPublicKey"],
-                        "Resource": "*",
-                    },
-                    {
-                        "Sid": "OnlyRuntimeSigns",
-                        "Effect": "Deny",
-                        "Principal": {"AWS": "*"},
-                        "Action": "kms:Sign",
-                        "Resource": "*",
-                        "Condition": {"ArnNotEquals": {"aws:PrincipalArn": role.role_arn}},
-                    },
-                ],
-            },
-        )
-        key.apply_removal_policy(RemovalPolicy.RETAIN)
-
-        api_key = secretsmanager.Secret(
-            self,
-            "ExchangeApiKey",
-            secret_name=api_key_secret,
-            description="ATP Exchange API key of the Construct (set by the Exchange)",
-        )
-        _logical_id(api_key, "ExchangeApiKey")
 
         group = scheduler.CfnScheduleGroup(self, "Schedules", name=group_name)
         scheduler_role = iam.Role(
@@ -531,8 +657,12 @@ class ConstructStack(Stack):
         )
 
         # Least privilege: exactly the calls of atp.construct.aws, on this Construct's
-        # resources and on its keys of the shared table and bucket. No s3:ListBucket:
-        # whether a Proof exists is read from the table.
+        # resources, its member's key and API key, and its keys of the shared table and
+        # bucket. No s3:ListBucket: whether a Proof exists is read from the table. No
+        # KMS permission for Parameter Store: the AWS managed key aws/ssm decrypts for
+        # any principal of the account calling through SSM, so ssm:GetParameter on a
+        # parameter is what confines reading it (and no ssm:GetParametersByPath, which
+        # is authorized on the path asked, not on the parameters returned).
         policy = iam.Policy(self, "RuntimePolicy", roles=[role])
         _logical_id(policy, "RuntimePolicy")
         policy.add_statements(
@@ -551,12 +681,12 @@ class ConstructStack(Stack):
                     Fn.sub("arn:${AWS::Partition}:s3:::${ProofBucketName}/proofs/${ConstructId}/*")
                 ],
             ),
-            iam.PolicyStatement(actions=["kms:Sign", "kms:GetPublicKey"], resources=[key.attr_arn]),
+            iam.PolicyStatement(actions=SIGN_ACTIONS, resources=[user_key.value_as_string]),
             iam.PolicyStatement(
-                actions=["secretsmanager:GetSecretValue"],
+                actions=["ssm:GetParameter"],
                 resources=[
-                    api_key.secret_arn,
-                    Fn.sub(arn % ("secretsmanager", "secret:atp/construct/${ConstructId}/*")),
+                    Fn.sub(parameter_arn + owner_parameter_path(owner) + API_KEY_PARAMETER),
+                    Fn.sub(parameter_arn + owner_parameter_path(owner) + "${ConstructId}/*"),
                 ],
             ),
             iam.PolicyStatement(
@@ -595,24 +725,25 @@ class ConstructStack(Stack):
                     ).to_string(),
                     "ATP_CONSTRUCT_URL": url,
                     "ATP_PATH_PREFIX": Fn.sub("/${ConstructId}"),
-                    "ATP_API_KEY_SECRET": api_key_secret,
-                    "ATP_SECRET_PREFIX": Fn.sub("atp/construct/${ConstructId}/"),
+                    "ATP_API_KEY_PARAMETER": api_key_parameter,
+                    "ATP_PARAMETER_PREFIX": parameter_prefix,
                     "ATP_TABLE": table_name.value_as_string,
                     "ATP_TABLE_PREFIX": Fn.sub("${ConstructId}#"),
                     "ATP_BUCKET": bucket_name.value_as_string,
                     "ATP_PROOF_PREFIX": Fn.sub("proofs/${ConstructId}/"),
-                    "ATP_KMS_KEY_ID": key.attr_arn,
-                    "ATP_KID": KID,
+                    # The kid is derived from the key (atp.construct.aws.kms_kid), so a
+                    # key change needs no kid in the template.
+                    "ATP_KMS_KEY_ID": user_key.value_as_string,
                     "ATP_ROUTES": routes.value_as_string,
                     "ATP_SCHEDULER_ROLE_ARN": scheduler_role.role_arn,
                     "ATP_SCHEDULER_GROUP": group_name,
-                    "ATP_PROOF_TTL_SECONDS": Fn.sub("${ProofTtlSeconds}"),
+                    "ATP_PROOF_TTL_SECONDS": str(PROOF_TTL_SECONDS),
                     "ATP_CHALLENGE_PROBABILITY": probability.value_as_string,
                 }
             ),
         )
-        # The function starts only once its role may write its logs, read its key and
-        # secrets, and reach its keys of the table and bucket. LoggingConfig already
+        # The function starts only once its role may write its logs, sign, read its
+        # parameters, and reach its keys of the table and bucket. LoggingConfig already
         # references the log group, so only the policy needs DependsOn.
         function.node.add_dependency(policy)
 
@@ -715,9 +846,12 @@ class ConstructStack(Stack):
         _output(self, "Url", url, "The registered url")
         _output(self, "FunctionName", function.ref, "The function")
         _output(self, "FunctionArn", function.attr_arn, "Invoke with the register event")
-        _output(self, "KeyArn", key.attr_arn, "ML-DSA-65 key (public key by kms:GetPublicKey)")
-        _output(self, "ApiKeySecretName", api_key_secret, "Exchange API key secret (set its value)")
-        _output(self, "ApiKeySecretArn", api_key.secret_arn, "Exchange API key secret ARN")
+        _output(
+            self,
+            "ParameterPathPrefix",
+            parameter_prefix,
+            "Parameter Store prefix of its credentials (SecureString, written by the Exchange)",
+        )
         _output(self, "RuntimeRoleArn", role.role_arn, "The runtime role")
         _output(self, "RestApiId", api.ref, "The Construct's REST API")
         _output(self, "ScheduleGroupName", group.ref, "The Construct's schedule group")
@@ -761,15 +895,17 @@ def deployment_problems(template: dict[str, Any]) -> list[str]:
 
 def synthesize(version: str, image_uri: str | None, outdir: str) -> dict[str, dict[str, Any]]:
     """
-    Synthesize both templates; returns ``{file name: template}``. Raises
+    Synthesize the three templates; returns ``{file name: template}``. Raises
     ``ValueError`` if a template references a CDK asset or the bootstrap stack.
     """
     app = cdk.App(outdir=outdir, context=SYNTH_CONTEXT)
     org = OrganizationStack(app, "AtpOrganization", version=version)
+    user = UserStack(app, "AtpUser", version=version)
     construct = ConstructStack(app, "AtpConstruct", version=version, image_uri=image_uri)
     assembly = app.synth()
     templates = {
         ORG_TEMPLATE: assembly.get_stack_by_name(org.stack_name).template,
+        USER_TEMPLATE: assembly.get_stack_by_name(user.stack_name).template,
         CONSTRUCT_TEMPLATE: assembly.get_stack_by_name(construct.stack_name).template,
     }
     for name, template in templates.items():

@@ -124,8 +124,8 @@ def test_function_policy_is_least_privilege(template: Any) -> None:
     # Proof existence and expiry are read from DynamoDB (ObjectProofStore's index).
     assert not any("s3:ListBucket" in json.dumps(s["Action"]) for s in statements)
 
-    secrets = _statement(statements, "secretsmanager:GetSecretValue")
-    assert json.dumps(secrets["Resource"]).endswith(':secret:atp/construct/*"]]}')
+    parameters = _statement(statements, "ssm:GetParameter")
+    assert json.dumps(parameters["Resource"]).endswith(':parameter/atp/construct/*"]]}')
 
     pass_role = _statement(statements, "iam:PassRole")
     assert pass_role["Condition"] == {
@@ -145,7 +145,7 @@ def test_function_policy_is_least_privilege(template: Any) -> None:
         "s3:PutObjectRetention",
         "kms:Sign",
         "kms:GetPublicKey",
-        "secretsmanager:GetSecretValue",
+        "ssm:GetParameter",
         "scheduler:CreateSchedule",
         "scheduler:UpdateSchedule",
         "scheduler:DeleteSchedule",
@@ -163,4 +163,8 @@ def test_function_url_and_image(template: Any) -> None:
     assert function["Architectures"] == ["arm64"]
     env = function["Environment"]["Variables"]
     assert env["ATP_EXCHANGE_URL"].startswith("https://")
-    assert "ATP_API_KEY" not in env  # the key is read from Secrets Manager
+    assert "ATP_API_KEY" not in env  # the key is read from Parameter Store
+    assert env["ATP_API_KEY_PARAMETER"] == "/atp/construct/exchange-api-key"
+    assert env["ATP_PARAMETER_PREFIX"] == "/atp/construct/"
+    assert env["ATP_KID"] == "kms-1"
+    assert "secretsmanager" not in json.dumps(template.to_json()).lower()

@@ -1,15 +1,16 @@
-# Hosted Constructs on AWS: Template contract v2
+# Hosted Constructs on AWS: Template contract v3
 
 The Constructs of one aqlbr organization run in that organization's AWS member account
-(created by the Exchange in its AWS Organization). They are deployed from two plain
+(created by the Exchange in its AWS Organization). They are deployed from three plain
 CloudFormation templates, synthesized once per atp-python release and published with
 it. The Exchange deploys them through the CloudFormation API alone: no CDK, Node.js,
 Python, or Docker at provisioning time, no CDK bootstrap stack, no asset buckets.
 Every input is a template parameter; the runtime image is pulled by digest from the
 Exchange's ECR repository.
 
-Everything is pay-per-use: API Gateway, Lambda, DynamoDB on demand, S3, KMS, Secrets
-Manager, EventBridge Scheduler. There is no load balancer and no container service.
+Everything is pay-per-use: API Gateway, Lambda, DynamoDB on demand, S3, KMS (one key
+per member who hosts Constructs), EventBridge Scheduler; SSM Parameter Store standard
+parameters are free. There is no load balancer and no container service.
 
 ```
 client ──TLS (X25519MLKEM768)──▶ Exchange Caddy ──TLS passthrough, by SNI──▶
@@ -32,12 +33,33 @@ refused with the TLS alert `insufficient_security` (71) and an unknown hostname 
 | File | Stack | One per | Capabilities |
 |---|---|---|---|
 | `atp-org.template.json` | organization | member account | none |
+| `atp-user.template.json` | user | organization member who hosts Constructs | none |
 | `atp-construct.template.json` | Construct | Construct (same account and region) | `CAPABILITY_IAM` |
 
-Suggested stack names: `atp-org` and `atp-construct-<construct-id>`. The Construct
-stack takes the organization stack's outputs as parameters (no exports, so either
-stack can be updated independently). Each template's `Description` names its
-release and `template contract v2`; each has the output `TemplateVersion`.
+Suggested stack names: `atp-org`, `atp-user-<user-id>`, and `atp-construct-<construct-id>`.
+A Construct stack takes the organization stack's and its member's user stack's outputs
+as parameters (no exports, so every stack can be updated independently). Each
+template's `Description` names its release and `template contract v3`; each has the
+output `TemplateVersion`.
+
+### Path layout
+
+Everything a key owner holds sits under one path segment, `<user-id>` (the member's
+id at the Exchange, a lowercase UUID):
+
+| What | Path |
+|---|---|
+| Runtime roles of the member's Constructs | IAM path `/atp-construct-runtime/<user-id>/` |
+| The member's signing key | KMS key of stack `atp-user-<user-id>`, alias `alias/atp/<slug>/<user-id>` |
+| The member's Exchange API key | `SecureString` `/atp/<user-id>/exchange-api-key` |
+| Credentials of a Construct's proxied services | `SecureString` `/atp/<user-id>/<construct-id>/<credential-name>` |
+| A Construct's items in the shared table | `pk` `<construct-id>#…` |
+| A Construct's Proofs in the shared bucket | `proofs/<construct-id>/<task-id>` |
+
+A *key owner* is a member for now. Shared Constructs (not in this contract) will each
+have a dedicated key each, under an owner segment that is never a UUID (for example
+`shared-<construct-id>`), with the same key policy, role path, and parameter layout;
+`hosted.py` builds the key from the owner segment alone (`_owner_key`).
 
 ### Organization template
 
@@ -45,8 +67,9 @@ Resources: the REGIONAL custom domain `<OrganizationSlug>.<ParentDomain>` (PQ po
 `STRICT`; logical id `Domain`), the DynamoDB table shared by the Constructs (`State`:
 partition key `pk`, TTL `expires_at`, on demand, point-in-time recovery, retained on
 deletion), and the S3 bucket of Proofs shared by the Constructs (`Proofs`: Object Lock
-`COMPLIANCE` with a one-day default retention, versioned, SSE-S3, all public access
-blocked, TLS-only bucket policy, retained on deletion).
+`COMPLIANCE` with a **31-day** default retention, versioned, SSE-S3, all public access
+blocked, TLS-only bucket policy, lifecycle expiration of `proofs/` after 31 days,
+retained on deletion). Proof retention is fixed: no parameter sets it.
 
 | Parameter | Default | Meaning |
 |---|---|---|
@@ -54,7 +77,6 @@ blocked, TLS-only bucket policy, retained on deletion).
 | `ParentDomain` | `aiquilibria.net` | The hostname is `<OrganizationSlug>.<ParentDomain>` |
 | `CertificateArn` | — | ACM certificate for the hostname, **in this member account and the stack's region** (API Gateway accepts no certificate from another account). The Exchange requests it there and validates it with the DNS records it adds to its zone. |
 | `ExchangeUrl` | — | The Exchange (https); echoed as an output for the Construct stacks |
-| `ProofRetentionDays` | `92` | Lifecycle expiration of `proofs/` in days. Must be at least the longest `ProofTtlSeconds` of the organization's Constructs, in days rounded up, plus one. |
 
 | Output | Value |
 |---|---|
@@ -67,63 +89,145 @@ blocked, TLS-only bucket policy, retained on deletion).
 | `ProofBucketName`, `ProofBucketArn` | The shared Proof bucket |
 | `ExchangeUrl` | The Exchange |
 
+### User template
+
+One stack per member who hosts Constructs. Resources: the member's KMS key (`Key`,
+`ML_DSA_65` / `SIGN_VERIFY`, no rotation, deletion window 7 days, `DeletionPolicy`
+`Delete` and `UpdateReplacePolicy` `Retain`) and its alias (`KeyAlias`). Every personal
+Construct of the member registers this key.
+
+Key policy:
+
+- `AccountAdministers`: the account administers the key (describe, enable and
+  disable, policy, aliases, tags, deletion) but has neither `kms:Sign`,
+  `kms:GetPublicKey`, nor `kms:CreateGrant`.
+- `OwnerRuntimesSign`: `kms:Sign` and `kms:GetPublicKey` for the account principal
+  with the condition `ArnLike aws:PrincipalArn
+  arn:<partition>:iam::<account>:role/atp-construct-runtime/<UserId>/*`. Only runtime
+  roles under the member's path qualify (and each also needs an IAM permission of the role,
+  which its Construct stack grants on this key alone), so one member's Construct
+  cannot sign as another member. The condition names a path, not a role, so the
+  policy holds before any Construct exists.
+- `ReassignedRuntimesSign`, only while `ReassignedRoleArns` is set: `kms:Sign` and
+  `kms:GetPublicKey` for those roles, named as principals, for the key change of a
+  reassignment (below).
+
+The template holds no secret and creates no parameter: CloudFormation cannot create a
+`SecureString`, and the API key must never appear in a template or its events. The
+Exchange (or the member's browser, with credentials the Exchange issues for that
+path) writes `/atp/<UserId>/exchange-api-key` with `ssm:PutParameter`
+(`Type=SecureString`, `Tier=Standard`, no `KeyId`: the AWS managed key
+`alias/aws/ssm`), before the member's first Construct is registered, and again with
+`Overwrite=true` when the key is rotated.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `UserId` | — | The member's id at the Exchange, a lowercase UUID. Never change it on an existing stack (it replaces the key). |
+| `OrganizationSlug` | — | The organization's slug (the key's alias) |
+| `ReassignedRoleArns` | `""` | Comma-separated runtime role ARNs of Constructs being reassigned to this member; empty except during a reassignment |
+
+| Output | Value |
+|---|---|
+| `TemplateVersion` | The atp-python release of the template |
+| `UserId` | The member (pass to Construct stacks) |
+| `KeyArn` | The member's key (pass to Construct stacks as `UserKeyArn`) |
+| `RuntimeRolePath` | `/atp-construct-runtime/<UserId>/` |
+| `ApiKeyParameterName` | `/atp/<UserId>/exchange-api-key`, the parameter the Exchange writes |
+
+Deleting the user stack (after the member's last Construct stack is deleted) schedules
+the key's deletion in 7 days; also delete the member's parameters under
+`/atp/<UserId>/`.
+
 ### Construct template
 
 Resources (logical ids in parentheses): the function `atp-<ConstructId>` (`Runtime`;
 `ImageUri`, arm64, 60 s), its runtime role (`RuntimeRole`, IAM path
-`/atp-construct-runtime/`, generated name) and inline policy (`RuntimePolicy`), log
-group `/aws/lambda/atp-<ConstructId>` (`Logs`, 90 days); the KMS key (`Key`,
-`ML_DSA_65` / `SIGN_VERIFY`, retained on deletion); the secret
-`atp/exchange/<ConstructId>/api-key` (`ExchangeApiKey`, a random placeholder until the
-Exchange sets it); the schedule group `atp-<ConstructId>` (`Schedules`) and the
-scheduler role (`SchedulerRole`, `SchedulerPolicy`); the REST API (`Api`: REGIONAL,
-default endpoint disabled, PQ policy, `STRICT`, binary media `*/*`) with `ANY` on `/`
-and `/{proxy+}` (`RootMethod`, `ProxyMethod`, `ProxyResource`), a deployment
-(`Deployment<hash of the release>`), the stage `live` (`Stage`), and the base path
-mapping `<ConstructId>` on the organization's domain (`Mapping`); permissions for API
-Gateway (`ApiInvokes`) and, when set, the registrar (`RegistrarInvokes`).
+`/atp-construct-runtime/<UserId>/`, generated name) and inline policy (`RuntimePolicy`),
+log group `/aws/lambda/atp-<ConstructId>` (`Logs`, 90 days); the schedule group
+`atp-<ConstructId>` (`Schedules`) and the scheduler role (`SchedulerRole`,
+`SchedulerPolicy`); the REST API (`Api`: REGIONAL, default endpoint disabled, PQ
+policy, `STRICT`, binary media `*/*`) with `ANY` on `/` and `/{proxy+}` (`RootMethod`,
+`ProxyMethod`, `ProxyResource`), a deployment (`Deployment<hash of the release>`), the
+stage `live` (`Stage`), and the base path mapping `<ConstructId>` on the
+organization's domain (`Mapping`); permissions for API Gateway (`ApiInvokes`) and,
+when set, the registrar (`RegistrarInvokes`). No KMS key and no secret: the
+Construct signs with its member's key and reads its member's parameters.
+
+The function's environment: `ATP_KMS_KEY_ID` is `UserKeyArn` and `ATP_KID` is unset,
+so the registered `kid` is derived from the public key (`kms-` and the first 12 hex
+digits of its SHA-256, `atp.construct.aws.kms_kid`); `ATP_API_KEY_PARAMETER` is
+`/atp/<UserId>/exchange-api-key`, `ATP_PARAMETER_PREFIX` is
+`/atp/<UserId>/<ConstructId>/`, and `ATP_PROOF_TTL_SECONDS` is `2592000` (30 days,
+fixed).
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `ConstructId` | — | 1–40 of `a-z`, `0-9`, inner `-`: the path `/<id>`, the function `atp-<id>`. Never change it on an existing stack (it replaces every resource, the key included). |
+| `ConstructId` | — | 1–40 of `a-z`, `0-9`, inner `-`: the path `/<id>`, the function `atp-<id>`. Never change it on an existing stack (it replaces every resource). |
+| `UserId` | — | User stack output `UserId`: the member who hosts the Construct |
+| `UserKeyArn` | — | User stack output `KeyArn` of the same member |
 | `ConstructName` | `""` | The registered system name (empty: the id) |
 | `ImageUri` | the release's image | The runtime image, `<account>.dkr.ecr.<region>.amazonaws.com/<repository>@sha256:<digest>` (a digest is required; tags are refused) |
 | `Hostname` | — | Organization output `Hostname` |
 | `StateTableName` | — | Organization output `StateTableName` |
 | `ProofBucketName` | — | Organization output `ProofBucketName` |
 | `ExchangeUrl` | — | Organization output `ExchangeUrl` |
-| `ProofTtlSeconds` | `7776000` | Proof retention registered and enforced; at most `(ProofRetentionDays − 1) × 86400` |
 | `ChallengeProbability` | `0` | Probability of challenging the agent at each close, `0`–`1` |
 | `MemorySize` | `512` | Function memory (MB), 128–10240 |
-| `Routes` | `[]` | JSON list of routes, as in `atp.construct.routes_from_config` (a CloudFormation parameter holds at most 4 KB) |
-| `RegistrarArn` | `""` | IAM principal (for example a role in the Exchange account) allowed `lambda:InvokeFunction`, for the registration below. Empty: invoke from inside the account (for example through `OrganizationAccountAccessRole`). |
+| `Routes` | `[]` | JSON list of routes, as in `atp.construct.routes_from_config` (a CloudFormation parameter holds at most 4 KB); a route's `secret` names a parameter under `/atp/<UserId>/<ConstructId>/` |
+| `RegistrarArn` | `""` | IAM principal (for example a role in the Exchange account) allowed `lambda:InvokeFunction`, for the registration and key change below. Empty: invoke from inside the account (for example through `OrganizationAccountAccessRole`). |
 
 | Output | Value |
 |---|---|
 | `TemplateVersion` | The atp-python release of the template |
 | `ConstructId` | The id |
 | `Url` | `https://<Hostname>/<ConstructId>`: the registered `url` |
-| `FunctionName`, `FunctionArn` | The function to invoke for registration |
-| `KeyArn` | The ML-DSA-65 key; read its public key with `kms:GetPublicKey` (never output) |
-| `ApiKeySecretName`, `ApiKeySecretArn` | `atp/exchange/<id>/api-key` |
-| `RuntimeRoleArn` | The runtime role |
+| `FunctionName`, `FunctionArn` | The function to invoke for registration and key changes |
+| `ParameterPathPrefix` | `/atp/<UserId>/<ConstructId>/`: where the Exchange writes the Construct's credentials |
+| `RuntimeRoleArn` | The runtime role (named in `ReassignedRoleArns` during a reassignment) |
 | `RestApiId` | The Construct's REST API |
 | `ScheduleGroupName` | `atp-<id>` |
 
+### Parameter Store
+
+Credentials and API keys are standard-tier `SecureString` parameters encrypted with
+the AWS managed key `alias/aws/ssm`: no charge for storage or standard throughput. The
+Exchange writes them (`ssm:PutParameter`); no template creates or reads their values.
+
+- **Decryption.** The AWS managed key's policy lets every principal of the account
+  use it through SSM (`kms:ViaService` `ssm.<region>.amazonaws.com`,
+  `kms:CallerAccount`), so a runtime role needs no KMS permission to read a
+  `SecureString`. What confines reading is therefore `ssm:GetParameter` on the
+  parameter's ARN alone. (A customer managed key would restrict decryption further,
+  at a monthly cost per key.)
+- **Scoping by path.** `ssm:GetParameter` is authorized on the ARN of the parameter
+  asked for, so a resource `…:parameter/atp/<UserId>/<ConstructId>/*` scopes a role to
+  that path. Each runtime role has exactly `ssm:GetParameter` on
+  `…:parameter/atp/<UserId>/exchange-api-key` and `…:parameter/atp/<UserId>/<ConstructId>/*`;
+  it has no `ssm:GetParameters`, `ssm:GetParameterHistory`, or
+  `ssm:GetParametersByPath` (the last is authorized on the path requested, not on the
+  parameters it returns).
+- **Throughput.** Standard throughput is shared per account and region, so the
+  runtime caches each value for five minutes per instance
+  (`ATP_PARAMETER_CACHE_SECONDS`): a rotated credential takes effect within five
+  minutes, or at once on a new instance.
+
 ### Isolation between the Constructs of an organization
 
-The runtime role of `<id>` may:
+The runtime role of `<id>`, hosted by member `<user>`, may:
 
 - `dynamodb:GetItem`, `PutItem` on the shared table, only for keys `<id>#…`
   (`dynamodb:LeadingKeys`);
 - `s3:GetObject`, `PutObject`, `PutObjectRetention` on `proofs/<id>/*` of the shared
   bucket — and no `s3:ListBucket` on it at all;
-- `kms:Sign`, `kms:GetPublicKey` on its key, whose key policy also denies `kms:Sign`
-  to every other principal (the account administers the key but has neither
-  `kms:Sign` nor `kms:CreateGrant`);
-- `secretsmanager:GetSecretValue` on its API key secret and `atp/construct/<id>/*`;
+- `kms:Sign`, `kms:GetPublicKey` on its member's key, whose key policy admits only
+  roles under `/atp-construct-runtime/<user>/` (the account administers the key but
+  has neither `kms:Sign` nor `kms:CreateGrant`);
+- `ssm:GetParameter` on `/atp/<user>/exchange-api-key` and `/atp/<user>/<id>/*`;
 - create, update, and delete schedules in its group `atp-<id>`, and pass its scheduler
   role, which may invoke only `atp-<id>` and be assumed only for that group.
+
+The Constructs of one member share a key, so they share the authority to sign as that
+member's Constructs; each still reads only the credentials and records under its id.
 
 ### Proofs: content in S3, existence in DynamoDB
 
@@ -134,9 +238,9 @@ not `NoSuchKey`, so the object store cannot tell "not found". The runtime theref
 records each Proof in the table as `<construct-id>#proof:<task-id>` with its
 `expires_at`, kept 90 days past it as a tombstone; the record alone decides whether a
 Challenge is answered with the Proof, `-32001` (never existed), or `-32002` (expired),
-and S3 is read only for a recorded, unexpired Proof. The bucket's lifecycle removes
-Proofs `ProofRetentionDays` after they are written (Object Lock keeps each one at
-least until its retention date).
+and S3 is read only for a recorded, unexpired Proof. Every Construct registers
+`proof_ttl_seconds` 2592000 (30 days); the bucket's lifecycle removes Proofs 31 days
+after they are written (Object Lock keeps each one at least until its retention date).
 
 ## Release layout
 
@@ -146,23 +250,26 @@ publishes:
 1. The runtime image (`deploy/aws/Dockerfile`, `linux/arm64`, single-platform
    manifest) to the Exchange's ECR repository, tagged `X.Y.Z`. Its digest is
    recorded; templates refer to the image only by digest.
-2. Three objects under `s3://<releases-bucket>/atp-python/X.Y.Z/`:
+2. Four objects under `s3://<releases-bucket>/atp-python/X.Y.Z/`:
 
 | Key | Content |
 |---|---|
 | `atp-python/X.Y.Z/atp-org.template.json` | Organization template |
+| `atp-python/X.Y.Z/atp-user.template.json` | User template |
 | `atp-python/X.Y.Z/atp-construct.template.json` | Construct template; `ImageUri` defaults to the release's image |
 | `atp-python/X.Y.Z/manifest.json` | Written last; its presence marks a complete release |
 
 ```json
 {
-  "template_contract": "2",
+  "template_contract": "3",
   "version": "X.Y.Z",
   "image_uri": "<account>.dkr.ecr.<region>.amazonaws.com/atp-construct-runtime@sha256:…",
   "image_digest": "sha256:…",
   "templates": {"organization": "atp-org.template.json",
+                "user": "atp-user.template.json",
                 "construct": "atp-construct.template.json"},
-  "sha256": {"atp-org.template.json": "…", "atp-construct.template.json": "…"}
+  "sha256": {"atp-org.template.json": "…", "atp-user.template.json": "…",
+             "atp-construct.template.json": "…"}
 }
 ```
 
@@ -189,7 +296,7 @@ Local synthesis (CDK libraries and Node.js, no AWS account):
 ```bash
 uv run --with-requirements deploy/aws/requirements.txt python scripts/release_templates.py \
   --version 0.3.0 --image-uri <account>.dkr.ecr.<region>.amazonaws.com/atp-construct-runtime@sha256:…
-# → dist/templates/0.3.0/{atp-org.template.json, atp-construct.template.json, manifest.json}
+# → dist/templates/0.3.0/{atp-org,atp-user,atp-construct}.template.json, manifest.json
 ```
 
 Synthesis fails if a template references a CDK asset, the bootstrap stack (its
@@ -235,24 +342,74 @@ must not expire images a deployed release still names).
 ## Provisioning an organization
 
 1. `CreateStack` `atp-org` from `atp-org.template.json` with `OrganizationSlug`,
-   `ParentDomain`, `CertificateArn`, `ExchangeUrl` (and `ProofRetentionDays` if a
-   Construct needs a TTL longer than 91 days). Read its outputs.
-2. For each Construct, `CreateStack` `atp-construct-<id>` from
-   `atp-construct.template.json` with `Capabilities=[CAPABILITY_IAM]`, `ConstructId`,
-   `Hostname`, `StateTableName`, `ProofBucketName`, `ExchangeUrl` from step 1, and
-   optionally `ConstructName`, `ProofTtlSeconds`, `ChallengeProbability`,
-   `MemorySize`, `Routes`, `RegistrarArn`. Leave `ImageUri` at its default.
-3. Put the Construct's Exchange API key: `secretsmanager:PutSecretValue` on
-   `ApiKeySecretArn`.
+   `ParentDomain`, `CertificateArn`, `ExchangeUrl`. Read its outputs.
+2. For each member who hosts Constructs (once per member), `CreateStack`
+   `atp-user-<user-id>` from `atp-user.template.json` with `UserId` and
+   `OrganizationSlug`. Read its outputs; then write the member's Exchange API key to
+   `ApiKeyParameterName` (`ssm:PutParameter`, `SecureString`, standard tier, the
+   default key).
+3. For each Construct, write its credentials to
+   `/atp/<user-id>/<construct-id>/<credential-name>` (`SecureString`, as above), then
+   `CreateStack` `atp-construct-<id>` from `atp-construct.template.json` with
+   `Capabilities=[CAPABILITY_IAM]`, `ConstructId`, `UserId` and `UserKeyArn` from
+   step 2, `Hostname`, `StateTableName`, `ProofBucketName`, `ExchangeUrl` from step 1,
+   and optionally `ConstructName`, `ChallengeProbability`, `MemorySize`, `Routes`,
+   `RegistrarArn`. Leave `ImageUri` at its default.
 4. Route SNI `<Hostname>` in Caddy to `RegionalDomainName:443` (once per organization).
 5. Register each Construct (below).
 
-Adding a Construct is step 2 (and 3, 5) again; removing one is `DeleteStack` of its
-stack (its key is retained; its Proofs stay in the bucket until their lifecycle).
+Adding a Construct is step 3 (and 5) again, and step 2 first for a member's first
+Construct; removing one is `DeleteStack` of its stack and deleting its parameters
+under `/atp/<user-id>/<construct-id>/` (its Proofs stay in the bucket until their
+lifecycle). After a member's last Construct is removed, `DeleteStack` of the member's
+user stack schedules the member's key for deletion (7 days); delete
+`/atp/<user-id>/exchange-api-key` too.
+
+## Reassigning a Construct to another member
+
+When a member leaves, an owner reassigns each of the member's Constructs to another
+member: the Construct keeps its `system_id` and history, and its registered key
+changes from the departed member's key to the new member's (spec §4.6). The Exchange's
+deployer orchestrates the steps; for Construct `<id>` from member `A` to member `B`:
+
+1. **Grant.** Update `atp-user-B` with `ReassignedRoleArns` set to `<id>`'s output
+   `RuntimeRoleArn` (comma-separated for several Constructs reassigned together). This
+   is the temporary permission: `kms:Sign` and `kms:GetPublicKey` **on B's key** for
+   that runtime role, which is still under `/atp-construct-runtime/A/`. On A's key the
+   role needs nothing new: it signs with A's key as before.
+2. **Invoke.** Invoke `<id>`'s function synchronously with
+
+   ```json
+   {"atp_construct": "change_key", "new_key_arn": "<atp-user-B KeyArn>", "retire_old": true}
+   ```
+
+   The runtime reads B's public key, derives its `kid`, and sends
+   `POST /systems/{id}/keys` (§4.6) with A's key and B's key both signing the
+   `key_proof` (A's authorizes the change, B's shows possession), retiring A's `kid` at
+   the time of the change plus `retire_after_seconds` (default `3600`; `0` retires it
+   at once). The call uses A's API key, the one the instance holds. The answer:
+   `{"changed": true, "system_id", "key": {kid, alg, public_key}, "previous_key": {…},
+   "retired": {"kid", "valid_until"}}`; `"changed": false` if the Construct already
+   uses B's key. The warm instance signs with B's key from then on; any other instance
+   keeps signing with A's key, still valid until `valid_until`.
+3. **Update.** Copy the Construct's credentials from `/atp/A/<id>/` to `/atp/B/<id>/`,
+   then update `atp-construct-<id>` with `UserId=B` and `UserKeyArn=<atp-user-B
+   KeyArn>` (every other parameter `UsePreviousValue`), within the retirement delay.
+   `RuntimeRole` is replaced (its path moves to `/atp-construct-runtime/B/`, which
+   the change set shows as `Replacement: True`, expected here) and the function's
+   environment now names B's key and parameters.
+4. **Revoke.** Update `atp-user-B` with `ReassignedRoleArns` empty, and delete
+   `/atp/A/<id>/`. When A hosts no Construct any more, delete `atp-user-A` (the key
+   is scheduled for deletion; the Exchange's key history keeps its public key) and
+   `/atp/A/exchange-api-key`.
+
+Until step 3 the Construct still reads A's API key, so the Exchange must keep A's API
+key valid for the change (or write B's API key into A's parameter for the duration).
 
 ## Upgrading to release N+1
 
-Organization stack first, then each Construct stack, each by a change set:
+Organization stack first, then the user stacks, then each Construct stack, each by a
+change set:
 
 1. `CreateChangeSet` (`ChangeSetType=UPDATE`) with
    `TemplateURL=…/atp-python/<N+1>/<file>` and every parameter
@@ -262,29 +419,69 @@ Organization stack first, then each Construct stack, each by a change set:
    `Capabilities=[CAPABILITY_IAM]`. A parameter new in N+1 takes its default unless
    given.
 2. `DescribeChangeSet`: refuse to execute if any change has `Replacement` `True` or
-   `Conditional` for `Domain`, `State`, `Proofs` (organization) or `Key`,
-   `RuntimeRole` (Construct): a replaced key means a new registered key, a replaced
-   bucket or table loses Proofs. Within contract v2 logical ids are stable; a release
-   only replaces `Deployment<hash>` (so that the stage is redeployed).
+   `Conditional` for `Domain`, `State`, `Proofs` (organization), `Key` (user), or
+   `RuntimeRole` (Construct, outside a reassignment): a replaced key means a new
+   registered key, a replaced bucket or table loses Proofs. Within contract v3 logical
+   ids are stable; a release only replaces `Deployment<hash>` (so that the stage is
+   redeployed).
 3. `ExecuteChangeSet` and wait for `UPDATE_COMPLETE`. On failure CloudFormation rolls
    back to release N. To go back later, run the same steps with release N's template
    and image.
 
-A template contract other than `2` (manifest `template_contract`) is not an in-place
+A template contract other than `3` (manifest `template_contract`) is not an in-place
 upgrade; its release notes describe the migration.
+
+## Upgrade notes from contract v2
+
+Contract v2 gave each Construct a dedicated KMS key (`kid` `kms-1`), dedicated Secrets
+Manager secrets (`atp/exchange/<id>/api-key`, `atp/construct/<id>/*`), a
+`ProofRetentionDays` parameter (organization) and a `ProofTtlSeconds` parameter
+(Construct), and runtime roles directly under `/atp-construct-runtime/`. Contract v3
+moves keys to members, secrets to Parameter Store, and fixes retention. Contract v2
+was never part of a release; a stack deployed from a development build migrates as
+follows (per organization):
+
+1. Update `atp-org` to v3: `ProofRetentionDays` is gone; Object Lock's default
+   retention becomes 31 days and the lifecycle 31 days (objects already written keep
+   their retention dates).
+2. Create `atp-user-<user-id>` for each member who hosts Constructs, and write each
+   member's API key and each Construct's credentials to Parameter Store (the layout
+   above).
+3. For each Construct, update its stack to v3 with `UserId` and `UserKeyArn`
+   (`ProofTtlSeconds` is gone; the TTL becomes 30 days). The v2 key `Key` leaves the
+   stack but stays in KMS (`DeletionPolicy: Retain`); the v2 secret is deleted;
+   `RuntimeRole` is replaced under `/atp-construct-runtime/<user-id>/`. From here
+   until step 5 the Construct signs with a key the Exchange does not have, so its
+   signatures do not verify: migrate in a quiet period.
+4. Grant the new runtime role (output `RuntimeRoleArn`) `kms:Sign` and
+   `kms:GetPublicKey` **on the v2 key**: its key policy admits only the deleted v2 role
+   and denies `kms:Sign` to every other principal, so replace it (`kms:PutKeyPolicy`,
+   which the account holds) with one whose signing statement names the new role.
+5. Invoke the function with
+
+   ```json
+   {"atp_construct": "change_key", "new_key_arn": "<UserKeyArn>",
+    "current_key_arn": "<v2 KeyArn>", "current_kid": "kms-1",
+    "retire_old": true, "retire_after_seconds": 0}
+   ```
+
+   (`current_key_arn` names the authorizing key when the stack no longer does).
+6. Schedule the v2 key's deletion (`kms:ScheduleKeyDeletion`, 7 days) and delete the
+   v2 secrets left behind, if any.
 
 ## Registration contract
 
-Unchanged from the previous contract. Invoke the function synchronously:
+Unchanged from contract v2 except for the `kid`. Invoke the function synchronously:
 
 ```
 lambda:Invoke  FunctionName=<FunctionArn>  InvocationType=RequestResponse
 Payload: {"atp_construct": "register"}
 ```
 
-On a new instance the Construct reads its API key, builds the registration
-(`name`, `type: "construct"`, `url: <Url>`, `proof_ttl_seconds`, `keys: [{kid:
-"kms-1", alg: "ML-DSA-65", public_key}]`), signs the `key_proof` with its KMS key (spec
+On a new instance the Construct reads its member's API key, builds the registration
+(`name`, `type: "construct"`, `url: <Url>`, `proof_ttl_seconds: 2592000`, `keys: [{kid:
+"kms-<12 hex digits>", alg: "ML-DSA-65", public_key}]`, the `kid` derived from the
+member's public key), signs the `key_proof` with the member's KMS key (spec
 §4.5: `"atp-key-proof|"` + the RFC 8785 JSON of the request without `key_proof`), and
 POSTs it to `<ExchangeUrl>/api/v1/register` with the API key. Registration is
 idempotent at the Exchange; a warm instance answers from the registration it already
@@ -298,12 +495,13 @@ The answer:
   "system_id": "…", "system_uri": "…", "did": "did:web:…",
   "registered_at": "2026-…Z",
   "url": "https://acme.aiquilibria.net/gateway", "url_verified": false,
-  "proof_ttl_seconds": 7776000,
-  "key": {"kid": "kms-1", "alg": "ML-DSA-65", "public_key": "<base64url, raw>"}
+  "proof_ttl_seconds": 2592000,
+  "key": {"kid": "kms-3f0c9a1b2d4e", "alg": "ML-DSA-65", "public_key": "<base64url, raw>"}
 }
 ```
 
-`key.public_key` must equal the raw key in `kms:GetPublicKey` of `KeyArn`. A failure
+`key.public_key` is the member's public key; the same member's other Constructs
+register the same key under the same `kid`. A failure
 (no API key yet, the Exchange refusing the request) comes back as a Lambda function
 error (`FunctionError: Unhandled`) whose payload names the exception; fix the cause
 and invoke again.

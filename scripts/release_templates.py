@@ -1,10 +1,11 @@
 """
 Synthesize the CloudFormation templates of hosted Constructs for a release
-(template contract v2, ``deploy/aws/HOSTED.md``).
+(template contract v3, ``deploy/aws/HOSTED.md``).
 
 Writes ``<out>/<version>/``:
 
 - ``atp-org.template.json``: the organization template;
+- ``atp-user.template.json``: the user template (a member's signing key);
 - ``atp-construct.template.json``: the Construct template, whose ``ImageUri``
   parameter defaults to ``--image-uri`` (the release's runtime image, by digest);
 - ``manifest.json``: the release, its image, and the SHA-256 of each template.
@@ -65,6 +66,7 @@ def release(version: str, image_uri: str | None, out: Path) -> Path:
         "image_digest": image_uri.rsplit("@", 1)[1] if image_uri else None,
         "templates": {
             "organization": hosted.ORG_TEMPLATE,
+            "user": hosted.USER_TEMPLATE,
             "construct": hosted.CONSTRUCT_TEMPLATE,
         },
         "sha256": digests,

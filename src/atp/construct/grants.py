@@ -42,7 +42,8 @@ serving it (spec §4.3):
 policy, the operator's constraints on ``args``) and ``max_depth`` are the defaults
 the Construct grants the capability with (``Grant``); a narrower grant may be
 chosen per Task. A secret named ``crm`` is read from ``ATP_SECRET_CRM`` by the local
-backend and from Secrets Manager (``atp/construct/crm``) by the AWS backend.
+backend and from Parameter Store (``/atp/construct/crm`` in the self-deploy stack,
+``/atp/<user-id>/<construct-id>/crm`` when hosted) by the AWS backend.
 """
 
 import json

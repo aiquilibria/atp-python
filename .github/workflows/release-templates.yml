@@ -1,7 +1,7 @@
-# Release the hosted Construct templates (template contract v2, deploy/aws/HOSTED.md).
+# Release the hosted Construct templates (template contract v3, deploy/aws/HOSTED.md).
 #
 # On a version tag vX.Y.Z: build the arm64 runtime image (deploy/aws/Dockerfile) and
-# push it to the Exchange's ECR repository, record its digest, synthesize the two
+# push it to the Exchange's ECR repository, record its digest, synthesize the three
 # CloudFormation templates with ImageUri defaulting to that digest, lint them with
 # cfn-lint (scripts/lint_templates.sh), and upload them with a manifest to
 # s3://<releases bucket>/atp-python/<version>/.
@@ -119,13 +119,15 @@ jobs:
         run: |
           scripts/lint_templates.sh \
             "dist/templates/$VERSION/atp-org.template.json" \
+            "dist/templates/$VERSION/atp-user.template.json" \
             "dist/templates/$VERSION/atp-construct.template.json"
 
       - name: Upload the templates
         run: |
           set -euo pipefail
           # The manifest last: its presence marks a complete release.
-          for name in atp-org.template.json atp-construct.template.json manifest.json; do
+          for name in atp-org.template.json atp-user.template.json \
+              atp-construct.template.json manifest.json; do
             aws s3 cp "dist/templates/$VERSION/$name" \
               "s3://$RELEASES_BUCKET/atp-python/$VERSION/$name" \
               --content-type application/json

@@ -74,7 +74,7 @@ DEFAULT_PROOF_TTL = 90 * 86400
 DEFAULT_CHALLENGE_PROBABILITY = 0.1
 DEFAULT_RETIRE_AFTER = 3600
 KMS_KID = "kms-1"  # the kid deploy/aws registers its KMS key under
-SECRET_PREFIX = "atp/construct/"  # where deploy/aws keeps credentials of proxied services
+PARAMETER_PREFIX = "/atp/construct/"  # deploy/aws: Parameter Store path of the credentials
 CDK_VERSION = "2.1149.0"
 REPOSITORY = "https://github.com/aiquilibria/atp-python"
 BACKENDS = ("local", "aws")
@@ -750,17 +750,18 @@ def deploy_steps(config: ConstructConfig, grants: GrantsFile, account: str, regi
         "# 4. Once per account and region",
         f"{cdk} bootstrap aws://{account}/{region}",
         "",
-        "# 5. Deploy (outputs: ConstructUrl, SigningKeyArn, ApiKeySecret, StateTable, ProofBucket)",
+        "# 5. Deploy (outputs: ConstructUrl, SigningKeyArn, ApiKeyParameter, StateTable, ProofBucket)",
         f"AWS_REGION={region} {cdk} deploy AtpConstruct \\\n  " + " \\\n  ".join(context),
         "",
         "# 6. The Exchange API key, and the credential of each proxied service",
-        f"aws secretsmanager put-secret-value --secret-id {SECRET_PREFIX}exchange-api-key "
-        f'--secret-string "${API_KEY_ENV}"',
+        "#    (SecureString parameters, encrypted with the AWS managed key aws/ssm)",
+        f"aws ssm put-parameter --name {PARAMETER_PREFIX}exchange-api-key --type SecureString "
+        f'--overwrite --value "${API_KEY_ENV}"',
     ]
     for name in grants.secrets():
         out.append(
-            f"aws secretsmanager create-secret --name {SECRET_PREFIX}{name} "
-            f'--secret-string "$ATP_SECRET_{name.upper().replace("-", "_")}"'
+            f"aws ssm put-parameter --name {PARAMETER_PREFIX}{name} --type SecureString "
+            f'--overwrite --value "$ATP_SECRET_{name.upper().replace("-", "_")}"'
         )
     out += ["", f"# 7. The key the function signs with: the stack's KMS key, kid {KMS_KID}"]
     if config.key["kind"] == "kms" and config.key.get("arn"):

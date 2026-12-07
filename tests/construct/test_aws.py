@@ -1,4 +1,4 @@
-"""AWS backend of the Construct runtime. DynamoDB, S3 Object Lock, Secrets Manager, and
+"""AWS backend of the Construct runtime. DynamoDB, S3 Object Lock, SSM Parameter Store, and
 EventBridge Scheduler run on moto; moto's KMS has no ML-DSA keys, so ``KmsSigner`` is
 tested with botocore's Stubber (exact request parameters) and with a botocore hook that
 signs with a local ML-DSA-65 key (requests still validated against the KMS model)."""
@@ -29,6 +29,7 @@ from atp.construct import (  # noqa: E402
 from atp.construct.ports import ConditionFailedError  # noqa: E402
 from atp.construct.stores import ObjectProofStore  # noqa: E402
 from atp.core.exceptions import ATPProofExpiredError, ATPStorageError  # noqa: E402
+from atp.core.hashing import canonical_timestamp  # noqa: E402
 from atp.core.proof import (  # noqa: E402
     build_invocation,
     build_outcome,
@@ -43,6 +44,7 @@ REGION = "us-east-1"
 TABLE, BUCKET = "atp-construct", "atp-construct-proofs"
 FUNCTION_ARN = "arn:aws:lambda:us-east-1:123456789012:function:atp-construct"
 ROLE_ARN = "arn:aws:iam::123456789012:role/atp-construct-scheduler"
+USER = "0f8e3c1a-5b2d-4e6f-9a7b-1c2d3e4f5a6b"
 
 
 class Clock:
@@ -75,22 +77,31 @@ def aws_env(monkeypatch):
         yield {
             "dynamodb": dynamodb,
             "s3": s3,
-            "secretsmanager": boto3.client("secretsmanager", region_name=REGION),
+            "ssm": boto3.client("ssm", region_name=REGION),
             "scheduler": boto3.client("scheduler", region_name=REGION),
         }
 
 
 class FakeKms:
-    """Answers KMS GetPublicKey and Sign for one ML-DSA-65 key, after botocore validated
-    the request against the KMS model."""
+    """Answers KMS GetPublicKey and Sign for ML-DSA-65 keys, after botocore validated
+    the request against the KMS model: ``key`` for any key id, or the key ``add``ed
+    under an id."""
 
     def __init__(self) -> None:
         self.key = mldsa.MLDSA65PrivateKey.generate()
         self.public_der = self.key.public_key().public_bytes(
             Encoding.DER, PublicFormat.SubjectPublicKeyInfo
         )
+        self.others: dict[str, mldsa.MLDSA65PrivateKey] = {}
         self.signs: list[dict] = []
         self._params: dict = {}
+
+    def add(self, key_id: str) -> mldsa.MLDSA65PrivateKey:
+        self.others[key_id] = mldsa.MLDSA65PrivateKey.generate()
+        return self.others[key_id]
+
+    def _key(self) -> mldsa.MLDSA65PrivateKey:
+        return self.others.get(self._params["KeyId"], self.key)
 
     def install(self, client) -> None:
         client.meta.events.register("before-parameter-build.kms.*", self._remember)
@@ -103,7 +114,9 @@ class FakeKms:
     def _get_public_key(self, **kwargs):
         return AWSResponse(None, 200, {}, None), {
             "KeyId": self._params["KeyId"],
-            "PublicKey": self.public_der,
+            "PublicKey": self._key()
+            .public_key()
+            .public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo),
             "KeySpec": "ML_DSA_65",
             "KeyUsage": "SIGN_VERIFY",
             "SigningAlgorithms": ["ML_DSA_SHAKE_256"],
@@ -113,11 +126,12 @@ class FakeKms:
         params = self._params
         self.signs.append(params)
         assert params["SigningAlgorithm"] == "ML_DSA_SHAKE_256"
+        key = self._key()
         if params["MessageType"] == "RAW":
-            signature = self.key.sign(params["Message"])
+            signature = key.sign(params["Message"])
         else:
             assert params["MessageType"] == "EXTERNAL_MU" and len(params["Message"]) == 64
-            signature = self.key.sign_mu(params["Message"])
+            signature = key.sign_mu(params["Message"])
         return AWSResponse(None, 200, {}, None), {
             "KeyId": params["KeyId"],
             "Signature": signature,
@@ -222,13 +236,34 @@ async def test_proof_existence_and_expiry_come_from_the_index(aws_env):
     assert len(gets) == 1
 
 
-def test_secrets_manager(aws_env):
-    sm = aws_env["secretsmanager"]
-    sm.create_secret(Name="atp/crm", SecretString=json.dumps({"Authorization": "Bearer t"}))
-    secrets = aws.SecretsManagerSecrets(client=sm, prefix="atp/")
+def test_parameter_store_secure_strings_cached(aws_env):
+    ssm = aws_env["ssm"]
+    prefix = f"/atp/{USER}/gateway/"
+    ssm.put_parameter(
+        Name=prefix + "crm",
+        Type="SecureString",
+        Value=json.dumps({"Authorization": "Bearer t"}),
+    )
+    reads: list[dict] = []
+    ssm.meta.events.register(
+        "before-parameter-build.ssm.GetParameter", lambda params, **kw: reads.append(params)
+    )
+    clock = Clock(0.0)
+    secrets = aws.ParameterStoreSecrets(client=ssm, prefix=prefix, ttl=300, clock=clock)
     assert json.loads(secrets.get("crm")) == {"Authorization": "Bearer t"}
+    assert reads == [{"Name": prefix + "crm", "WithDecryption": True}]
+    # Cached: standard parameters share a throughput limit.
+    ssm.put_parameter(Name=prefix + "crm", Type="SecureString", Value="rotated", Overwrite=True)
+    assert json.loads(secrets.get("crm")) == {"Authorization": "Bearer t"}
+    assert len(reads) == 1
+    clock.now += 301
+    assert secrets.get("crm") == "rotated"
+    assert len(reads) == 2
     with pytest.raises(KeyError):
         secrets.get("absent")
+    with pytest.raises(KeyError):  # a miss is not cached
+        secrets.get("absent")
+    assert len(reads) == 4
 
 
 def test_eventbridge_scheduler(aws_env):
@@ -312,12 +347,12 @@ def test_kms_signer_refuses_other_keys():
 def env_for(**extra) -> dict[str, str]:
     return {
         "ATP_EXCHANGE_URL": "https://exchange.test",
-        "ATP_API_KEY_SECRET": "atp/exchange-api-key",
+        "ATP_API_KEY_PARAMETER": f"/atp/{USER}/exchange-api-key",
         "ATP_TABLE": TABLE,
         "ATP_BUCKET": BUCKET,
         "ATP_KMS_KEY_ID": "alias/atp-construct",
         "ATP_KID": "kms-1",
-        "ATP_SECRET_PREFIX": "atp/",
+        "ATP_PARAMETER_PREFIX": f"/atp/{USER}/gateway/",
         "ATP_SCHEDULER_ROLE_ARN": ROLE_ARN,
         "ATP_PROOF_TTL_SECONDS": "3600",
         "ATP_HOLD_SECONDS": "0.2",
@@ -336,9 +371,9 @@ def env_for(**extra) -> dict[str, str]:
 
 
 def aws_clients(aws_env, fake_kms: FakeKms) -> dict:
-    sm = aws_env["secretsmanager"]
-    sm.create_secret(Name="atp/exchange-api-key", SecretString="test-key")
-    sm.create_secret(Name="atp/crm", SecretString=CRM_TOKEN)
+    ssm = aws_env["ssm"]
+    ssm.put_parameter(Name=f"/atp/{USER}/exchange-api-key", Type="SecureString", Value="test-key")
+    ssm.put_parameter(Name=f"/atp/{USER}/gateway/crm", Type="SecureString", Value=CRM_TOKEN)
     kms = boto3.client("kms", region_name=REGION)
     fake_kms.install(kms)
     return {**aws_env, "kms": kms}
@@ -589,3 +624,149 @@ def test_register_event_and_first_invocation(aws_env, router, exchange, monkeypa
         rest_event("POST", "/other/x", {"content-type": "application/json"}, b"{}"), Context()
     )
     assert outside["statusCode"] == 404
+
+
+# ---------------------------------------------------------------------------
+# Key change (reassignment to another user's key)
+# ---------------------------------------------------------------------------
+
+NEW_KEY_ARN = "arn:aws:kms:us-east-1:123456789012:key/22222222-2222-2222-2222-222222222222"
+
+
+def test_kid_derived_from_the_key_when_unset(aws_env, router, exchange, monkeypatch):
+    monkeypatch.setattr(aws, "_app", None)
+    fake_kms = FakeKms()
+    env = hosted_env()
+    del env["ATP_KID"]
+    app = asyncio.run(
+        aws.app_from_env(env, clients=aws_clients(aws_env, fake_kms), function_arn=FUNCTION_ARN)
+    )
+    raw = fake_kms.key.public_key().public_bytes_raw()
+    kid = aws.kms_kid(raw)
+    assert kid.startswith("kms-") and len(kid) == 16
+    assert app.construct.signer.kid == kid
+    assert [k["kid"] for k in exchange.systems[app.construct.system_id]["keys"]] == [kid]
+
+
+async def test_change_key_registers_the_new_key_and_retires_the_old(
+    aws_env, router, exchange, services, agent, clock, monkeypatch
+):
+    """An owner reassigns a departed member's Construct: the runtime adds the new
+    user's key (proof by the current key and the new one) and retires the current one."""
+    monkeypatch.setattr(aws, "_app", None)
+    monkeypatch.setattr(aws, "_registration", None)
+    fake_kms = FakeKms()
+    new_private = fake_kms.add(NEW_KEY_ARN)
+    app = await aws.app_from_env(
+        hosted_env(), clients=aws_clients(aws_env, fake_kms), function_arn=FUNCTION_ARN
+    )
+    construct = app.construct
+    system = exchange.systems[construct.system_id]
+    old_kid = construct.signer.kid
+    now = datetime.now(UTC).replace(microsecond=0)
+
+    answer = await aws.change_key(
+        app,
+        {"atp_construct": "change_key", "new_key_arn": NEW_KEY_ARN, "retire_old": True},
+        now=now,
+    )
+    new_kid = aws.kms_kid(new_private.public_key().public_bytes_raw())
+    assert answer["changed"] is True and answer["system_id"] == construct.system_id
+    assert answer["key"]["kid"] == new_kid and answer["previous_key"]["kid"] == old_kid
+    until = now + timedelta(seconds=aws.DEFAULT_RETIRE_AFTER_SECONDS)
+    assert answer["retired"] == {"kid": old_kid, "valid_until": canonical_timestamp(until)}
+    keys = {k["kid"]: k for k in system["keys"]}
+    assert set(keys) == {old_kid, new_kid}
+    assert keys[old_kid]["valid_until"] == canonical_timestamp(until)
+    assert "valid_until" not in keys[new_kid]
+    # The key_proof: the current key authorizes, the new key shows possession.
+    proofs = [s for s in fake_kms.signs if s["Message"].startswith(b"atp-key-proof|")]
+    assert [s["KeyId"] for s in proofs[-2:]] == ["alias/atp-construct", NEW_KEY_ARN]
+
+    # This instance now signs with the new key: a served call commits with it.
+    assert construct.signer.kid == new_kid and construct.signer.key_id == NEW_KEY_ARN
+    assert aws.registration_result(app)["key"]["kid"] == new_kid
+    opened = await construct.open_task(
+        agent_target(agent),
+        {"q": "contacts"},
+        [Grant("/crm/contacts/read", [["==", ".region", "EU"]])],
+        deadline=datetime.now(UTC) + timedelta(minutes=10),
+    )
+    headers, body = agent.signed_http(
+        construct.did, opened.delegations, "/crm/contacts/read", {"region": "EU"}, new_task_id()
+    )
+    event = rest_event("POST", "/gateway/crm/contacts/read", headers, body)
+    served = await aws.handle_lambda_event(event, app, path_prefix="/gateway")
+    assert served["statusCode"] == 200, served
+    assert fake_kms.signs[-1]["KeyId"] == NEW_KEY_ARN
+
+    # Again with the key now in use: nothing changes.
+    again = await aws.handle_lambda_event(
+        {"atp_construct": "change_key", "new_key_arn": NEW_KEY_ARN}, app
+    )
+    assert again["changed"] is False and len(system["keys"]) == 2
+
+
+async def test_change_key_without_retiring(aws_env, router, exchange, monkeypatch):
+    monkeypatch.setattr(aws, "_app", None)
+    monkeypatch.setattr(aws, "_registration", None)
+    fake_kms = FakeKms()
+    fake_kms.add(NEW_KEY_ARN)
+    app = await aws.app_from_env(
+        hosted_env(), clients=aws_clients(aws_env, fake_kms), function_arn=FUNCTION_ARN
+    )
+    answer = await aws.handle_lambda_event(
+        {"atp_construct": "change_key", "new_key_arn": NEW_KEY_ARN, "retire_old": False}, app
+    )
+    assert answer["changed"] is True and answer["retired"] is None
+    keys = exchange.systems[app.construct.system_id]["keys"]
+    assert len(keys) == 2 and not any(k.get("valid_until") for k in keys)
+    with pytest.raises(ValueError, match="new_key_arn"):
+        await aws.handle_lambda_event({"atp_construct": "change_key"}, app)
+    with pytest.raises(ValueError, match="must not be negative"):
+        await aws.change_key(
+            app, {"new_key_arn": "other", "retire_old": True, "retire_after_seconds": -1}
+        )
+
+
+async def test_change_key_from_a_key_the_stack_no_longer_names(
+    aws_env, router, exchange, monkeypatch
+):
+    """A migration from contract v2: the stack already points at the member's key, and
+    the Construct's registered key (the v2 key, kid kms-1) authorizes the change."""
+    monkeypatch.setattr(aws, "_app", None)
+    monkeypatch.setattr(aws, "_registration", None)
+    fake_kms = FakeKms()
+    old_arn = "arn:aws:kms:us-east-1:123456789012:key/11111111-1111-1111-1111-111111111111"
+    fake_kms.add(old_arn)
+    clients = aws_clients(aws_env, fake_kms)
+    # Registered with the v2 key...
+    app = await aws.app_from_env(
+        hosted_env(ATP_KMS_KEY_ID=old_arn), clients=clients, function_arn=FUNCTION_ARN
+    )
+    system_id = app.construct.system_id
+    # ...then the instance after the stack update signs with the member's key.
+    monkeypatch.setattr(aws, "_app", None)
+    env = hosted_env(ATP_KMS_KEY_ID=NEW_KEY_ARN)
+    del env["ATP_KID"]
+    fake_kms.add(NEW_KEY_ARN)
+    app = await aws.app_from_env(env, clients=clients, function_arn=FUNCTION_ARN)
+    assert app.construct.system_id == system_id
+    assert [k["kid"] for k in exchange.systems[system_id]["keys"]] == ["kms-1"]
+    answer = await aws.handle_lambda_event(
+        {
+            "atp_construct": "change_key",
+            "new_key_arn": NEW_KEY_ARN,
+            "current_key_arn": old_arn,
+            "current_kid": "kms-1",
+            "retire_old": True,
+            "retire_after_seconds": 0,
+        },
+        app,
+    )
+    assert answer["changed"] is True
+    assert answer["previous_key"]["kid"] == "kms-1"
+    assert answer["key"]["kid"] == app.construct.signer.kid
+    keys = {k["kid"]: k for k in exchange.systems[system_id]["keys"]}
+    assert set(keys) == {"kms-1", app.construct.signer.kid}
+    assert keys["kms-1"]["valid_until"] == answer["retired"]["valid_until"]

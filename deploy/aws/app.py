@@ -11,8 +11,10 @@ Resources:
   retained until its ``expires_at`` (§5.1); a one-day default retention covers any
   object written without its date. The runtime has no ``s3:ListBucket``: whether a
   Proof exists and when it expires is recorded in the table.
-- Secrets Manager: the Exchange API key, and credentials of proxied services under
-  ``atp/construct/`` (their values are set by the operator, never in this template).
+- SSM Parameter Store: the Exchange API key ``/atp/construct/exchange-api-key`` and
+  credentials of proxied services under ``/atp/construct/``, ``SecureString``
+  parameters with the AWS managed key, put by the operator (CloudFormation cannot
+  create a ``SecureString``, and their values never appear in this template).
 - EventBridge Scheduler role: one-time schedules that close Tasks whose agent never
   returns and retry pending commits.
 - Lambda (container image of this repository, ``Dockerfile``: Debian 13 with OpenSSL 3.5,
@@ -44,11 +46,10 @@ from aws_cdk import aws_iam as iam
 from aws_cdk import aws_kms as kms
 from aws_cdk import aws_lambda as lambda_
 from aws_cdk import aws_s3 as s3
-from aws_cdk import aws_secretsmanager as secretsmanager
 from constructs import Construct
 
 FUNCTION_NAME = "atp-construct"
-SECRET_PREFIX = "atp/construct/"
+PARAMETER_PREFIX = "/atp/construct/"
 SCHEDULE_PREFIX = "atp-"
 REPO_ROOT = str(Path(__file__).resolve().parents[2])
 
@@ -124,13 +125,6 @@ class ConstructStack(Stack):
             ],
         )
 
-        api_key = secretsmanager.Secret(
-            self,
-            "ExchangeApiKey",
-            secret_name=SECRET_PREFIX + "exchange-api-key",
-            description="ATP Exchange API key of the Construct (set the value after deploy)",
-        )
-
         function_arn = self.format_arn(
             service="lambda",
             resource="function",
@@ -163,8 +157,8 @@ class ConstructStack(Stack):
             environment={
                 "ATP_EXCHANGE_URL": exchange_url,
                 "ATP_CONSTRUCT_NAME": ctx("atp:constructName") or "construct",
-                "ATP_API_KEY_SECRET": api_key.secret_name,
-                "ATP_SECRET_PREFIX": SECRET_PREFIX,
+                "ATP_API_KEY_PARAMETER": PARAMETER_PREFIX + "exchange-api-key",
+                "ATP_PARAMETER_PREFIX": PARAMETER_PREFIX,
                 "ATP_TABLE": table.table_name,
                 "ATP_BUCKET": proofs.bucket_name,
                 "ATP_KMS_KEY_ID": key.attr_arn,
@@ -199,15 +193,16 @@ class ConstructStack(Stack):
         function.add_to_role_policy(
             iam.PolicyStatement(actions=["kms:Sign", "kms:GetPublicKey"], resources=[key.attr_arn])
         )
+        # The AWS managed key aws/ssm decrypts for the account's principals through
+        # SSM: ssm:GetParameter alone, on these parameters, confines reading them.
         function.add_to_role_policy(
             iam.PolicyStatement(
-                actions=["secretsmanager:GetSecretValue"],
+                actions=["ssm:GetParameter"],
                 resources=[
                     self.format_arn(
-                        service="secretsmanager",
-                        resource="secret",
-                        resource_name=SECRET_PREFIX + "*",
-                        arn_format=cdk.ArnFormat.COLON_RESOURCE_NAME,
+                        service="ssm",
+                        resource="parameter",
+                        resource_name=PARAMETER_PREFIX.lstrip("/") + "*",
                     )
                 ],
             )
@@ -241,7 +236,7 @@ class ConstructStack(Stack):
 
         cdk.CfnOutput(self, "ConstructUrl", value=url.url)
         cdk.CfnOutput(self, "SigningKeyArn", value=key.attr_arn)
-        cdk.CfnOutput(self, "ApiKeySecret", value=api_key.secret_name)
+        cdk.CfnOutput(self, "ApiKeyParameter", value=PARAMETER_PREFIX + "exchange-api-key")
         cdk.CfnOutput(self, "StateTable", value=table.table_name)
         cdk.CfnOutput(self, "ProofBucket", value=proofs.bucket_name)
 

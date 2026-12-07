@@ -247,18 +247,18 @@ key-value store with conditional writes, an object store with retention, secrets
 |---|---|---|
 | Key-value store | SQLite (stdlib; atomic conditional statements) | DynamoDB conditional `PutItem`, TTL |
 | Object store | files, create-only, retention lock | S3 Object Lock (`COMPLIANCE`), `If-None-Match` |
-| Secrets | mapping or `ATP_SECRET_*` variables | Secrets Manager |
+| Secrets | mapping or `ATP_SECRET_*` variables | SSM Parameter Store `SecureString`, cached |
 | Signer | `SigningKey` | KMS `ML_DSA_65` (`RAW`, or `EXTERNAL_MU` above 4096 bytes) |
 | Scheduler | in-process timers | EventBridge Scheduler one-time schedules |
 
 `deploy/aws` holds an AWS CDK app (Lambda container behind a function URL, DynamoDB,
-S3 with Object Lock in `COMPLIANCE` mode, a KMS ML-DSA-65 key, Secrets Manager, and a
+S3 with Object Lock in `COMPLIANCE` mode, a KMS ML-DSA-65 key, Parameter Store, and a
 scheduler role, with a function policy limited to the calls the runtime makes on those
 resources); `atp.construct.aws.lambda_handler` is the function's entry point. Hosted
 Constructs (one organization account, N Constructs behind an API Gateway custom domain
-with post-quantum TLS) are deployed instead from two CloudFormation templates released
-with each version (`scripts/release_templates.py`; Template contract v2 in
-`deploy/aws/HOSTED.md`).
+with post-quantum TLS, one signing key per member who hosts Constructs) are deployed
+instead from three CloudFormation templates released with each version
+(`scripts/release_templates.py`; Template contract v3 in `deploy/aws/HOSTED.md`).
 
 ```bash
 # The image: Debian 13 (OpenSSL 3.5) with the Lambda runtime interface client, from uv.lock.
@@ -387,8 +387,8 @@ default) behind such a proxy.
 **AWS.** `atp-construct init --backend aws …` and then `atp-construct deploy-info
 --account … --region …` print the steps for `deploy/aws`: build the image, `cdk deploy`
 with `-c atp:exchangeUrl=… -c atp:constructName=… -c atp:routes='<grants as JSON>' …`,
-store the Exchange API key and each proxied credential in Secrets Manager under
-`atp/construct/`, and register the stack's KMS key (output `SigningKeyArn`, kid
+store the Exchange API key and each proxied credential as `SecureString` parameters
+under `/atp/construct/`, and register the stack's KMS key (output `SigningKeyArn`, kid
 `kms-1`). A Construct already registered with a file key adds the KMS key with
 `atp-construct rotate-key --kms-key-arn <SigningKeyArn> --new-kid kms-1`, since a
 re-registration leaves keys unchanged (§4.5).

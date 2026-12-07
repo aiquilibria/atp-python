@@ -8,7 +8,8 @@ AWS backend of the Construct runtime (extra ``aws``: ``pip install atp-python[aw
 ``S3ObjectStore``           S3 with Object Lock: ``PutObject`` with
                             ``If-None-Match: *`` and a retention date per object
                             (``COMPLIANCE`` by default); needs no ``ListBucket``
-``SecretsManagerSecrets``   AWS Secrets Manager: ``GetSecretValue``
+``ParameterStoreSecrets``   SSM Parameter Store: ``GetParameter`` of ``SecureString``
+                            parameters, cached per instance
 ``KmsSigner``               AWS KMS with a ``ML_DSA_65`` key (``SIGN_VERIFY``): ``Sign``
                             with ``ML_DSA_SHAKE_256``; messages up to 4096 bytes are
                             sent ``RAW``, longer ones as their 64-byte representative
@@ -21,7 +22,8 @@ AWS backend of the Construct runtime (extra ``aws``: ``pip install atp-python[aw
 
 ``lambda_handler`` serves HTTP calls with ``ConstructApp`` (a Lambda function URL,
 payload format 2.0, or an API Gateway REST API Lambda proxy integration, payload
-format 1.0), the scheduler's events, and the one-shot ``register`` event;
+format 1.0), the scheduler's events, the one-shot ``register`` event, and the
+``change_key`` event (a key change, spec §4.6);
 ``construct_from_env`` builds the Construct from the environment (see the
 deployments under ``deploy/aws``: ``app.py`` and ``HOSTED.md``).
 """
@@ -33,7 +35,7 @@ import json
 import os
 import time
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import boto3
@@ -187,27 +189,51 @@ class S3ObjectStore:
 
 
 # ---------------------------------------------------------------------------
-# Secrets Manager
+# Systems Manager Parameter Store
 # ---------------------------------------------------------------------------
 
 
-class SecretsManagerSecrets:
-    """A ``SecretStore`` in AWS Secrets Manager; ``name`` is a secret id under ``prefix``."""
+class ParameterStoreSecrets:
+    """
+    A ``SecretStore`` in SSM Parameter Store: ``name`` is the parameter
+    ``<prefix><name>``, read with ``GetParameter`` and ``WithDecryption`` (a
+    ``SecureString``; with the AWS managed key ``alias/aws/ssm`` the reader needs
+    ``ssm:GetParameter`` on the parameter and no KMS permission).
 
-    def __init__(self, *, client: Any = None, prefix: str = ""):
-        self.client = client or boto3.client("secretsmanager")
+    Values are cached for ``ttl`` seconds: standard parameters share a throughput
+    limit per account and region, and a credential is read on every proxied call.
+    A missing parameter raises ``KeyError`` and is not cached.
+    """
+
+    def __init__(
+        self,
+        *,
+        client: Any = None,
+        prefix: str = "",
+        ttl: float = 300.0,
+        clock: Any = time.monotonic,
+    ):
+        self.client = client or boto3.client("ssm")
         self.prefix = prefix
+        self.ttl = ttl
+        self._clock = clock
+        self._cache: dict[str, tuple[float, str]] = {}
 
     def get(self, name: str) -> str:
+        parameter = self.prefix + name
+        cached = self._cache.get(parameter)
+        now = self._clock()
+        if cached is not None and cached[0] > now:
+            return cached[1]
         try:
-            response = self.client.get_secret_value(SecretId=self.prefix + name)
+            response = self.client.get_parameter(Name=parameter, WithDecryption=True)
         except ClientError as e:
-            if _code(e) == "ResourceNotFoundException":
+            if _code(e) == "ParameterNotFound":
                 raise KeyError(name) from e
             raise
-        if "SecretString" in response:
-            return str(response["SecretString"])
-        return bytes(response["SecretBinary"]).decode("utf-8")
+        value = str(response["Parameter"]["Value"])
+        self._cache[parameter] = (now + self.ttl, value)
+        return value
 
 
 # ---------------------------------------------------------------------------
@@ -226,6 +252,15 @@ def external_mu(public_key: bytes, message: bytes, context: bytes = b"") -> byte
     return hashlib.shake_256(tr + bytes((0, len(context))) + context + message).digest(64)
 
 
+def kms_kid(public_key: bytes) -> str:
+    """
+    The ``kid`` derived from a raw public key: ``kms-`` and the first 12 hex digits
+    of its SHA-256. Every Construct that registers the key names it alike, and a
+    key change (a new key) always brings a new ``kid``.
+    """
+    return "kms-" + hashlib.sha256(public_key).hexdigest()[:12]
+
+
 class KmsSigner:
     """
     A ``Signer`` whose ML-DSA-65 private key stays in AWS KMS (spec §4.6).
@@ -233,7 +268,8 @@ class KmsSigner:
     Args:
         key_id: Key id, ARN, or alias of a KMS key with key spec ``ML_DSA_65`` and
             key usage ``SIGN_VERIFY``.
-        kid: The key identifier registered at the Exchange.
+        kid: The key identifier registered at the Exchange; ``None`` derives it
+            from the public key (``kms_kid``).
         client: A ``kms`` client.
         public_key: The raw public key, if known (skips ``GetPublicKey``).
     """
@@ -242,12 +278,11 @@ class KmsSigner:
         self,
         key_id: str,
         *,
-        kid: str = "k1",
+        kid: str | None = "k1",
         client: Any = None,
         public_key: bytes | None = None,
     ):
         self.key_id = key_id
-        self.kid = validate_kid(kid)
         self.alg = ML_DSA_65
         self.client = client or boto3.client("kms")
         if public_key is None:
@@ -259,6 +294,7 @@ class KmsSigner:
             loaded = load_der_public_key(response["PublicKey"])
             public_key = loaded.public_bytes_raw()  # type: ignore[union-attr]
         self.public_key = VerifyingKey(ML_DSA_65, public_key)
+        self.kid = validate_kid(kms_kid(public_key) if kid is None else kid)
 
     def __repr__(self) -> str:
         return f"KmsSigner(key_id={self.key_id!r}, kid={self.kid!r})"
@@ -358,16 +394,19 @@ def construct_from_env(
 
     ==============================  ================================================
     ``ATP_EXCHANGE_URL``            the Exchange
-    ``ATP_API_KEY_SECRET``          Secrets Manager id of the Exchange API key (or
-                                    ``ATP_API_KEY``)
+    ``ATP_API_KEY_PARAMETER``       Parameter Store name of the Exchange API key, a
+                                    ``SecureString`` (or ``ATP_API_KEY``)
     ``ATP_TABLE``, ``ATP_BUCKET``   the DynamoDB table and the Object Lock bucket
     ``ATP_TABLE_PREFIX``            prefix of this Construct's keys in a shared table
     ``ATP_PROOF_PREFIX``            prefix of its Proofs in the bucket (default
                                     ``proofs/``; ``proofs/<construct-id>/`` in a
                                     shared bucket)
     ``ATP_KMS_KEY_ID``, ``ATP_KID``  the ML-DSA-65 key and its registered ``kid``
+                                    (unset: derived from the key, ``kms_kid``)
     ``ATP_ROUTES``                  JSON list of routes (``routes_from_config``)
-    ``ATP_SECRET_PREFIX``           prefix of the credentials of proxied services
+    ``ATP_PARAMETER_PREFIX``        Parameter Store prefix of the credentials of
+                                    proxied services (``SecureString`` parameters)
+    ``ATP_PARAMETER_CACHE_SECONDS`` how long a parameter value is cached (300)
     ``ATP_SCHEDULER_ROLE_ARN``      role EventBridge Scheduler uses to invoke the
                                     function (no scheduler when unset);
                                     ``ATP_SCHEDULER_GROUP``
@@ -377,7 +416,7 @@ def construct_from_env(
     ==============================  ================================================
 
     ``clients`` maps service names (``dynamodb``, ``s3``, ``kms``,
-    ``secretsmanager``, ``scheduler``) to boto3 clients (default: new clients).
+    ``ssm``, ``scheduler``) to boto3 clients (default: new clients).
     """
     env = os.environ if env is None else env
     clients = dict(clients or {})
@@ -387,15 +426,16 @@ def construct_from_env(
             clients[name] = boto3.client(name)  # type: ignore[call-overload]
         return clients[name]
 
-    secrets = SecretsManagerSecrets(
-        client=client("secretsmanager"), prefix=env.get("ATP_SECRET_PREFIX", "")
+    cache = float(env.get("ATP_PARAMETER_CACHE_SECONDS", "300"))
+    secrets = ParameterStoreSecrets(
+        client=client("ssm"), prefix=env.get("ATP_PARAMETER_PREFIX", ""), ttl=cache
     )
     api_key = env.get("ATP_API_KEY")
-    if not api_key and env.get("ATP_API_KEY_SECRET"):
-        api_key = SecretsManagerSecrets(client=client("secretsmanager")).get(
-            env["ATP_API_KEY_SECRET"]
+    if not api_key and env.get("ATP_API_KEY_PARAMETER"):
+        api_key = ParameterStoreSecrets(client=client("ssm"), ttl=cache).get(
+            env["ATP_API_KEY_PARAMETER"]
         )
-    signer = KmsSigner(env["ATP_KMS_KEY_ID"], kid=env.get("ATP_KID", "k1"), client=client("kms"))
+    signer = KmsSigner(env["ATP_KMS_KEY_ID"], kid=env.get("ATP_KID") or None, client=client("kms"))
     ttl = int(env.get("ATP_PROOF_TTL_SECONDS", str(90 * 86400)))
     atp_client = ATPClient(
         ATPConfig(
@@ -450,6 +490,12 @@ _app: ConstructApp | None = None
 _registration: SystemRegistration | None = None
 
 REGISTER_EVENT = "register"  # {"atp_construct": "register"}: the one-shot registration
+# {"atp_construct": "change_key", "new_key_arn": …, "retire_old": true}: a key change
+CHANGE_KEY_EVENT = "change_key"
+# How long the replaced key stays valid after a change that retires it: the time the
+# deployer has to point the stack at the new key (cold instances still sign with the
+# key in ATP_KMS_KEY_ID until then).
+DEFAULT_RETIRE_AFTER_SECONDS = 3600
 
 
 async def app_from_env(
@@ -491,6 +537,63 @@ def registration_result(app: ConstructApp) -> dict[str, Any]:
         "url_verified": _registration.url_verified,
         "proof_ttl_seconds": _registration.proof_ttl_seconds,
         "key": registration_entry(app.construct.signer),
+    }
+
+
+async def change_key(
+    app: ConstructApp, event: Mapping[str, Any], *, now: datetime | None = None
+) -> dict[str, Any]:
+    """
+    Answer the ``change_key`` event: register the KMS key ``new_key_arn`` (its
+    ``kid`` derived from its public key) with ``POST /systems/{id}/keys`` (spec
+    §4.6), the ``key_proof`` signed by the current key (authorizing the change) and
+    by the new key (possession). With ``retire_old``, the current key is retired at
+    ``now`` plus ``retire_after_seconds`` (default one hour, ``0`` for at once).
+
+    The current key is the one this instance signs with, or ``current_key_arn``
+    (registered as ``current_kid``, default derived) when the stack already points
+    at the new key, as in a migration from template contract v2. The runtime role
+    needs ``kms:Sign`` and ``kms:GetPublicKey`` on both keys while the change runs
+    (``HOSTED.md``); afterward this instance signs with the new key. Changing to
+    the current key changes nothing.
+    """
+    construct = app.construct
+    signer = construct.signer
+    new_key_arn = event.get("new_key_arn")
+    if not isinstance(new_key_arn, str) or not new_key_arn:
+        raise ValueError("change_key needs new_key_arn, the ARN of an ML_DSA_65 KMS key")
+    if not isinstance(signer, KmsSigner):
+        raise TypeError("change_key needs a Construct that signs with a KMS key")
+    current = signer
+    if event.get("current_key_arn"):
+        kid = event.get("current_kid")
+        current = KmsSigner(
+            str(event["current_key_arn"]), kid=str(kid) if kid else None, client=signer.client
+        )
+    new = KmsSigner(new_key_arn, kid=None, client=signer.client)
+    if new.public_key.public_bytes == current.public_key.public_bytes:
+        return {"changed": False, "system_id": construct.system_id, "key": registration_entry(new)}
+    retire: dict[str, datetime] | None = None
+    if event.get("retire_old"):
+        delay = float(event.get("retire_after_seconds", DEFAULT_RETIRE_AFTER_SECONDS))
+        if delay < 0:
+            raise ValueError("retire_after_seconds must not be negative")
+        retire = {current.kid: (now or datetime.now(UTC)) + timedelta(seconds=delay)}
+    await construct.client.change_keys(add=[new], retire=retire, signed_by=current, now=now)
+    # Signed objects assert whole seconds (iat), and the new key is valid from the
+    # moment of the change: sign with it only from the next second.
+    await asyncio.sleep(1 - time.time() % 1)
+    construct.signer = new
+    return {
+        "changed": True,
+        "system_id": construct.system_id,
+        "key": registration_entry(new),
+        "previous_key": registration_entry(current),
+        "retired": (
+            {"kid": current.kid, "valid_until": canonical_timestamp(retire[current.kid])}
+            if retire
+            else None
+        ),
     }
 
 
@@ -537,7 +640,7 @@ async def handle_lambda_event(
 ) -> dict[str, Any]:
     """
     Answer an HTTP call (function URL or API Gateway proxy), handle a scheduled
-    event, or answer the one-shot ``register`` event.
+    event, or answer the one-shot ``register`` event or a ``change_key`` event.
 
     ``path_prefix`` (default: ``ATP_PATH_PREFIX``): the path under which this
     Construct is served, ``/<construct-id>`` when Constructs share a hostname; a
@@ -559,6 +662,8 @@ async def handle_lambda_event(
         }
     if event.get(EVENT) == REGISTER_EVENT:
         return registration_result(app)
+    if event.get(EVENT) == CHANGE_KEY_EVENT:
+        return await change_key(app, event)
     return await app.handle_event(event)
 
 
@@ -577,10 +682,12 @@ __all__ = [
     "EventBridgeScheduler",
     "KmsSigner",
     "S3ObjectStore",
-    "SecretsManagerSecrets",
+    "ParameterStoreSecrets",
     "app_from_env",
+    "change_key",
     "construct_from_env",
     "external_mu",
+    "kms_kid",
     "handle_lambda_event",
     "lambda_handler",
     "registration_result",

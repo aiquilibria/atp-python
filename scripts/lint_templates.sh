@@ -3,7 +3,7 @@
 # Lint the CloudFormation templates with cfn-lint.
 #
 # Usage:
-#   scripts/lint_templates.sh                 synthesize and lint every template: the two
+#   scripts/lint_templates.sh                 synthesize and lint every template: the three
 #                                             hosted templates (scripts/release_templates.py)
 #                                             and the self-deploy stack (deploy/aws/app.py)
 #   scripts/lint_templates.sh FILE...         lint these templates only (the release workflow
@@ -42,8 +42,8 @@ else
             "${UV_CMD[@]}" run --no-project --with-requirements requirements.txt python app.py
     ) >/dev/null
 
-    templates=("$work"/hosted/*/atp-org.template.json "$work"/hosted/*/atp-construct.template.json
-        "$work"/self/*.template.json)
+    templates=("$work"/hosted/*/atp-org.template.json "$work"/hosted/*/atp-user.template.json
+        "$work"/hosted/*/atp-construct.template.json "$work"/self/*.template.json)
 fi
 
 for template in "${templates[@]}"; do

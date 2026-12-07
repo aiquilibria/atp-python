@@ -1,6 +1,6 @@
 """
 Synthesize the release-time templates of hosted Constructs (deploy/aws/hosted.py,
-template contract v2) and check them.
+template contract v3) and check them.
 
 Skipped unless the CDK libraries are importable, for example:
 
@@ -25,7 +25,7 @@ DEPLOY = ROOT / "deploy" / "aws"
 PQ_POLICY = "SecurityPolicy_TLS13_1_2_PFS_PQ_2025_09"
 VERSION = "0.3.0"
 IMAGE = "210987654321.dkr.ecr.eu-central-1.amazonaws.com/atp-construct-runtime@sha256:" + "ab" * 32
-ROLE_PATH = "/atp-construct-runtime/"
+USER = "0f8e3c1a-5b2d-4e6f-9a7b-1c2d3e4f5a6b"
 
 
 def _load(name: str, path: Path) -> Any:
@@ -49,6 +49,11 @@ def templates(hosted: Any, tmp_path_factory: pytest.TempPathFactory) -> dict[str
 @pytest.fixture(scope="module")
 def org(templates: dict[str, Any]) -> dict[str, Any]:
     return templates["atp-org.template.json"]
+
+
+@pytest.fixture(scope="module")
+def user(templates: dict[str, Any]) -> dict[str, Any]:
+    return templates["atp-user.template.json"]
 
 
 @pytest.fixture(scope="module")
@@ -89,7 +94,11 @@ def _policy(template: dict[str, Any], role: str) -> list[dict[str, Any]]:
 def test_templates_need_neither_cdk_assets_nor_a_bootstrap_stack(
     hosted: Any, templates: dict[str, Any]
 ) -> None:
-    assert set(templates) == {"atp-org.template.json", "atp-construct.template.json"}
+    assert set(templates) == {
+        "atp-org.template.json",
+        "atp-user.template.json",
+        "atp-construct.template.json",
+    }
     for template in templates.values():
         assert hosted.deployment_problems(template) == []
         text = json.dumps(template)
@@ -98,7 +107,7 @@ def test_templates_need_neither_cdk_assets_nor_a_bootstrap_stack(
         assert not any(
             p.get("Type", "").startswith("AWS::SSM") for p in template["Parameters"].values()
         )
-        assert "template contract v2" in template["Description"]
+        assert "template contract v3" in template["Description"]
         assert f"atp-python {VERSION}" in template["Description"]
         assert template["Outputs"]["TemplateVersion"]["Value"] == VERSION
 
@@ -112,24 +121,27 @@ def test_deployment_problems_detects_a_cdk_asset_stack(hosted: Any, tmp_path: Pa
     assert hosted.deployment_problems(template)
 
 
-def test_parameters(org: dict[str, Any], construct: dict[str, Any]) -> None:
+def test_parameters(org: dict[str, Any], user: dict[str, Any], construct: dict[str, Any]) -> None:
+    # Proof retention is fixed (31-day Object Lock, 30-day TTL): no parameter sets it.
     assert set(org["Parameters"]) == {
         "OrganizationSlug",
         "ParentDomain",
         "CertificateArn",
         "ExchangeUrl",
-        "ProofRetentionDays",
     }
     assert org["Parameters"]["ParentDomain"]["Default"] == "aiquilibria.net"
+    assert set(user["Parameters"]) == {"UserId", "OrganizationSlug", "ReassignedRoleArns"}
+    assert user["Parameters"]["ReassignedRoleArns"]["Default"] == ""
     assert set(construct["Parameters"]) == {
         "ConstructId",
+        "UserId",
+        "UserKeyArn",
         "ConstructName",
         "ImageUri",
         "Hostname",
         "StateTableName",
         "ProofBucketName",
         "ExchangeUrl",
-        "ProofTtlSeconds",
         "ChallengeProbability",
         "MemorySize",
         "Routes",
@@ -151,6 +163,25 @@ def test_parameters(org: dict[str, Any], construct: dict[str, Any]) -> None:
         ),
         ("org", "ExchangeUrl", ["https://exchange.aiquilibria.com"], ["http://exchange.test"]),
         ("construct", "ConstructId", ["gateway", "crm-eu", "a" * 40], ["Gateway", "a#b", "a" * 41]),
+        ("user", "UserId", [USER], [USER.upper(), USER[:-1], "../" + USER, "shared-gateway", ""]),
+        ("construct", "UserId", [USER], [USER.upper(), USER + "/x", ""]),
+        (
+            "construct",
+            "UserKeyArn",
+            ["arn:aws:kms:eu-central-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab"],
+            ["alias/atp", "arn:aws:kms:eu-central-1:123456789012:alias/atp", ""],
+        ),
+        (
+            "user",
+            "ReassignedRoleArns",
+            [
+                "",
+                f"arn:aws:iam::123456789012:role/atp-construct-runtime/{USER}/r-1",
+                f"arn:aws:iam::123456789012:role/atp-construct-runtime/{USER}/r-1,"
+                f"arn:aws:iam::123456789012:role/atp-construct-runtime/{USER}/r-2",
+            ],
+            ["arn:aws:iam::123456789012:role/admin", "x"],
+        ),
         (
             "construct",
             "ImageUri",
@@ -209,11 +240,12 @@ def test_shared_bucket_has_object_lock_and_grants_nothing(org: dict[str, Any]) -
     assert bucket["VersioningConfiguration"] == {"Status": "Enabled"}
     lock = bucket["ObjectLockConfiguration"]
     assert lock["ObjectLockEnabled"] == "Enabled"
-    assert lock["Rule"]["DefaultRetention"]["Mode"] == "COMPLIANCE"
+    # Fixed: 31 days in COMPLIANCE mode, not a parameter.
+    assert lock["Rule"]["DefaultRetention"] == {"Mode": "COMPLIANCE", "Days": 31}
     assert all(bucket["PublicAccessBlockConfiguration"].values())
     (rule,) = bucket["LifecycleConfiguration"]["Rules"]
     assert rule["Prefix"] == "proofs/"
-    assert rule["ExpirationInDays"] == {"Ref": "ProofRetentionDays"}
+    assert rule["ExpirationInDays"] == 31
     assert org["Resources"]["Proofs"]["DeletionPolicy"] == "Retain"
     # The bucket policy only refuses plain HTTP.
     _, policy = _one(org, "AWS::S3::BucketPolicy")
@@ -329,51 +361,107 @@ def test_function(construct: dict[str, Any]) -> None:
     assert env["ATP_TABLE_PREFIX"] == {"Fn::Sub": "${ConstructId}#"}
     assert env["ATP_BUCKET"] == {"Ref": "ProofBucketName"}
     assert env["ATP_PROOF_PREFIX"] == {"Fn::Sub": "proofs/${ConstructId}/"}
-    assert env["ATP_API_KEY_SECRET"] == {"Fn::Sub": "atp/exchange/${ConstructId}/api-key"}
-    assert env["ATP_SECRET_PREFIX"] == {"Fn::Sub": "atp/construct/${ConstructId}/"}
+    assert env["ATP_API_KEY_PARAMETER"] == {"Fn::Sub": "/atp/${UserId}/exchange-api-key"}
+    assert env["ATP_PARAMETER_PREFIX"] == {"Fn::Sub": "/atp/${UserId}/${ConstructId}/"}
+    assert env["ATP_KMS_KEY_ID"] == {"Ref": "UserKeyArn"}
+    assert env["ATP_PROOF_TTL_SECONDS"] == "2592000"  # 30 days, fixed
     assert env["ATP_SCHEDULER_GROUP"] == {"Fn::Sub": "atp-${ConstructId}"}
     assert env["ATP_ROUTES"] == {"Ref": "Routes"}
     assert env["ATP_CONSTRUCT_NAME"] == {
         "Fn::If": ["HasName", {"Ref": "ConstructName"}, {"Ref": "ConstructId"}]
     }
-    assert env["ATP_KID"] == "kms-1"
+    assert "ATP_KID" not in env  # derived from the key, so a key change needs no kid
     assert "ATP_API_KEY" not in env
     _, logs = _one(construct, "AWS::Logs::LogGroup")
     assert logs["LogGroupName"] == {"Fn::Sub": "/aws/lambda/atp-${ConstructId}"}
 
 
-def test_key_policy_lets_only_the_runtime_role_sign(construct: dict[str, Any]) -> None:
-    _, key = _one(construct, "AWS::KMS::Key")
+def test_user_key_policy_lets_only_the_members_runtime_roles_sign(user: dict[str, Any]) -> None:
+    _, key = _one(user, "AWS::KMS::Key")
     assert key["KeySpec"] == "ML_DSA_65"
     assert key["KeyUsage"] == "SIGN_VERIFY"
     assert key["EnableKeyRotation"] is False
-    assert construct["Resources"]["Key"]["DeletionPolicy"] == "Retain"
-    role = {"Fn::GetAtt": ["RuntimeRole", "Arn"]}
-    statements = {s["Sid"]: s for s in key["KeyPolicy"]["Statement"]}
-    assert set(statements) == {"AccountAdministers", "RuntimeSigns", "OnlyRuntimeSigns"}
+    # Deleting the user stack schedules deletion in the shortest window; a replacement
+    # keeps the old key.
+    assert key["PendingWindowInDays"] == 7
+    assert user["Resources"]["Key"]["DeletionPolicy"] == "Delete"
+    assert user["Resources"]["Key"]["UpdateReplacePolicy"] == "Retain"
+    root = {"Fn::Sub": "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"}
+    statements = key["KeyPolicy"]["Statement"]
+    assert len(statements) == 3
+    admin, owner, reassigned = statements
 
-    admin = statements["AccountAdministers"]
-    assert admin["Effect"] == "Allow"
-    assert admin["Principal"] == {
-        "AWS": {"Fn::Sub": "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"}
-    }
+    assert admin["Sid"] == "AccountAdministers" and admin["Effect"] == "Allow"
+    assert admin["Principal"] == {"AWS": root}
     assert all("*" not in a for a in _actions(admin))
-    assert "kms:Sign" not in _actions(admin) and "kms:CreateGrant" not in _actions(admin)
+    for action in ("kms:Sign", "kms:GetPublicKey", "kms:CreateGrant"):
+        assert action not in _actions(admin)
 
-    signs = statements["RuntimeSigns"]
-    assert signs["Effect"] == "Allow" and signs["Principal"] == {"AWS": role}
-    assert sorted(_actions(signs)) == ["kms:GetPublicKey", "kms:Sign"]
+    # Only roles under /atp-construct-runtime/<UserId>/: one member's Construct cannot
+    # sign as another's, and the policy holds before any such role exists.
+    assert owner["Sid"] == "OwnerRuntimesSign" and owner["Effect"] == "Allow"
+    assert owner["Principal"] == {"AWS": root}
+    assert sorted(_actions(owner)) == ["kms:GetPublicKey", "kms:Sign"]
+    assert owner["Condition"] == {
+        "ArnLike": {
+            "aws:PrincipalArn": {
+                "Fn::Sub": (
+                    "arn:${AWS::Partition}:iam::${AWS::AccountId}"
+                    ":role/atp-construct-runtime/${UserId}/*"
+                )
+            }
+        }
+    }
 
-    deny = statements["OnlyRuntimeSigns"]
-    assert deny["Effect"] == "Deny" and deny["Principal"] == {"AWS": "*"}
-    assert _actions(deny) == ["kms:Sign"]
-    assert deny["Condition"] == {"ArnNotEquals": {"aws:PrincipalArn": role}}
+    # During a reassignment only: the named runtime roles, or nothing.
+    condition, statement, otherwise = reassigned["Fn::If"]
+    assert condition == "HasReassigned" and otherwise == {"Ref": "AWS::NoValue"}
+    assert statement["Principal"] == {"AWS": {"Fn::Split": [",", {"Ref": "ReassignedRoleArns"}]}}
+    assert sorted(_actions(statement)) == ["kms:GetPublicKey", "kms:Sign"]
+    assert user["Conditions"]["HasReassigned"] == {
+        "Fn::Not": [{"Fn::Equals": [{"Ref": "ReassignedRoleArns"}, ""]}]
+    }
+    # No statement other than these two lets anyone sign.
+    signers = [s for s in statements if "kms:Sign" in json.dumps(s)]
+    assert signers == [owner, reassigned]
+    _, alias = _one(user, "AWS::KMS::Alias")
+    assert alias["AliasName"] == {"Fn::Sub": "alias/atp/${OrganizationSlug}/${UserId}"}
 
 
-def test_runtime_role_is_under_the_guardrail_path(construct: dict[str, Any]) -> None:
-    # The Exchange's guardrail SCP lets only arn:aws:iam::*:role/atp-construct-runtime/* sign.
+def test_user_template_holds_no_secret(user: dict[str, Any]) -> None:
+    # The Exchange writes the API key parameter (a SecureString, which CloudFormation
+    # cannot create); the template only names it.
+    kinds = {r["Type"] for r in user["Resources"].values()}
+    assert kinds == {"AWS::KMS::Key", "AWS::KMS::Alias"}
+    outputs = user["Outputs"]
+    assert set(outputs) == {
+        "TemplateVersion",
+        "UserId",
+        "KeyArn",
+        "RuntimeRolePath",
+        "ApiKeyParameterName",
+    }
+    assert outputs["KeyArn"]["Value"] == {"Fn::GetAtt": ["Key", "Arn"]}
+    assert outputs["RuntimeRolePath"]["Value"] == {"Fn::Sub": "/atp-construct-runtime/${UserId}/"}
+    assert outputs["ApiKeyParameterName"]["Value"] == {"Fn::Sub": "/atp/${UserId}/exchange-api-key"}
+    assert all("Export" not in o for o in outputs.values())
+
+
+def test_no_secrets_manager_and_no_construct_key(templates: dict[str, Any]) -> None:
+    for template in templates.values():
+        assert "secretsmanager" not in json.dumps(template).lower()
+        kinds = [r["Type"] for r in template["Resources"].values()]
+        assert not any(k.startswith("AWS::SecretsManager::") for k in kinds)
+        assert "AWS::SSM::Parameter" not in kinds
+    construct = templates["atp-construct.template.json"]
+    assert not any(r["Type"].startswith("AWS::KMS::") for r in construct["Resources"].values())
+
+
+def test_runtime_role_is_under_the_members_path(construct: dict[str, Any]) -> None:
+    # The Exchange's guardrail SCP lets only arn:aws:iam::*:role/atp-construct-runtime/*
+    # sign; the member's key, only roles under /atp-construct-runtime/<UserId>/.
     role = _of(construct, "AWS::IAM::Role")["RuntimeRole"]
-    assert role["Path"] == ROLE_PATH
+    assert role["Path"] == {"Fn::Sub": "/atp-construct-runtime/${UserId}/"}
     assert "RoleName" not in role
 
 
@@ -394,7 +482,7 @@ def test_runtime_role_is_least_privilege(construct: dict[str, Any]) -> None:
         "s3:PutObjectRetention",
         "kms:Sign",
         "kms:GetPublicKey",
-        "secretsmanager:GetSecretValue",
+        "ssm:GetParameter",
         "scheduler:CreateSchedule",
         "scheduler:UpdateSchedule",
         "scheduler:DeleteSchedule",
@@ -415,10 +503,16 @@ def test_runtime_role_is_least_privilege(construct: dict[str, Any]) -> None:
         assert by_action[action]["Resource"] == {
             "Fn::Sub": "arn:${AWS::Partition}:s3:::${ProofBucketName}/proofs/${ConstructId}/*"
         }
-    assert by_action["kms:Sign"]["Resource"] == {"Fn::GetAtt": ["Key", "Arn"]}
-    secrets = json.dumps(by_action["secretsmanager:GetSecretValue"]["Resource"])
-    assert ":secret:atp/construct/${ConstructId}/*" in secrets
-    assert '"Ref": "ExchangeApiKey"' in secrets
+    assert by_action["kms:Sign"]["Resource"] == {"Ref": "UserKeyArn"}
+    # Its member's API key and the credentials under its id only; no GetParametersByPath (which
+    # is authorized on the path asked for) and no KMS permission for the AWS managed
+    # key aws/ssm (it decrypts for the account's principals through SSM).
+    parameter = "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter"
+    assert by_action["ssm:GetParameter"]["Resource"] == [
+        {"Fn::Sub": parameter + "/atp/${UserId}/exchange-api-key"},
+        {"Fn::Sub": parameter + "/atp/${UserId}/${ConstructId}/*"},
+    ]
+    assert "kms:Decrypt" not in by_action
     schedules = json.dumps(by_action["scheduler:CreateSchedule"]["Resource"])
     assert ":schedule/atp-${ConstructId}/*" in schedules
     pass_role = by_action["iam:PassRole"]
@@ -463,19 +557,14 @@ def test_construct_outputs(construct: dict[str, Any]) -> None:
         "Url",
         "FunctionName",
         "FunctionArn",
-        "KeyArn",
-        "ApiKeySecretName",
-        "ApiKeySecretArn",
+        "ParameterPathPrefix",
         "RuntimeRoleArn",
         "RestApiId",
         "ScheduleGroupName",
     }
     assert outputs["Url"]["Value"] == {"Fn::Sub": "https://${Hostname}/${ConstructId}"}
     assert outputs["FunctionArn"]["Value"] == {"Fn::GetAtt": ["Runtime", "Arn"]}
-    assert outputs["KeyArn"]["Value"] == {"Fn::GetAtt": ["Key", "Arn"]}
-    assert outputs["ApiKeySecretName"]["Value"] == {
-        "Fn::Sub": "atp/exchange/${ConstructId}/api-key"
-    }
+    assert outputs["ParameterPathPrefix"]["Value"] == {"Fn::Sub": "/atp/${UserId}/${ConstructId}/"}
     # Public keys are read with kms:GetPublicKey, never output.
     assert "PublicKey" not in json.dumps([o["Value"] for o in outputs.values()])
 
@@ -492,10 +581,17 @@ def test_release_script_writes_templates_and_manifest(tmp_path: Path) -> None:
     assert sorted(p.name for p in target.iterdir()) == [
         "atp-construct.template.json",
         "atp-org.template.json",
+        "atp-user.template.json",
         "manifest.json",
     ]
     manifest = json.loads((target / "manifest.json").read_text())
-    assert manifest["template_contract"] == "2"
+    assert manifest["template_contract"] == "3"
+    assert manifest["templates"] == {
+        "organization": "atp-org.template.json",
+        "user": "atp-user.template.json",
+        "construct": "atp-construct.template.json",
+    }
+    assert set(manifest["sha256"]) == set(manifest["templates"].values())
     assert manifest["image_uri"] == IMAGE
     assert manifest["image_digest"] == "sha256:" + "ab" * 32
     for name, digest in manifest["sha256"].items():
