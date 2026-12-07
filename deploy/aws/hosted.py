@@ -18,8 +18,9 @@ asset or bootstrap stack is referenced (the runtime image comes from ``ImageUri`
   Constructs, each confined to ``proofs/<construct-id>/*``. No role is granted
   ``s3:ListBucket``: whether a Proof exists and when it expires is recorded in the
   table, S3 holds the content (``atp.construct.stores.ObjectProofStore``). Object
-  Lock's default retention is fixed at 31 days and every Construct's Proof TTL at
-  30 days; neither is a parameter.
+  Lock's default retention and the lifecycle expiry are ``ProofRetentionDays``
+  (default 31), chosen by the Exchange for the whole platform and never changed on a
+  provisioned organization.
 
 ``UserStack`` (``atp-user.template.json``), one per member who hosts Constructs:
 
@@ -41,6 +42,8 @@ account, with the organization and user stacks' outputs passed as parameters:
 - The Lambda function ``atp-<ConstructId>`` (container image ``ImageUri``, arm64), its
   runtime role under ``/atp-construct-runtime/<UserId>/``, and its log group.
 - Signing with its member's key (``UserKeyArn``); the ``kid`` is derived from the key.
+- ``ProofTtlSeconds`` (default 30 days), registered as ``proof_ttl_seconds``: the
+  Exchange passes at most ``(ProofRetentionDays - 1) * 86400`` of the organization.
 - Parameter Store: the member's API key and the credentials of proxied services under
   ``/atp/<UserId>/<ConstructId>/``, both ``SecureString`` with the AWS managed key.
 - EventBridge Scheduler: the schedule group ``atp-<ConstructId>`` and a role that may
@@ -78,8 +81,15 @@ CONSTRUCT_TEMPLATE = "atp-construct.template.json"
 SECURITY_POLICY_NAME = "SecurityPolicy_TLS13_1_2_PFS_PQ_2025_09"
 STAGE = "live"
 DEFAULT_PARENT_DOMAIN = "aiquilibria.net"
-PROOF_TTL_SECONDS = 2592000  # 30 days, every Construct's proof_ttl_seconds
+# Proof retention is a deployment-time setting of the platform (the Exchange's
+# configuration), passed to every organization and Construct stack; these are the
+# templates' defaults and bounds.
 PROOF_RETENTION_DAYS = 31  # Object Lock default and lifecycle: the TTL plus one day
+PROOF_RETENTION_DAYS_MIN = 2  # a TTL of at least one day, plus one day
+PROOF_RETENTION_DAYS_MAX = 3650
+DAY_SECONDS = 86400
+PROOF_TTL_SECONDS = (PROOF_RETENTION_DAYS - 1) * DAY_SECONDS  # 2592000, 30 days
+PROOF_TTL_SECONDS_MAX = (PROOF_RETENTION_DAYS_MAX - 1) * DAY_SECONDS
 KEY_PENDING_WINDOW_DAYS = 7  # the shortest: a deleted user stack's key goes soon
 
 LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
@@ -355,6 +365,18 @@ class OrganizationStack(Stack):
             allowed_pattern=HTTPS_URL,
             description="The Exchange (https); passed on to each Construct stack",
         )
+        retention = CfnParameter(
+            self,
+            "ProofRetentionDays",
+            type="Number",
+            default=PROOF_RETENTION_DAYS,
+            min_value=PROOF_RETENTION_DAYS_MIN,
+            max_value=PROOF_RETENTION_DAYS_MAX,
+            description=(
+                "Days Proofs are kept (Object Lock COMPLIANCE default and lifecycle "
+                "expiry); the platform's setting, never changed once provisioned"
+            ),
+        )
         hostname = Fn.sub("${OrganizationSlug}.${ParentDomain}")
 
         domain = apigw.CfnDomainName(
@@ -391,11 +413,12 @@ class OrganizationStack(Stack):
             versioning_configuration=bucket.VersioningConfigurationProperty(status="Enabled"),
             object_lock_configuration=bucket.ObjectLockConfigurationProperty(
                 object_lock_enabled="Enabled",
-                # Each Proof is written with a retention date (its expires_at, 30 days
-                # out); this default covers an object written without one.
+                # Each Proof is written with a retention date (its expires_at, the
+                # Construct's ProofTtlSeconds out); this default covers an object
+                # written without one.
                 rule=bucket.ObjectLockRuleProperty(
                     default_retention=bucket.DefaultRetentionProperty(
-                        mode="COMPLIANCE", days=PROOF_RETENTION_DAYS
+                        mode="COMPLIANCE", days=retention.value_as_number
                     )
                 ),
             ),
@@ -426,7 +449,7 @@ class OrganizationStack(Stack):
                         id="ExpireProofs",
                         status="Enabled",
                         prefix="proofs/",
-                        expiration_in_days=PROOF_RETENTION_DAYS,
+                        expiration_in_days=retention.value_as_number,
                         noncurrent_version_expiration=bucket.NoncurrentVersionExpirationProperty(
                             noncurrent_days=1
                         ),
@@ -583,6 +606,18 @@ class ConstructStack(Stack):
             default="[]",
             description="JSON list of routes (atp.construct.routes_from_config)",
         )
+        proof_ttl = CfnParameter(
+            self,
+            "ProofTtlSeconds",
+            type="Number",
+            default=PROOF_TTL_SECONDS,
+            min_value=DAY_SECONDS,
+            max_value=PROOF_TTL_SECONDS_MAX,
+            description=(
+                "Registered proof_ttl_seconds: at most (ProofRetentionDays - 1) * 86400 "
+                "of the organization stack (the Exchange enforces it)"
+            ),
+        )
         registrar = CfnParameter(
             self,
             "RegistrarArn",
@@ -737,7 +772,7 @@ class ConstructStack(Stack):
                     "ATP_ROUTES": routes.value_as_string,
                     "ATP_SCHEDULER_ROLE_ARN": scheduler_role.role_arn,
                     "ATP_SCHEDULER_GROUP": group_name,
-                    "ATP_PROOF_TTL_SECONDS": str(PROOF_TTL_SECONDS),
+                    "ATP_PROOF_TTL_SECONDS": proof_ttl.value_as_string,
                     "ATP_CHALLENGE_PROBABILITY": probability.value_as_string,
                 }
             ),

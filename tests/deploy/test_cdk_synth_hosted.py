@@ -122,12 +122,13 @@ def test_deployment_problems_detects_a_cdk_asset_stack(hosted: Any, tmp_path: Pa
 
 
 def test_parameters(org: dict[str, Any], user: dict[str, Any], construct: dict[str, Any]) -> None:
-    # Proof retention is fixed (31-day Object Lock, 30-day TTL): no parameter sets it.
+    # Proof retention is a deployment-time setting: the Exchange passes it to every stack.
     assert set(org["Parameters"]) == {
         "OrganizationSlug",
         "ParentDomain",
         "CertificateArn",
         "ExchangeUrl",
+        "ProofRetentionDays",
     }
     assert org["Parameters"]["ParentDomain"]["Default"] == "aiquilibria.net"
     assert set(user["Parameters"]) == {"UserId", "OrganizationSlug", "ReassignedRoleArns"}
@@ -145,9 +146,21 @@ def test_parameters(org: dict[str, Any], user: dict[str, Any], construct: dict[s
         "ChallengeProbability",
         "MemorySize",
         "Routes",
+        "ProofTtlSeconds",
         "RegistrarArn",
     }
     assert construct["Parameters"]["ImageUri"]["Default"] == IMAGE
+
+
+def test_proof_retention_parameters(org: dict[str, Any], construct: dict[str, Any]) -> None:
+    days = org["Parameters"]["ProofRetentionDays"]
+    assert days["Type"] == "Number"
+    assert (days["Default"], days["MinValue"], days["MaxValue"]) == (31, 2, 3650)
+    ttl = construct["Parameters"]["ProofTtlSeconds"]
+    assert ttl["Type"] == "Number"
+    assert ttl["Default"] == 2592000 == (31 - 1) * 86400  # the default retention allows it
+    assert ttl["MinValue"] == 86400
+    assert ttl["MaxValue"] == (3650 - 1) * 86400
 
 
 @pytest.mark.parametrize(
@@ -240,12 +253,15 @@ def test_shared_bucket_has_object_lock_and_grants_nothing(org: dict[str, Any]) -
     assert bucket["VersioningConfiguration"] == {"Status": "Enabled"}
     lock = bucket["ObjectLockConfiguration"]
     assert lock["ObjectLockEnabled"] == "Enabled"
-    # Fixed: 31 days in COMPLIANCE mode, not a parameter.
-    assert lock["Rule"]["DefaultRetention"] == {"Mode": "COMPLIANCE", "Days": 31}
+    # ProofRetentionDays in COMPLIANCE mode, for the default retention and the lifecycle.
+    assert lock["Rule"]["DefaultRetention"] == {
+        "Mode": "COMPLIANCE",
+        "Days": {"Ref": "ProofRetentionDays"},
+    }
     assert all(bucket["PublicAccessBlockConfiguration"].values())
     (rule,) = bucket["LifecycleConfiguration"]["Rules"]
     assert rule["Prefix"] == "proofs/"
-    assert rule["ExpirationInDays"] == 31
+    assert rule["ExpirationInDays"] == {"Ref": "ProofRetentionDays"}
     assert org["Resources"]["Proofs"]["DeletionPolicy"] == "Retain"
     # The bucket policy only refuses plain HTTP.
     _, policy = _one(org, "AWS::S3::BucketPolicy")
@@ -364,7 +380,7 @@ def test_function(construct: dict[str, Any]) -> None:
     assert env["ATP_API_KEY_PARAMETER"] == {"Fn::Sub": "/atp/${UserId}/exchange-api-key"}
     assert env["ATP_PARAMETER_PREFIX"] == {"Fn::Sub": "/atp/${UserId}/${ConstructId}/"}
     assert env["ATP_KMS_KEY_ID"] == {"Ref": "UserKeyArn"}
-    assert env["ATP_PROOF_TTL_SECONDS"] == "2592000"  # 30 days, fixed
+    assert env["ATP_PROOF_TTL_SECONDS"] == {"Ref": "ProofTtlSeconds"}
     assert env["ATP_SCHEDULER_GROUP"] == {"Fn::Sub": "atp-${ConstructId}"}
     assert env["ATP_ROUTES"] == {"Ref": "Routes"}
     assert env["ATP_CONSTRUCT_NAME"] == {

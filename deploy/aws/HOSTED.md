@@ -67,9 +67,9 @@ Resources: the REGIONAL custom domain `<OrganizationSlug>.<ParentDomain>` (PQ po
 `STRICT`; logical id `Domain`), the DynamoDB table shared by the Constructs (`State`:
 partition key `pk`, TTL `expires_at`, on demand, point-in-time recovery, retained on
 deletion), and the S3 bucket of Proofs shared by the Constructs (`Proofs`: Object Lock
-`COMPLIANCE` with a **31-day** default retention, versioned, SSE-S3, all public access
-blocked, TLS-only bucket policy, lifecycle expiration of `proofs/` after 31 days,
-retained on deletion). Proof retention is fixed: no parameter sets it.
+`COMPLIANCE` with a default retention of `ProofRetentionDays`, versioned, SSE-S3, all
+public access blocked, TLS-only bucket policy, lifecycle expiration of `proofs/` after
+`ProofRetentionDays`, retained on deletion). See [Proof retention](#proof-retention).
 
 | Parameter | Default | Meaning |
 |---|---|---|
@@ -77,6 +77,7 @@ retained on deletion). Proof retention is fixed: no parameter sets it.
 | `ParentDomain` | `aiquilibria.net` | The hostname is `<OrganizationSlug>.<ParentDomain>` |
 | `CertificateArn` | — | ACM certificate for the hostname, **in this member account and the stack's region** (API Gateway accepts no certificate from another account). The Exchange requests it there and validates it with the DNS records it adds to its zone. |
 | `ExchangeUrl` | — | The Exchange (https); echoed as an output for the Construct stacks |
+| `ProofRetentionDays` | `31` | Days Proofs are kept: Object Lock's default retention (`COMPLIANCE`) and the lifecycle expiration of `proofs/`. Integer, 2–3650. The platform's setting (below); never change it on an existing stack. |
 
 | Output | Value |
 |---|---|
@@ -157,8 +158,7 @@ The function's environment: `ATP_KMS_KEY_ID` is `UserKeyArn` and `ATP_KID` is un
 so the registered `kid` is derived from the public key (`kms-` and the first 12 hex
 digits of its SHA-256, `atp.construct.aws.kms_kid`); `ATP_API_KEY_PARAMETER` is
 `/atp/<UserId>/exchange-api-key`, `ATP_PARAMETER_PREFIX` is
-`/atp/<UserId>/<ConstructId>/`, and `ATP_PROOF_TTL_SECONDS` is `2592000` (30 days,
-fixed).
+`/atp/<UserId>/<ConstructId>/`, and `ATP_PROOF_TTL_SECONDS` is `ProofTtlSeconds`.
 
 | Parameter | Default | Meaning |
 |---|---|---|
@@ -174,6 +174,7 @@ fixed).
 | `ChallengeProbability` | `0` | Probability of challenging the agent at each close, `0`–`1` |
 | `MemorySize` | `512` | Function memory (MB), 128–10240 |
 | `Routes` | `[]` | JSON list of routes, as in `atp.construct.routes_from_config` (a CloudFormation parameter holds at most 4 KB); a route's `secret` names a parameter under `/atp/<UserId>/<ConstructId>/` |
+| `ProofTtlSeconds` | `2592000` | The registered `proof_ttl_seconds` (30 days). Integer, 86400–315273600; at most `(ProofRetentionDays − 1) × 86400` of the organization stack (below) |
 | `RegistrarArn` | `""` | IAM principal (for example a role in the Exchange account) allowed `lambda:InvokeFunction`, for the registration and key change below. Empty: invoke from inside the account (for example through `OrganizationAccountAccessRole`). |
 
 | Output | Value |
@@ -239,8 +240,30 @@ records each Proof in the table as `<construct-id>#proof:<task-id>` with its
 `expires_at`, kept 90 days past it as a tombstone; the record alone decides whether a
 Challenge is answered with the Proof, `-32001` (never existed), or `-32002` (expired),
 and S3 is read only for a recorded, unexpired Proof. Every Construct registers
-`proof_ttl_seconds` 2592000 (30 days); the bucket's lifecycle removes Proofs 31 days
-after they are written (Object Lock keeps each one at least until its retention date).
+`proof_ttl_seconds` `ProofTtlSeconds`; the bucket's lifecycle removes Proofs
+`ProofRetentionDays` after they are written (Object Lock keeps each one at least until
+its retention date).
+
+### Proof retention
+
+How long Proofs are kept is a deployment-time setting of the platform, not a constant
+of the templates: the Exchange chooses one value for every organization it hosts (in
+its configuration) and passes it to every stack.
+
+- **Organization**: `ProofRetentionDays` (default `31`, 2–3650 days) sets Object
+  Lock's default retention in `COMPLIANCE` mode and the lifecycle expiration of
+  `proofs/`.
+- **Construct**: `ProofTtlSeconds` (default `2592000`, at least `86400`) is the
+  registered `proof_ttl_seconds`; each Proof is written with that retention date.
+- **The rule**: `ProofTtlSeconds ≤ (ProofRetentionDays − 1) × 86400`, so that
+  the lifecycle never expires a Proof before its `expires_at` and a day of slack
+  remains. A template cannot check a value against another stack, so the Exchange
+  enforces the rule before creating or updating a Construct stack. The defaults (31
+  days, 30 days) satisfy it.
+- **Fixed once provisioned**: an organization's `ProofRetentionDays` never changes
+  after its stack is created (every update passes `UsePreviousValue`), and its
+  Construct stacks keep the `ProofTtlSeconds` they were created with. A new platform
+  setting applies to organizations provisioned after it.
 
 ## Release layout
 
@@ -342,7 +365,8 @@ must not expire images a deployed release still names).
 ## Provisioning an organization
 
 1. `CreateStack` `atp-org` from `atp-org.template.json` with `OrganizationSlug`,
-   `ParentDomain`, `CertificateArn`, `ExchangeUrl`. Read its outputs.
+   `ParentDomain`, `CertificateArn`, `ExchangeUrl`, and `ProofRetentionDays` (the
+   platform's setting). Read its outputs.
 2. For each member who hosts Constructs (once per member), `CreateStack`
    `atp-user-<user-id>` from `atp-user.template.json` with `UserId` and
    `OrganizationSlug`. Read its outputs; then write the member's Exchange API key to
@@ -353,7 +377,8 @@ must not expire images a deployed release still names).
    `CreateStack` `atp-construct-<id>` from `atp-construct.template.json` with
    `Capabilities=[CAPABILITY_IAM]`, `ConstructId`, `UserId` and `UserKeyArn` from
    step 2, `Hostname`, `StateTableName`, `ProofBucketName`, `ExchangeUrl` from step 1,
-   and optionally `ConstructName`, `ChallengeProbability`, `MemorySize`, `Routes`,
+   `ProofTtlSeconds` (at most `(ProofRetentionDays − 1) × 86400` of step 1), and
+   optionally `ConstructName`, `ChallengeProbability`, `MemorySize`, `Routes`,
    `RegistrarArn`. Leave `ImageUri` at its default.
 4. Route SNI `<Hostname>` in Caddy to `RegionalDomainName:443` (once per organization).
 5. Register each Construct (below).
@@ -417,7 +442,8 @@ change set:
    release's `manifest.json` (or omit `ImageUri` so the new default applies;
    `UsePreviousValue` would keep release N's image). Construct stacks need
    `Capabilities=[CAPABILITY_IAM]`. A parameter new in N+1 takes its default unless
-   given.
+   given. `ProofRetentionDays` and `ProofTtlSeconds` always keep their previous
+   values.
 2. `DescribeChangeSet`: refuse to execute if any change has `Replacement` `True` or
    `Conditional` for `Domain`, `State`, `Proofs` (organization), `Key` (user), or
    `RuntimeRole` (Construct, outside a reassignment): a replaced key means a new
@@ -434,21 +460,18 @@ upgrade; its release notes describe the migration.
 ## Upgrade notes from contract v2
 
 Contract v2 gave each Construct a dedicated KMS key (`kid` `kms-1`), dedicated Secrets
-Manager secrets (`atp/exchange/<id>/api-key`, `atp/construct/<id>/*`), a
-`ProofRetentionDays` parameter (organization) and a `ProofTtlSeconds` parameter
-(Construct), and runtime roles directly under `/atp-construct-runtime/`. Contract v3
-moves keys to members, secrets to Parameter Store, and fixes retention. Contract v2
-was never part of a release; a stack deployed from a development build migrates as
+Manager secrets (`atp/exchange/<id>/api-key`, `atp/construct/<id>/*`),
+and runtime roles directly under `/atp-construct-runtime/`. Contract v3 moves keys to
+members and secrets to Parameter Store; `ProofRetentionDays` and `ProofTtlSeconds`
+remain. Contract v2 was never part of a release; a stack deployed from a development build migrates as
 follows (per organization):
 
-1. Update `atp-org` to v3: `ProofRetentionDays` is gone; Object Lock's default
-   retention becomes 31 days and the lifecycle 31 days (objects already written keep
-   their retention dates).
+1. Update `atp-org` to v3, keeping `ProofRetentionDays` (`UsePreviousValue`).
 2. Create `atp-user-<user-id>` for each member who hosts Constructs, and write each
    member's API key and each Construct's credentials to Parameter Store (the layout
    above).
 3. For each Construct, update its stack to v3 with `UserId` and `UserKeyArn`
-   (`ProofTtlSeconds` is gone; the TTL becomes 30 days). The v2 key `Key` leaves the
+   (`ProofTtlSeconds` kept). The v2 key `Key` leaves the
    stack but stays in KMS (`DeletionPolicy: Retain`); the v2 secret is deleted;
    `RuntimeRole` is replaced under `/atp-construct-runtime/<user-id>/`. From here
    until step 5 the Construct signs with a key the Exchange does not have, so its
@@ -479,7 +502,7 @@ Payload: {"atp_construct": "register"}
 ```
 
 On a new instance the Construct reads its member's API key, builds the registration
-(`name`, `type: "construct"`, `url: <Url>`, `proof_ttl_seconds: 2592000`, `keys: [{kid:
+(`name`, `type: "construct"`, `url: <Url>`, `proof_ttl_seconds: <ProofTtlSeconds>`, `keys: [{kid:
 "kms-<12 hex digits>", alg: "ML-DSA-65", public_key}]`, the `kid` derived from the
 member's public key), signs the `key_proof` with the member's KMS key (spec
 §4.5: `"atp-key-proof|"` + the RFC 8785 JSON of the request without `key_proof`), and
