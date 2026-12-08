@@ -162,6 +162,36 @@ def test_key_validity_window():
     assert entry.valid_at(datetime(2026, 3, 5))  # naive times are UTC
 
 
+def test_key_validity_at_whole_second_precision():
+    # Validity times are whole seconds and compared with iat at second precision
+    # (spec §4.6): an iat in the second a key became valid is valid, even when an
+    # Exchange serves the time with a fraction.
+    key = SigningKey(SEED)
+    entry = parse_key_entry(
+        {
+            **key.public_key.to_jwk("k1"),
+            "valid_from": "2026-03-02T12:00:00.4Z",
+            "valid_until": "2026-03-02T13:00:00.6Z",
+            "compromised_since": "2026-03-02T12:30:00.9Z",
+        }
+    )
+    second = datetime(2026, 3, 2, 12, 0, 0, tzinfo=UTC)
+    assert entry.valid_at(second)
+    assert not entry.valid_at(datetime(2026, 3, 2, 11, 59, 59, 999999, tzinfo=UTC))
+    assert entry.valid_at(datetime(2026, 3, 2, 12, 29, 59, 999999, tzinfo=UTC))
+    assert not entry.valid_at(datetime(2026, 3, 2, 12, 30, 0, tzinfo=UTC)), (
+        "compromised in that second"
+    )
+    assert not entry.valid_at(datetime(2026, 3, 2, 12, 30, 0, 100000, tzinfo=UTC))
+    retired = parse_key_entry(
+        {**key.public_key.to_jwk("k1"), "valid_until": "2026-03-02T13:00:00.6Z"}
+    )
+    assert retired.valid_at(datetime(2026, 3, 2, 12, 59, 59, 999999, tzinfo=UTC))
+    assert not retired.valid_at(datetime(2026, 3, 2, 13, 0, 0, tzinfo=UTC)), (
+        "retired in that second"
+    )
+
+
 def test_compromised_key_is_invalid_from_compromise():
     key = SigningKey(SEED)
     entry = parse_key_entry(

@@ -98,6 +98,11 @@ def _utc(at: datetime) -> datetime:
     return at if at.tzinfo is not None else at.replace(tzinfo=UTC)
 
 
+def _second(at: datetime) -> datetime:
+    """``at`` in UTC, truncated to the whole second: the precision of key validity."""
+    return _utc(at).astimezone(UTC).replace(microsecond=0)
+
+
 def _time(value: Any) -> datetime | None:
     if value is None:
         return None
@@ -131,13 +136,18 @@ class RegisteredKey:
         True when a signature made at ``at`` with this key is valid: on or after
         ``valid_from``, before ``valid_until``, and before ``compromised_since``
         (not the time the revocation was recorded).
+
+        The comparison is at whole-second precision (spec §4.6): ``at`` and the
+        validity times are each truncated to the second, so a signed object whose
+        ``iat`` (whole seconds) falls in the second a key became valid is valid,
+        even when an Exchange serves ``valid_from`` with a fraction.
         """
-        at = _utc(at)
-        if self.valid_from is not None and at < self.valid_from:
+        at = _second(at)
+        if self.valid_from is not None and at < _second(self.valid_from):
             return False
-        if self.valid_until is not None and at >= self.valid_until:
+        if self.valid_until is not None and at >= _second(self.valid_until):
             return False
-        return self.compromised_since is None or at < self.compromised_since
+        return self.compromised_since is None or at < _second(self.compromised_since)
 
 
 def parse_key_entry(entry: dict[str, Any]) -> RegisteredKey:

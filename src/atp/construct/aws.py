@@ -580,9 +580,9 @@ async def change_key(
             raise ValueError("retire_after_seconds must not be negative")
         retire = {current.kid: (now or datetime.now(UTC)) + timedelta(seconds=delay)}
     await construct.client.change_keys(add=[new], retire=retire, signed_by=current, now=now)
-    # Signed objects assert whole seconds (iat), and the new key is valid from the
-    # moment of the change: sign with it only from the next second.
-    await asyncio.sleep(1 - time.time() % 1)
+    # The new key is valid from the second the Exchange received the change, and
+    # validity is compared with iat at second precision (spec §4.6): sign with it
+    # at once.
     construct.signer = new
     return {
         "changed": True,
