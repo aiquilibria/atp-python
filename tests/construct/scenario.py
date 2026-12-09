@@ -58,6 +58,11 @@ from ._world import Participant, Router, parse_proofs_header
 CRM_TOKEN = "e2e-crm-token"
 CRM = "/crm/contacts/read"
 KB = "/kb/search"
+KB_TOOL = {
+    "name": "search",
+    "description": "Search the knowledge base",
+    "inputSchema": {"type": "object", "properties": {"q": {"type": "string"}}},
+}
 
 
 @dataclass
@@ -203,13 +208,10 @@ async def run_scenario(
         scheduler=scheduler,
         routes=[
             Route(CRM, HttpProxy("https://crm.test/contacts", "GET", secret="crm")),
-            Route(
-                KB,
-                Link("https://kb.test/mcp", did=toolbox.did, transport="mcp")
-                if over_mcp
-                else Link("https://kb.test/", did=toolbox.did),
-                "Search the knowledge base",
-            ),
+            # Over MCP, the route serves the whole Toolbox: /kb/search is its tool "search".
+            Route("/kb", Link("https://kb.test/mcp", did=toolbox.did, transport="mcp"))
+            if over_mcp
+            else Route(KB, Link("https://kb.test/", did=toolbox.did), "Search the knowledge base"),
         ],
         settings=Settings(challenge_probability=challenge_probability, hold_seconds=2.0),
     )
@@ -231,6 +233,10 @@ async def run_scenario(
                 json=await ChallengeHandler(toolbox.store, toolbox.client).handle(request.content),
             )
         body = json.loads(request.content)
+        if request.url.path == "/mcp" and body.get("method") == "tools/list":
+            return httpx.Response(
+                200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"tools": [KB_TOOL]}}
+            )
         kb_requests.append(body)
         if request.url.path == "/mcp":  # an MCP Toolbox: tools/call, signed in _meta (§7.5)
             params = body["params"]

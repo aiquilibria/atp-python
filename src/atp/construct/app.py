@@ -24,13 +24,25 @@ A served call is answered with the response context of §7.3 —
 of an MCP ``CallToolResult`` (with ``_atp_task_id``, §7.4), or under
 ``metadata["atp/response"]`` of the A2A reply message (§7.5, response binding). Every other request is refused.
 
+**One interface.** Every backend — a proxied MCP server (``McpProxy``), a proxied HTTP
+API (``HttpProxy``, or ``OpenApiProxy`` for one an OpenAPI document describes), a
+linked ATP Toolbox or Agent (``Link``) — reaches the agent the same way: as tools of
+this MCP endpoint, listed by ``tools/list`` as its delegations permit, each called with
+a signed ``tools/call`` that is recorded as a use. A delegation may be broad (``/crm``
+over a whole attached server) or narrowed to some of its tools.
+
 **Listing.** ``tools/list`` names one tool per command the delegation chains in
 ``params._meta["atp/proofs"]`` permit for their holder (``tool_name(cmd)``, with
-``_meta["atp/cmd"]`` the command and ``_meta["atp/pol"]`` the chain's policies). A
-listing carries no invocation, is not a use, and is not recorded (§7.5, capability
-listings); each chain is verified (§9.4 but the policy step) and a chain that fails
-lists nothing, so a caller without valid chains is listed no tools
-(``Construct.permitted``).
+``_meta["atp/cmd"]`` the command and ``_meta["atp/pol"]`` the chain's policies). For a
+whole-server route the tools are its backend's own — the upstream MCP server's
+``tools/list`` (all pages), or the operations of the OpenAPI document — with their
+descriptions and ``inputSchema``, each at the command its name maps to
+(``forward.command_path``); other routes are listed with the route's description and
+``inputSchema`` ``{"type": "object"}``. A listing carries no invocation, is not a use,
+and is not recorded (§7.5, capability listings); each chain is verified (§9.4 but the
+policy step) and a chain that fails lists nothing, so a caller without valid chains is
+listed no tools (``Construct.permitted``). A backend whose listing fails is listed as
+if it listed nothing; the others are unaffected.
 """
 
 import json
@@ -259,9 +271,10 @@ class ConstructApp:
     def _tool(permitted: PermittedCapability) -> dict[str, Any]:
         return {
             "name": tool_name(permitted.cmd),
-            "description": permitted.route.description
+            "description": permitted.description
+            or permitted.route.description
             or f"The delegated capability {permitted.cmd} (ATP)",
-            "inputSchema": {"type": "object"},
+            "inputSchema": permitted.input_schema or {"type": "object"},
             "_meta": {"atp/cmd": permitted.cmd, "atp/pol": permitted.pol},
         }
 

@@ -49,7 +49,18 @@ from typing import Any
 
 import httpx
 
-from atp.construct.forward import ForwardContext, Forwarded, Forwarder, HttpProxy, Link, McpProxy
+from atp.construct.forward import (
+    ForwardContext,
+    Forwarded,
+    Forwarder,
+    HttpProxy,
+    Link,
+    McpProxy,
+    command_path,
+    join_command,
+    sub_path,
+)
+from atp.construct.openapi import OpenApiProxy
 from atp.construct.ports import (
     ConditionFailedError,
     KeyValueStore,
@@ -168,22 +179,52 @@ class Route:
     """
     A served capability: calls within ``cmd`` are forwarded by ``forward``;
     ``description`` is shown to holders that list their capabilities (MCP
-    ``tools/list``).
+    ``tools/list``) when the backend gives none.
     """
 
     cmd: str
     forward: Forwarder
     description: str | None = None
 
+    def serves(self, cmd: str) -> bool:
+        """
+        Whether the route serves ``cmd``: ``cmd`` is within the route's command and,
+        for a whole-server route, the path below it names a tool.
+        """
+        if not command_covers(self.cmd, cmd):
+            return False
+        serves = getattr(self.forward, "serves", None)
+        return serves is None or bool(serves(sub_path(self.cmd, cmd)))
+
 
 def routes_from_config(entries: Iterable[dict[str, Any]]) -> list[Route]:
     """
     Routes from configuration, each ``{"cmd": …}`` (and optionally
-    ``"description"``) with one of
-    ``"proxy": {"url", "method", "secret"}`` (``HttpProxy``),
-    ``"mcp": {"url", "tool", "secret"}`` (``McpProxy``), or
-    ``"link": {"url", "did", "transport", "tool"}`` (``Link``; ``transport`` is
-    ``http``, ``mcp``, or ``a2a``).
+    ``"description"``) with one of:
+
+    ==========================================  ==========================================
+    ``"proxy": {"url", "method", "secret"}``    ``HttpProxy``: every call within ``cmd`` is
+                                                one request to ``url``
+    ``"proxy": {"openapi", "url", "secret"}``   ``OpenApiProxy``: the HTTP API the OpenAPI
+                                                3.x document ``openapi`` (a URL or file
+                                                path) describes; each operation a tool at
+                                                ``<cmd>/<command_path(operationId)>``;
+                                                ``url`` (the base URL) is optional
+    ``"mcp": {"url", "tool", "secret"}``        ``McpProxy`` of one tool
+    ``"mcp": {"url", "secret"}``                ``McpProxy`` of the whole MCP server: each
+                                                upstream tool at
+                                                ``<cmd>/<command_path(name)>``
+    ``"link": {"url", "did", "transport",       ``Link`` to an ATP-compliant Toolbox or
+    "tool"}``                                   Agent; ``transport`` ``http``, ``mcp``, or
+                                                ``a2a``; over ``mcp`` without ``tool``, the
+                                                whole Toolbox, as for ``mcp``
+    ==========================================  ==========================================
+
+    Every route takes ``timeout`` (seconds). However the backend is reached, the agent
+    sees one interface, the Construct's MCP endpoint: ``tools/list`` lists the
+    backend's own tools (name, description, ``inputSchema``) that its delegation
+    chains cover — a delegation of ``cmd`` covers a whole server, a narrower one some
+    of its tools — and every ``tools/call`` is a signed call, recorded as a use.
     """
     routes = []
     for entry in entries:
@@ -191,7 +232,9 @@ def routes_from_config(entries: Iterable[dict[str, Any]]) -> list[Route]:
         found = [k for k in kinds if k in entry]
         if len(found) != 1:
             raise ValueError(f"a route names one of proxy, mcp, link: {entry!r}")
-        forwarder: Forwarder = kinds[found[0]](**entry[found[0]])
+        spec = entry[found[0]]
+        kind: Any = OpenApiProxy if found[0] == "proxy" and "openapi" in spec else kinds[found[0]]
+        forwarder: Forwarder = kind(**spec)
         routes.append(Route(validate_command(entry["cmd"]), forwarder, entry.get("description")))
     return routes
 
@@ -212,6 +255,9 @@ class Settings:
             a Task still uncommitted counts as omitting the use (§9.5).
         classification: The classification of the Construct's Tasks (default:
             ``unclassified``; classifying delegated work is on the roadmap, §16).
+        listing_ttl_seconds: How long the tools a whole-server route's backend lists
+            (and an OpenAPI document) are kept before they are fetched again; a
+            listing that fails is not kept.
     """
 
     challenge_probability: float = 0.0
@@ -221,6 +267,7 @@ class Settings:
     claim_attempts: int = 64
     omission_recheck_seconds: float = 30.0
     classification: Capability | None = None
+    listing_ttl_seconds: float = 300.0
 
 
 class ServeError(ATPError):
@@ -271,12 +318,15 @@ class ServedUse:
 class PermittedCapability:
     """
     A capability a holder's chain permits: the command, the route that serves it,
-    and the policies of the chain's delegations, root first (conjunctive, §7.6).
+    and the policies of the chain's delegations, root first (conjunctive, §7.6); for
+    a tool its backend lists, the tool's ``description`` and ``input_schema``.
     """
 
     cmd: str
     route: Route
     pol: list[list[Any]]
+    description: str | None = None
+    input_schema: dict[str, Any] | None = None
 
 
 @dataclass
@@ -407,6 +457,7 @@ class Construct:
         self._rng = rng or random.SystemRandom()
         self._verifier: RequestVerifier | None = None
         self._background: set[asyncio.Task[Any]] = set()
+        self._cache: dict[Any, tuple[float, Any]] = {}
         bind = getattr(scheduler, "bind", None)
         if callable(bind):
             bind(self.handle_event)
@@ -449,6 +500,19 @@ class Construct:
     def http(self, url: str, timeout: float) -> httpx.AsyncClient:
         """An HTTP client for ``url`` with ATP transport security (§7.7)."""
         return httpx.AsyncClient(timeout=timeout, verify=self.client.tls_verify(url))
+
+    async def cached(self, key: Any, load: Any) -> Any:
+        """
+        ``await load()``, kept under ``key`` for ``Settings.listing_ttl_seconds`` in
+        this process (upstream listings and documents); an exception is not kept.
+        """
+        now = self._clock()
+        hit = self._cache.get(key)
+        if hit is not None and now < hit[0]:
+            return hit[1]
+        value = await load()
+        self._cache[key] = (now + self.settings.listing_ttl_seconds, value)
+        return value
 
     def _now(self) -> datetime:
         return datetime.fromtimestamp(self._clock(), tz=UTC)
@@ -690,7 +754,7 @@ class Construct:
         if not same_principal(chain[0].iss, self.did):
             raise ServeDeniedError("the chain is not rooted in this Construct")
         route = self.route_for(invocation.cmd)
-        if route is None:
+        if route is None or not route.serves(invocation.cmd):
             raise ServeDeniedError(f"{invocation.cmd} is not served by this Construct")
         task_id = verified.root_task_id or ""
         use_id = new_task_id()
@@ -703,7 +767,7 @@ class Construct:
         previous = self._claim(task_id, caller, chain[0])
 
         context = ForwardContext(
-            self, invocation, _forward_args(args, body), use_id, body, content_type
+            self, invocation, _forward_args(args, body), use_id, body, content_type, route.cmd
         )
         try:
             forwarded = await route.forward.forward(context)
@@ -754,6 +818,13 @@ class Construct:
         The capabilities the delegation chains in a listing's proofs binding permit
         for their holder (§7.5, capability listings; MCP ``tools/list``).
 
+        For a whole-server route, the commands are those of the tools its backend
+        lists (``Forwarder.list_tools``, kept for ``Settings.listing_ttl_seconds``),
+        each with the tool's description and input schema; a chain lists the ones its
+        command covers. A route that is not whole-server, or whose listing fails, is
+        listed by its own command when the chain covers it, and a chain narrower than
+        the route by the chain's command, if the route serves it.
+
         A listing carries no invocation, is not a use, and is not recorded. ``proofs``
         holds one or more chains, each root first; a chain starts at each delegation
         whose ``iss`` is its ``sub`` (the Construct). Each chain is verified as on
@@ -774,22 +845,103 @@ class Construct:
             else:
                 chains[-1].append(d)
         holder = chains[0][-1].aud if chains else None
+        permitting = [
+            chain
+            for chain in chains
+            if holder is not None
+            and same_principal(chain[-1].aud, holder)
+            and await self._chain_permits(chain, holder)
+        ]
+        scopes = [chain[-1].cmd for chain in permitting]
+        listed = [
+            r
+            for r in self.routes
+            if any(command_covers(s, r.cmd) or command_covers(r.cmd, s) for s in scopes)
+        ]
+        tools = dict(
+            zip(
+                (id(r) for r in listed),
+                await asyncio.gather(*(self._route_tools(r) for r in listed)),
+                strict=True,
+            )
+        )
         found: dict[str, PermittedCapability] = {}
-        for chain in chains:
-            if holder is None or not same_principal(chain[-1].aud, holder):
-                continue
-            if not await self._chain_permits(chain, holder):
-                continue
-            scope = chain[-1].cmd
-            commands = {r.cmd for r in self.routes if command_covers(scope, r.cmd)}
-            if self.route_for(scope) is not None:
-                commands.add(scope)
+        for chain, scope in zip(permitting, scopes, strict=True):
             pol = [list(d.pol) for d in chain]
-            for cmd in sorted(commands):
-                route = self.route_for(cmd)
-                if route is not None and cmd not in found:
-                    found[cmd] = PermittedCapability(cmd, route, pol)
+            # command -> (the route whose backend listed it, the tool), or (None, None)
+            candidates: dict[str, tuple[Route | None, dict[str, Any] | None]] = {}
+            for route in listed:
+                if not (command_covers(scope, route.cmd) or command_covers(route.cmd, scope)):
+                    continue
+                route_tools = tools[id(route)]
+                if route_tools:
+                    for cmd, listed_tool in route_tools.items():
+                        candidates.setdefault(cmd, (route, listed_tool))
+                elif command_covers(scope, route.cmd):
+                    candidates.setdefault(route.cmd, (None, None))
+            narrowed = self.route_for(scope)
+            if narrowed is not None and not tools.get(id(narrowed)):
+                candidates.setdefault(scope, (None, None))
+            for cmd in sorted(candidates):
+                served = self.route_for(cmd)
+                if (
+                    served is None
+                    or cmd in found
+                    or not command_covers(scope, cmd)
+                    or not served.serves(cmd)
+                ):
+                    continue
+                lister, tool = candidates[cmd]
+                if lister is not served:
+                    tool = None  # a narrower route serves the command
+                found[cmd] = PermittedCapability(
+                    cmd,
+                    served,
+                    pol,
+                    tool.get("description") if tool else None,
+                    tool.get("inputSchema") if tool else None,
+                )
         return [found[cmd] for cmd in sorted(found)]
+
+    async def _route_tools(self, route: Route) -> dict[str, dict[str, Any]] | None:
+        """
+        The tools a whole-server route's backend lists, by command (``None`` for any
+        other route, or when the listing fails: one backend that cannot be listed
+        does not keep the others from being listed).
+        """
+        list_tools = getattr(route.forward, "list_tools", None)
+        if list_tools is None:
+            return None
+
+        async def load() -> dict[str, dict[str, Any]] | None:
+            listed = await list_tools(self)
+            if listed is None:
+                return None
+            commands: dict[str, dict[str, Any]] = {}
+            for tool in listed:
+                name = tool.get("name")
+                try:
+                    cmd = join_command(route.cmd, command_path(name))
+                except ValueError:
+                    logger.warning(f"The tool {name!r} under {route.cmd} has no command")
+                    continue
+                schema = tool.get("inputSchema")
+                description = tool.get("description")
+                commands.setdefault(
+                    cmd,
+                    {
+                        "description": description if isinstance(description, str) else None,
+                        "inputSchema": schema if isinstance(schema, dict) else None,
+                    },
+                )
+            return commands
+
+        try:
+            result: dict[str, dict[str, Any]] | None = await self.cached(("tools", id(route)), load)
+        except Exception as e:  # a listing never fails the others
+            logger.warning(f"Listing the tools under {route.cmd} failed: {e}")
+            return None
+        return result
 
     async def _chain_permits(self, chain: list[Delegation], holder: str) -> bool:
         """A listed chain: valid now for ``holder`` (§9.4 on receipt) within an open ``R``."""

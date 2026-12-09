@@ -21,8 +21,11 @@ from atp.construct.forward import (
     HttpProxy,
     Link,
     McpProxy,
+    command_path,
+    path_tool,
     tool_name,
 )
+from atp.construct.openapi import OpenApiProxy
 from atp.construct.ports import (
     ConditionFailedError,
     HttpRequest,
@@ -74,6 +77,7 @@ __all__ = [
     "ObjectProofStore",
     "ObjectStore",
     "OmissionReport",
+    "OpenApiProxy",
     "OpenedTask",
     "PermittedCapability",
     "Route",
@@ -86,6 +90,8 @@ __all__ = [
     "Settings",
     "Signer",
     "asgi",
+    "command_path",
+    "path_tool",
     "response_context",
     "routes_from_config",
     "tool_name",

@@ -9,9 +9,10 @@ import httpx
 import pytest
 
 from atp.core.hashing import hash_with_prefix
+from atp.core.ucan import decode_invocation
 
 from ._world import EXCHANGE
-from .scenario import CRM_TOKEN, run_scenario
+from .scenario import CRM_TOKEN, KB_TOOL, run_scenario
 
 
 def deps_of(exchange, system_id, task_id):
@@ -74,12 +75,15 @@ async def test_delegation_through_a_construct_over_mcp(router, exchange, tmp_pat
     # tools/list named exactly what the subagent's onward chain permits.
     [tool] = out.listed
     assert tool["name"] == "kb.search" and tool["description"] == "Search the knowledge base"
+    assert tool["inputSchema"] == KB_TOOL["inputSchema"]  # the Toolbox's own listing
     assert tool["_meta"]["atp/cmd"] == "/kb/search"
     assert tool["_meta"]["atp/pol"] == [[["like", ".q", "*"]], [["like", ".q", "atp*"]]]
 
-    # The Construct reached the Toolbox with a signed MCP tools/call.
+    # The Construct reached the Toolbox with a signed MCP tools/call of its tool "search"
+    # (the route's command /kb stripped), signed for the command called.
     [kb_call] = out.kb_requests
-    assert kb_call["method"] == "tools/call" and kb_call["params"]["name"] == "kb.search"
+    assert kb_call["method"] == "tools/call" and kb_call["params"]["name"] == "search"
+    assert decode_invocation(kb_call["params"]["_meta"]["atp/invocation"]).cmd == "/kb/search"
     assert kb_call["params"]["_meta"]["atp_metadata"]["caller_task_id"] == t["U3"]
 
     assert deps_of(exchange, construct, t["R"]) == [t["A"], t["U3"]]

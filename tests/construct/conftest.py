@@ -237,7 +237,9 @@ class Gateway:
 async def make_gateway(tmp_path, router, exchange, services, clock):
     count = 0
 
-    async def make(name: str = "gateway", **settings: Any) -> Gateway:
+    async def make(
+        name: str = "gateway", routes: list[Route] | None = None, **settings: Any
+    ) -> Gateway:
         nonlocal count
         count += 1
         key = SigningKey.generate()
@@ -261,7 +263,7 @@ async def make_gateway(tmp_path, router, exchange, services, clock):
             objects=objects,
             secrets=StaticSecrets({"crm": CRM_TOKEN}),
             scheduler=scheduler,
-            routes=make_routes(services),
+            routes=make_routes(services) if routes is None else routes,
             settings=Settings(**settings),
             clock=clock,
         )

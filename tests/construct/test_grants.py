@@ -81,7 +81,7 @@ def test_toml(tmp_path) -> None:
         (_one(cmd="/a", proxy={"url": "https://a.example", "method": "TRACE"}), "method"),
         (_one(cmd="/a", proxy={"url": "https://a.example", "secret": "a/b"}), "secret"),
         (_one(cmd="/a", proxy={"url": "https://a.example", "timeout": 0}), "timeout"),
-        (_one(cmd="/a", mcp={"url": "https://a.example"}), "missing tool"),
+        (_one(cmd="/a", mcp={"url": "https://a.example", "tool": ""}), "a tool name"),
         (_one(cmd="/a", link={"url": "https://a.example", "did": "did:key:z"}), "did:web"),
         (
             _one(
