@@ -173,7 +173,7 @@ digits of its SHA-256, `atp.construct.aws.kms_kid`); `ATP_API_KEY_PARAMETER` is
 | `ExchangeUrl` | — | Organization output `ExchangeUrl` |
 | `ChallengeProbability` | `0` | Probability of challenging the agent at each close, `0`–`1` |
 | `MemorySize` | `512` | Function memory (MB), 128–10240 |
-| `Routes` | `[]` | JSON list of routes, as in `atp.construct.routes_from_config` (a CloudFormation parameter holds at most 4 KB); a route's `secret` names a parameter under `/atp/<UserId>/<ConstructId>/` |
+| `Routes` | `[]` | JSON list of routes, as in `atp.construct.routes_from_config` (a CloudFormation parameter holds at most 4 KB); a route's `secret` names a parameter under `/atp/<UserId>/<ConstructId>/`; a proxied API's `openapi` document is given by URL |
 | `ProofTtlSeconds` | `2592000` | The registered `proof_ttl_seconds` (30 days). Integer, 86400–315273600; at most `(ProofRetentionDays − 1) × 86400` of the organization stack (below) |
 | `RegistrarArn` | `""` | IAM principal (for example a role in the Exchange account) allowed `lambda:InvokeFunction`, for the registration and key change below. Empty: invoke from inside the account (for example through `OrganizationAccountAccessRole`). |
 

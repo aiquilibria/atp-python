@@ -212,6 +212,37 @@ A listing carries no invocation and is not recorded (§7.5); several chains trav
 proofs array, each is verified (§9.4 except the policy step), and a chain that fails lists
 nothing.
 
+**Backends behind one interface.** Every backend reaches the agent the same way, as tools
+of the Construct's MCP endpoint: `tools/list` shaped by the caller's delegations, and a
+signed `tools/call` that is recorded as a use. A route serves the commands within its `cmd`:
+
+| Route | Backend | Commands |
+|---|---|---|
+| `HttpProxy(url, method, secret)` | a plain HTTP service | every call within `cmd` is one request to `url` |
+| `OpenApiProxy(openapi, url, secret)` | an HTTP API an OpenAPI 3.x document describes | each operation a tool at `cmd/<operationId>` |
+| `McpProxy(url, tool, secret)` | one tool of an MCP server | every call within `cmd` calls `tool` |
+| `McpProxy(url, secret=…)` (no `tool`) | a whole MCP server | each upstream tool at `cmd/<name>` |
+| `Link(url, did, transport="mcp")` (no `tool`) | a whole ATP-compliant Toolbox over MCP | each of its tools at `cmd/<name>` |
+
+For the whole-server routes, `tools/list` lists the backend's own tools — fetched with the
+upstream `tools/list` (every page, following `nextCursor`) or read from the OpenAPI
+document, kept for `Settings.listing_ttl_seconds` — with their descriptions and
+`inputSchema`, filtered by the commands the caller's chains cover: a delegation of `/crm`
+covers every tool of the server at `/crm`, and `/crm/contacts` only those named
+`contacts.*`. A backend whose listing fails is skipped; the others are listed. A call of
+`/crm/<path>` is a `tools/call` of the upstream tool that `<path>` names (for a link, the
+route's command stripped; the onward invocation is signed for the command called), or the
+OpenAPI operation's HTTP request (path parameters substituted, query and header parameters,
+`body` as the JSON request body, with the held credential).
+
+Tool names map to command paths reversibly (`atp.construct.command_path` and `path_tool`):
+`a-z`, `0-9`, `_`, `-` are unchanged, `.` separates segments, and an upper-case letter is
+`~` and the letter in lower case — `getContact` ↔ `get~contact`, `contacts.read` ↔
+`contacts/read`. A name with another character, empty or over 128 characters, or with an
+empty dot-separated part has no command and is skipped with a logged warning, as is an
+OpenAPI operation without `operationId`. The Construct lists each tool under the name
+mapped back (`crm.getContact`).
+
 **Link.** `Link(url, did, transport=...)` forwards to an ATP-compliant Toolbox or Agent
 over `http` (signed body digest in `ATP-Invocation`), `mcp` (`tools/call`, signed request
 and request context in `params._meta`), or `a2a` (`message/send`, in the message
@@ -356,9 +387,12 @@ spec is `ML_DSA_65` with usage `SIGN_VERIFY`, and the private key never leaves K
 
 **Grants file** (JSON, or TOML when it ends in `.toml`; validated on load). Each
 capability names its command and exactly one way it is served: `proxy` (a plain HTTP
-service, with the credential `secret`), `mcp` (an MCP server, `tool`), or `link` (an
-ATP-compliant Toolbox or Agent, `did` and `transport` `http`, `mcp`, or `a2a`). `pol`
-and `max_depth` are the defaults the capability is granted with.
+service, with the credential `secret`; or, with `openapi` — a URL, or a file path relative
+to the grants file — the HTTP API that OpenAPI document describes, `url` then optional as
+its base URL), `mcp` (an MCP server: `tool`, or without `tool` the whole server), or
+`link` (an ATP-compliant Toolbox or Agent, `did` and `transport` `http`, `mcp`, or `a2a`;
+over `mcp` without `tool`, the whole Toolbox). `pol` and `max_depth` are the defaults the
+capability is granted with.
 
 ```json
 {
@@ -368,6 +402,9 @@ and `max_depth` are the defaults the capability is granted with.
      "proxy": {"url": "https://crm.internal/contacts", "method": "GET", "secret": "crm"},
      "pol": [["==", ".region", "EU"]], "max_depth": 1},
     {"cmd": "/notes/add", "mcp": {"url": "https://notes.internal/mcp", "tool": "add_note"}},
+    {"cmd": "/github", "description": "GitHub (every tool of its MCP server)",
+     "mcp": {"url": "https://github-mcp.internal/mcp", "secret": "github"}},
+    {"cmd": "/pets", "proxy": {"openapi": "https://pets.internal/openapi.json", "secret": "pets"}},
     {"cmd": "/kb/search",
      "link": {"url": "https://kb.example.com/", "did": "did:web:exchange.example.com:systems:kb1",
               "transport": "http"}}
