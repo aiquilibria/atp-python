@@ -27,11 +27,10 @@ serve = [
 aws = [
     "boto3==1.44.18",
 ]
-# The Lambda container image (deploy/aws/Dockerfile): the AWS backend and the runtime
-# interface client that serves a non-AWS base image to Lambda.
+# The Lambda container image (deploy/aws/Dockerfile): the AWS backend; the image's
+# runtime is atp.construct.lambda_runtime (a Runtime API client that streams responses).
 lambda = [
     "boto3==1.44.18",
-    "awslambdaric==4.2.3",
 ]
 dev = [
     "boto3==1.44.18",

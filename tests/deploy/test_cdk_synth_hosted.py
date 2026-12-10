@@ -431,6 +431,10 @@ def test_every_path_reaches_the_function(construct: dict[str, Any]) -> None:
         assert method["AuthorizationType"] == "NONE"  # signed requests (§7.5)
         assert method["Integration"]["Type"] == "AWS_PROXY"
         assert '"Runtime", "Arn"' in json.dumps(method["Integration"]["Uri"])
+        # Response streaming (spec v0.3 §7.8): InvokeWithResponseStream's URI.
+        assert method["Integration"]["ResponseTransferMode"] == "STREAM"
+        uri = json.dumps(method["Integration"]["Uri"])
+        assert "lambda:path/2021-11-15/functions/${Function}/response-streaming-invocations" in uri
     (deployment,) = [k for k in construct["Resources"] if k.startswith("Deployment")]
     assert set(construct["Resources"][deployment]["DependsOn"]) == {"RootMethod", "ProxyMethod"}
     invokes = _of(construct, "AWS::Lambda::Permission")["ApiInvokes"]
@@ -711,3 +715,10 @@ def test_release_script_writes_templates_and_manifest(tmp_path: Path) -> None:
 def test_app_synthesizes_the_self_deploy_stack() -> None:
     module = _load("atp_cdk_app", DEPLOY / "app.py")
     assert hasattr(module, "ConstructStack")
+
+
+def test_the_function_streams_for_up_to_fifteen_minutes(construct: dict[str, Any]) -> None:
+    function = construct["Resources"]["Runtime"]["Properties"]
+    assert function["Timeout"] == 900
+    lease = int(function["Environment"]["Variables"]["ATP_STREAM_LEASE_SECONDS"])
+    assert 0 < lease < function["Timeout"]

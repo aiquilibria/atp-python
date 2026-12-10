@@ -173,7 +173,7 @@ the key's deletion in 7 days; also delete the member's parameters under
 ### Construct template
 
 Resources (logical ids in parentheses): the function `atp-<ConstructId>` (`Runtime`;
-`ImageUri`, arm64, 60 s), its runtime role (`RuntimeRole`, IAM path
+`ImageUri`, arm64, 900 s, the SDK's streaming runtime), its runtime role (`RuntimeRole`, IAM path
 `/atp-construct-runtime/<UserId>/`, generated name) and inline policy (`RuntimePolicy`),
 log group `/aws/lambda/atp-<ConstructId>` (`Logs`, 90 days); the schedule group
 `atp-<ConstructId>` (`Schedules`) and the scheduler role (`SchedulerRole`,
@@ -610,6 +610,49 @@ endpoint of the attached server `<cmd>` (`tools/list`, `tools/call`, `initialize
 `ping`); another path below `/mcp` is answered 404. The same paths are served on the
 lenient domain, where only the MCP endpoints answer, and only to lenient tokens.
 
+### Streamed responses
+
+The Construct streams a response to a caller that accepts one (spec v0.3 §7.8: an MCP
+`tools/call` whose `Accept` includes `text/event-stream`, A2A `message/stream`, an HTTP
+call with `Accept: text/event-stream`); every other caller gets one complete response.
+The template wires this end to end without a parameter or output (the contract stays
+v4):
+
+- **API Gateway.** Both methods' Lambda proxy integration has `ResponseTransferMode:
+  STREAM` and the URI of `InvokeWithResponseStream`
+  (`…:lambda:path/2021-11-15/functions/<arn>/response-streaming-invocations`). The
+  client-facing TLS is still the custom domain's, with the post-quantum security policy
+  and `STRICT` access mode: response streaming changes how API Gateway reads the
+  function's answer, not the handshake. AWS documents response streaming for REST APIs
+  of every endpoint type; its documentation neither confirms nor excludes custom domains
+  with an enhanced security policy, so **check it on the first deployment**: a streamed
+  `tools/call` through `https://<slug>.<parent>/<id>/mcp/<cmd>` with a client that
+  offers only X25519MLKEM768 must receive the events one by one. If it does not, the
+  streaming integration must not be used on that domain (callers still get complete
+  responses by not accepting a stream); the PQ policy is never relaxed for it.
+- **Limits** (API Gateway): a streamed response runs at most 15 minutes, a stream idle
+  for 5 minutes is closed (the Construct sends an SSE comment, `: keep-alive`, after
+  30 seconds without a message: `Settings.stream_heartbeat_seconds`), and beyond the
+  first 10 MB a response is limited to 2 MB/s. A complete (non-streamed) response must
+  still start within the 29-second integration timeout. The function's timeout is 900 s
+  and the runtime interrupts a stream at `ATP_STREAM_LEASE_SECONDS` (870 s), committing
+  its use as `stream_interrupted`.
+- **Lambda.** Lambda streams responses only from Node.js managed runtimes and custom
+  runtimes, so the image's entry point is the SDK's Runtime API client,
+  `atp.construct.lambda_runtime`: HTTP calls are answered in the HTTP integration format
+  (a JSON prelude `{"statusCode", "headers"}`, eight null bytes, then the body as it
+  comes); `run_task` with `"stream": true` as NDJSON; every other event whole, as
+  before. The Lambda Web Adapter was not used: in its streaming mode it would answer the
+  `register` and scheduler events in the HTTP format too.
+- **Record before forward** uses the shared table only (`GetItem`/`PutItem` on the
+  Construct's own keys, `<id>#stream:…`): no new permission. A use whose stream an
+  instance left open (the instance stopped) is committed as `stream_interrupted` from the
+  stored messages when its lease ends, by a one-time schedule in the Construct's group
+  (`stream-<task>`) and at each cold start.
+- **Disconnects.** Lambda does not tell a function that API Gateway's client went away;
+  the use runs to its end (or its lease) and is committed. With `atp-construct serve`
+  a disconnect interrupts the stream at once.
+
 ## Invoking an agent
 
 The Exchange invokes the function synchronously with one of these events (`grants` is a
@@ -622,6 +665,40 @@ server (`/`), `pol` narrows it, for example `[["==", ".name", "getContact"]]`;
 | `{"atp_construct": "run_task", "agent", "request", "grants", "deadline_seconds"}` | opens `R`, invokes the agent at its `url`, closes `R` on its answer: `{task_id, agent_task_id, outcome, omitted, commit_pending}` |
 | `{"atp_construct": "open_task", "agent", "request", "grants", "deadline_seconds"}` | opens `R` without invoking the agent: `{task_id, deadline, delegations, access}` |
 | `{"atp_construct": "close_task", "task_id", "response"}` (or `"error": {code, message}`) | closes `R` with the agent's answer: as `run_task` |
+| `{"atp_construct": "run_task", "stream": true, …}` | as `run_task`, with the agent's answer streamed (below); invoke with `InvokeWithResponseStream` |
+
+**Streaming the agent's answer** (spec v0.3 §7.8). With `"stream": true` the function
+answers `run_task` as `application/x-ndjson`, one JSON object per line, as it happens
+(an A2A agent is sent `message/stream`, an HTTP agent `Accept: text/event-stream`):
+
+```text
+{"opened": {"task_id": "<R>", "deadline": 1797000000}}
+{"message": {<the agent's event, with metadata["atp/stream"] = {"seq": 1, "chain": "<h_1>"}>}}
+…
+{"atp_metadata": {"responder_system_uri": "…", "responder_task_id": "<R>",
+  "stream": {"count": n, "chain": "<h_n>"}}, "outcome": {…, "stream": [{"message", "seq"}, …]},
+ "task_id": "<R>", "agent_task_id": "<A>", "omitted": {}, "commit_pending": false,
+ "stream_mismatch": null}
+```
+
+Each message is stored before it is sent; `atp/stream` is in the event's `metadata` for
+an A2A agent and at the top level of the event's JSON for an HTTP agent; `T` is `R`. The
+last line comes after `R` is committed: the principal checks the messages with
+`ATPClient.verify_stream(messages, last_line, "a2a")` (or `"http"`) and treats them as
+uncommitted until then. `stream_mismatch` (a string) means the agent's stream did not
+match its committed record: the agent's dependency is marked `compromised` and a signed
+assessment was filed. A line `{"error": {"code", "message"}}` replaces the last line if
+the function failed. If the caller stops reading, Lambda keeps running the invocation to
+its end; `R` is committed.
+
+**Transport of this call.** The invocation goes to Lambda's service endpoint, not to the
+Construct's custom domain. On 2026-12-11, `lambda.us-east-1.amazonaws.com` (and
+us-east-2, us-west-2, eu-central-1, ap-northeast-1) negotiated only classical X25519
+with a client offering X25519MLKEM768, while `lambda.eu-west-1` negotiated
+X25519MLKEM768; AWS's post-quantum readiness page does not list Lambda. Where the
+Lambda endpoint does not negotiate ML-KEM, this hop is not post-quantum, and a
+deployment that requires post-quantum TLS on every hop cannot use it there (nor
+`run_task` or `register` without streaming, which use the same endpoint).
 
 `agent` is `{"did", "url", "transport"}` for an ATP agent, which is sent one UCAN
 delegation per entry of `grants` (`delegations`, base64url envelopes), or

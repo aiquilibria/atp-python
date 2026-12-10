@@ -4,7 +4,10 @@
 # image (Amazon Linux 2023) links OpenSSL 3.5, but its system crypto policy leaves
 # ML-KEM groups out of the default key exchange list, so its Python cannot reach a
 # server that accepts only ML-KEM. Debian 13's OpenSSL 3.5 offers X25519MLKEM768 first
-# by default; the runtime interface client (awslambdaric) connects that Python to Lambda.
+# by default. Lambda streams responses only from Node.js managed runtimes and custom
+# runtimes: the entry point is the SDK's own Runtime API client
+# (atp.construct.lambda_runtime), which streams HTTP responses (spec v0.3 §7.8) and
+# answers other events whole.
 #
 # Every dependency is pinned by uv.lock (extra "lambda"); both images are pinned by digest.
 
@@ -26,5 +29,4 @@ FROM ${PYTHON_IMAGE}
 COPY --from=build /opt/venv /opt/venv
 ENV PATH=/opt/venv/bin:$PATH PYTHONUNBUFFERED=1 LAMBDA_TASK_ROOT=/var/task
 WORKDIR /var/task
-ENTRYPOINT ["/opt/venv/bin/python", "-m", "awslambdaric"]
-CMD ["atp.construct.aws.lambda_handler"]
+ENTRYPOINT ["/opt/venv/bin/python", "-m", "atp.construct.lambda_runtime"]

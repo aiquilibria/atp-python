@@ -176,12 +176,14 @@ async def _streamed(
     message: Callable[[dict[str, Any]], bytes],
     final: Callable[[ServedUse], bytes],
     failed: Callable[[BaseException], bytes],
+    heartbeat: float | None = None,
 ) -> HttpResponse:
     """
     Serve a call as a stream (§7.8): ``start`` serves it with a sink; a refusal
     before the call is accepted is answered whole (``refuse``); once accepted, the
     response is ``text/event-stream``: each forwarded ``message``, then the
-    ``final`` message, sent after the use is committed.
+    ``final`` message, sent after the use is committed; an SSE comment every
+    ``heartbeat`` idle seconds keeps a platform from closing a silent stream.
     """
     sink = StreamSink(binding)
     task = asyncio.ensure_future(start(sink))
@@ -198,10 +200,12 @@ async def _streamed(
         raise RuntimeError("a served call returned before it was accepted")
 
     async def events() -> AsyncGenerator[bytes, None]:
-        frames = relay(task, sink)
+        frames = relay(task, sink, heartbeat=heartbeat)
         try:
             async for kind, value in frames:
-                if kind == "message":
+                if kind == "heartbeat":
+                    yield b": keep-alive\n\n"
+                elif kind == "message":
                     yield message(value)
                 elif kind == "final":
                     yield final(value)
@@ -258,6 +262,11 @@ class ConstructApp:
         self.challenge_policy = challenge_policy
         self.base_path = base_path
         self._challenges: ChallengeHandler | None = None
+
+    @property
+    def heartbeat(self) -> float | None:
+        """Idle seconds before a streamed response sends a keep-alive comment."""
+        return self.construct.settings.stream_heartbeat_seconds or None
 
     @property
     def challenges(self) -> ChallengeHandler:
@@ -371,6 +380,7 @@ class ConstructApp:
                 lambda m: sse(m, "message"),
                 lambda used: sse(answer(used), "result"),
                 lambda e: sse({"error": {"code": INTERNAL_ERROR, "message": str(e)}}, "error"),
+                self.heartbeat,
             )
         try:
             used = await start(None)
@@ -494,6 +504,7 @@ class ConstructApp:
                     },
                     "message",
                 ),
+                self.heartbeat,
             )
         try:
             used = await start(None)
@@ -613,6 +624,7 @@ class ConstructApp:
                         "error": {"code": INTERNAL_ERROR, "message": str(e)},
                     }
                 ),
+                self.heartbeat,
             )
         try:
             used = await start(None)

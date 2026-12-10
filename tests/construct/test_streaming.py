@@ -663,3 +663,22 @@ async def test_a_linked_toolboxs_stream_is_checked_against_its_record(
         (assessment,) = exchange.assessments
         assert assessment["assessed_task_id"] == linked["task_id"]
         assert assessment["assessment"] == "compromised"
+
+
+async def test_a_silent_stream_sends_keep_alive_comments(make_gateway, router, clock):
+    gate = asyncio.Event()
+    upstream = StreamingMcp([gate, log("late"), "result"])
+    router.mount("sh.test", upstream)
+    gateway = await make_gateway(
+        routes=[Route(SH, McpProxy("https://sh.test/mcp"))], stream_heartbeat_seconds=0.05
+    )
+    token = await open_token(gateway, clock)
+    response = await start_call(gateway, token)
+    assert response.stream is not None
+    assert await response.stream.__anext__() == b": keep-alive\n\n"  # not a message
+    gate.set()
+    chunks = [c async for c in response.stream if not c.startswith(b":")]
+    events = [parse(c) for c in chunks]
+    received = [d for _, d in events[:-1]]
+    assert len(received) == 1
+    assert verify_stream(received, final_context(events[-1][1]), "mcp").verified

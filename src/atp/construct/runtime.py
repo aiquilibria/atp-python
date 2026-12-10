@@ -379,6 +379,10 @@ class Settings:
             (§7.8); then it is interrupted and its use committed. A stream left open
             longer belongs to a Construct that stopped: ``recover_streams`` commits
             it. Hosted: below the platform's limit on a streamed response.
+        stream_heartbeat_seconds: After this many seconds without a message, a
+            streamed response sends an SSE comment (``: keep-alive``), which is not a
+            message: a platform may close a response that stays silent (API Gateway
+            after five minutes); ``0``: none.
     """
 
     challenge_probability: float = 0.0
@@ -391,6 +395,7 @@ class Settings:
     listing_ttl_seconds: float = 300.0
     lenient_hosts: tuple[str, ...] = ()
     stream_lease_seconds: float = 900.0
+    stream_heartbeat_seconds: float = 30.0
 
     def __post_init__(self) -> None:
         hosts = self.lenient_hosts

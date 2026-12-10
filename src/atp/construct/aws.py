@@ -23,7 +23,9 @@ AWS backend of the Construct runtime (extra ``aws``: ``pip install atp-python[aw
 ``lambda_handler`` serves HTTP calls with ``ConstructApp`` (a Lambda function URL,
 payload format 2.0, or an API Gateway REST API Lambda proxy integration, payload
 format 1.0), the scheduler's events, the one-shot ``register`` event, and the
-``change_key`` event (a key change, spec §4.6);
+``change_key`` event (a key change, spec §4.6), each answered whole. The container
+image runs ``atp.construct.lambda_runtime`` instead, a Runtime API client that streams
+HTTP responses and the ``run_task`` event with ``"stream": true`` (spec v0.3 §7.8);
 ``construct_from_env`` builds the Construct from the environment (see the
 deployments under ``deploy/aws``: ``app.py`` and ``HOSTED.md``).
 """
@@ -32,6 +34,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
 import os
 import time
 from collections.abc import Mapping
@@ -52,6 +55,8 @@ from atp.core.exceptions import ATPKeyError
 from atp.core.hashing import canonical_timestamp
 from atp.core.keys import ML_DSA_65, VerifyingKey, registration_entry, validate_kid
 from atp.core.models import SystemRegistration
+
+logger = logging.getLogger(__name__)
 
 KMS_KEY_SPEC = "ML_DSA_65"
 KMS_SIGNING_ALGORITHM = "ML_DSA_SHAKE_256"
@@ -416,6 +421,8 @@ def construct_from_env(
     ``ATP_CONSTRUCT_LENIENT_HOSTS`` comma-separated hostnames of the lenient
                                     address (``Settings.lenient_hosts``; empty:
                                     none)
+    ``ATP_STREAM_LEASE_SECONDS``    the longest a streamed response runs
+                                    (``Settings.stream_lease_seconds``, 900)
     ==============================  ================================================
 
     ``clients`` maps service names (``dynamodb``, ``s3``, ``kms``,
@@ -460,6 +467,7 @@ def construct_from_env(
         challenge_probability=float(env.get("ATP_CHALLENGE_PROBABILITY", "0")),
         hold_seconds=float(env.get("ATP_HOLD_SECONDS", "5")),
         lenient_hosts=lenient_hosts(env),
+        stream_lease_seconds=float(env.get("ATP_STREAM_LEASE_SECONDS", "900")),
     )
     return Construct(
         client=atp_client,
@@ -529,6 +537,10 @@ async def app_from_env(
             env.get("ATP_CONSTRUCT_NAME", "construct"), url=_function_url(env, clients or {})
         )
         _app = ConstructApp(construct)
+        try:  # streams an instance that stopped left open (spec v0.3 §7.8)
+            await construct.recover_streams()
+        except Exception as e:
+            logger.warning(f"Recovering open streams failed: {e}")
     return _app
 
 
@@ -653,6 +665,25 @@ def _within(path: str, prefix: str) -> bool:
     return not prefix or path == prefix or path.startswith(prefix + "/")
 
 
+def is_http_event(event: dict[str, Any]) -> bool:
+    """Whether ``event`` is an HTTP call (a function URL, or API Gateway's proxy)."""
+    return _is_http(event)
+
+
+async def http_response(
+    event: dict[str, Any], app: ConstructApp, *, path_prefix: str | None = None
+) -> HttpResponse:
+    """
+    The Construct's answer to an HTTP call event, possibly streamed
+    (``HttpResponse.stream``); see ``handle_lambda_event`` for ``path_prefix``.
+    """
+    request = _http_request(event)
+    prefix = os.environ.get("ATP_PATH_PREFIX", "") if path_prefix is None else path_prefix
+    if not _within(request.path, prefix):
+        return HttpResponse(404, b'{"error":{"code":-32600,"message":"Not found"}}')
+    return await app.handle(request, base_path=prefix)
+
+
 async def handle_lambda_event(
     event: dict[str, Any], app: ConstructApp, *, path_prefix: str | None = None
 ) -> dict[str, Any]:
@@ -668,16 +699,14 @@ async def handle_lambda_event(
     lenient domain the base path is mapped on).
     """
     if _is_http(event):
-        request = _http_request(event)
-        prefix = os.environ.get("ATP_PATH_PREFIX", "") if path_prefix is None else path_prefix
-        if not _within(request.path, prefix):
-            response = HttpResponse(404, b'{"error":{"code":-32600,"message":"Not found"}}')
-        else:
-            response = await app.handle(request, base_path=prefix)
+        response = await http_response(event, app, path_prefix=path_prefix)
+        body = response.body
+        if response.stream is not None:  # answered whole (a buffered integration)
+            body = b"".join([chunk async for chunk in response.stream])
         return {
             "statusCode": response.status,
             "headers": response.headers,
-            "body": response.body.decode("utf-8"),
+            "body": body.decode("utf-8"),
             "isBase64Encoded": False,
         }
     if event.get(EVENT) == REGISTER_EVENT:
@@ -710,6 +739,8 @@ __all__ = [
     "kms_kid",
     "lenient_hosts",
     "handle_lambda_event",
+    "http_response",
+    "is_http_event",
     "lambda_handler",
     "registration_result",
 ]

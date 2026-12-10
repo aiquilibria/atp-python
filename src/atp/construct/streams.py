@@ -227,19 +227,26 @@ class UseStream:
 
 
 async def relay(
-    task: "asyncio.Future[Any]", sink: StreamSink
+    task: "asyncio.Future[Any]", sink: StreamSink, *, heartbeat: float | None = None
 ) -> AsyncGenerator[tuple[str, Any], None]:
     """
     The messages ``task`` forwards to ``sink``, as ``("message", m)``, then
-    ``("final", result)`` once it returns (after it committed), or ``("error", e)``.
-    Closing the iterator before the end (the caller went away) aborts the stream and
-    waits for the Task to be committed.
+    ``("final", result)`` once it returns (after it committed), or ``("error", e)``;
+    with ``heartbeat``, ``("heartbeat", None)`` after that many idle seconds (a
+    platform may close a silent response). Closing the iterator before the end (the
+    caller went away) aborts the stream and waits for the Task to be committed.
     """
     get: asyncio.Future[dict[str, Any]] | None = None
     try:
         while True:
-            get = asyncio.ensure_future(sink.queue.get())
-            done, _ = await asyncio.wait({get, task}, return_when=asyncio.FIRST_COMPLETED)
+            if get is None:
+                get = asyncio.ensure_future(sink.queue.get())
+            done, _ = await asyncio.wait(
+                {get, task}, timeout=heartbeat, return_when=asyncio.FIRST_COMPLETED
+            )
+            if not done:
+                yield "heartbeat", None
+                continue
             if get in done:
                 message = get.result()
                 get = None

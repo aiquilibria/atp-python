@@ -51,8 +51,9 @@ Construct would get a dedicated key under an owner segment that is never a UUID.
 ``ConstructStack`` (``atp-construct.template.json``), one per Construct, in the same
 account, with the organization and user stacks' outputs passed as parameters:
 
-- The Lambda function ``atp-<ConstructId>`` (container image ``ImageUri``, arm64), its
-  runtime role under ``/atp-construct-runtime/<UserId>/``, and its log group.
+- The Lambda function ``atp-<ConstructId>`` (container image ``ImageUri``, arm64, a
+  custom runtime that streams responses, 900 s), its runtime role under
+  ``/atp-construct-runtime/<UserId>/``, and its log group.
 - Signing with its member's key (``UserKeyArn``); the ``kid`` is derived from the key.
 - ``ProofTtlSeconds`` (default 30 days), registered as ``proof_ttl_seconds``: the
   Exchange passes at most ``(ProofRetentionDays - 1) * 86400`` of the organization.
@@ -63,7 +64,8 @@ account, with the organization and user stacks' outputs passed as parameters:
 - The Construct's REST API (default ``execute-api`` endpoint disabled) mapped on the
   organization's domain at the base path ``<ConstructId>``: ``/<ConstructId>`` and
   everything below it reach the function, which sees the path as the client sent it
-  (its servers' MCP endpoints are ``/<ConstructId>/mcp<cmd>``). With
+  (its servers' MCP endpoints are ``/<ConstructId>/mcp<cmd>``). The Lambda proxy
+  integration streams responses (``ResponseTransferMode: STREAM``, up to 15 minutes). With
   ``LenientHostname`` (the organization stack's ``LenientHostname`` output), a second
   mapping at the same base path on the lenient domain, and the function's
   ``ATP_CONSTRUCT_LENIENT_HOSTS`` names it.
@@ -96,6 +98,10 @@ CONSTRUCT_TEMPLATE = "atp-construct.template.json"
 # Hybrid ML-KEM (X25519MLKEM768) on TLS 1.3, TLS 1.2 with forward-secret suites only.
 SECURITY_POLICY_NAME = "SecurityPolicy_TLS13_1_2_PFS_PQ_2025_09"
 STAGE = "live"
+# API Gateway streams a response for up to 15 minutes; the function runs as long, and
+# the runtime interrupts a stream (committing its use) half a minute before.
+FUNCTION_TIMEOUT_SECONDS = 900
+STREAM_LEASE_SECONDS = 870
 DEFAULT_PARENT_DOMAIN = "aiquilibria.net"
 LENIENT_LABEL = "compat"  # the lenient hostname: <slug>.compat.<parent domain>
 # Proof retention is a deployment-time setting of the platform (the Exchange's
@@ -863,7 +869,9 @@ class ConstructStack(Stack):
             architectures=["arm64"],
             role=role.role_arn,
             memory_size=memory.value_as_number,
-            timeout=60,
+            # A streamed response may run up to API Gateway's 15 minutes; a stream is
+            # interrupted, and its use committed, at ATP_STREAM_LEASE_SECONDS.
+            timeout=FUNCTION_TIMEOUT_SECONDS,
             logging_config=lambda_.CfnFunction.LoggingConfigProperty(
                 log_group=log_group.ref, log_format="Text"
             ),
@@ -892,6 +900,7 @@ class ConstructStack(Stack):
                     # The lenient address's hostname (empty: none); there the runtime
                     # serves only tokens issued for it.
                     "ATP_CONSTRUCT_LENIENT_HOSTS": lenient_hostname.value_as_string,
+                    "ATP_STREAM_LEASE_SECONDS": str(STREAM_LEASE_SECONDS),
                 }
             ),
         )
@@ -919,14 +928,19 @@ class ConstructStack(Stack):
             # digest-bound signed request needs (§7.5).
             binary_media_types=["*/*"],
         )
+        # Response streaming (spec v0.3 §7.8): API Gateway invokes the function with
+        # InvokeWithResponseStream and passes its response on as it comes (the runtime
+        # answers in the HTTP integration format, atp.construct.lambda_runtime). The
+        # client-facing TLS is the custom domain's, as for a buffered response.
         integration = apigw.CfnMethod.IntegrationProperty(
             type="AWS_PROXY",
             integration_http_method="POST",
             uri=Fn.sub(
-                "arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/"
-                "functions/${Function}/invocations",
+                "arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2021-11-15/"
+                "functions/${Function}/response-streaming-invocations",
                 {"Function": function.attr_arn},
             ),
+            response_transfer_mode="STREAM",
         )
         proxy = apigw.CfnResource(
             self,

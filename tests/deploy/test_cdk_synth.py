@@ -168,3 +168,10 @@ def test_function_url_and_image(template: Any) -> None:
     assert env["ATP_PARAMETER_PREFIX"] == "/atp/construct/"
     assert env["ATP_KID"] == "kms-1"
     assert "secretsmanager" not in json.dumps(template.to_json()).lower()
+
+
+def test_the_function_url_streams_responses(template: Any) -> None:
+    _, url = _one(template, "AWS::Lambda::Url")
+    assert url["InvokeMode"] == "RESPONSE_STREAM"
+    _, function = _one(template, "AWS::Lambda::Function")
+    assert function["Timeout"] == 900

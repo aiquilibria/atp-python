@@ -153,7 +153,7 @@ class ConstructStack(Stack):
             ),
             architecture=lambda_.Architecture.ARM_64,
             memory_size=512,
-            timeout=Duration.seconds(60),
+            timeout=Duration.seconds(900),  # a streamed response runs up to 15 minutes
             environment={
                 "ATP_EXCHANGE_URL": exchange_url,
                 "ATP_CONSTRUCT_NAME": ctx("atp:constructName") or "construct",
@@ -168,6 +168,7 @@ class ConstructStack(Stack):
                 "ATP_SCHEDULER_GROUP": "default",
                 "ATP_PROOF_TTL_SECONDS": str(proof_ttl),
                 "ATP_CHALLENGE_PROBABILITY": str(ctx("atp:challengeProbability") or 0),
+                "ATP_STREAM_LEASE_SECONDS": "870",
             },
         )
         # cfn-lint W3005 (redundant DependsOn): the CDK adds DependsOn on the service
@@ -176,7 +177,11 @@ class ConstructStack(Stack):
         function_resource = function.node.default_child
         assert isinstance(function_resource, cdk.CfnResource)
         function_resource.add_metadata("cfn-lint", {"config": {"ignore_checks": ["W3005"]}})
-        url = function.add_function_url(auth_type=lambda_.FunctionUrlAuthType.NONE)
+        # The runtime streams HTTP responses (atp.construct.lambda_runtime, spec §7.8).
+        url = function.add_function_url(
+            auth_type=lambda_.FunctionUrlAuthType.NONE,
+            invoke_mode=lambda_.InvokeMode.RESPONSE_STREAM,
+        )
 
         # Least privilege: exactly the calls of atp.construct.aws, on these resources.
         function.add_to_role_policy(
