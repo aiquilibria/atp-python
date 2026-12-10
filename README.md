@@ -138,7 +138,7 @@ See [`examples`](https://github.com/aiquilibria/atp-examples) for a complete Fas
 | `atp.core.transport` | TLS 1.3 with X25519MLKEM768 (spec §7.7) |
 | `atp.core.storage` | `SQLiteProofStore` / `InMemoryProofStore` with TTL retention |
 | `atp.core.utils` | `atp_task` context manager — proof lifecycle without boilerplate |
-| `atp.construct` | Construct runtime: grant, serve, and record delegated capabilities (spec §4.3, §8.5) |
+| `atp.construct` | Construct runtime: attached servers at one MCP endpoint each, access by UCAN delegation or token, every use recorded (spec §4.3, §8.5) |
 | `atp.adapters.base` | `FrameworkAdapter` — the extension point for framework integrations |
 
 ## 🔌 Framework adapters
@@ -157,16 +157,18 @@ reference pipeline wires five systems across three frameworks with a few dozen l
 
 ## 🏛️ Construct runtime
 
-`atp.construct` runs a Construct (spec v0.3 §4.3, §8.5): it opens a Task `R` for its
-operator, grants capabilities to the agent it invokes by signing UCAN delegations, serves
-those capabilities to every holder of a valid chain while `R` is open, records each use
-as a Task when it occurs, and closes `R` when the agent returns.
+`atp.construct` runs a Construct (spec v0.3 §4.3, §8.5). A Construct acts for its
+*principal*, the party that invokes it: it opens a Task `R`, gives the agent it invokes
+access to the principal's attached servers — by signing a UCAN delegation for each server
+an ATP agent may use, or by issuing a bearer token to an agent that is not ATP-compliant —
+serves those servers while `R` is open, records each use as a Task when it occurs, and
+closes `R` when the agent returns.
 
 ```python
 from datetime import UTC, datetime, timedelta
 
 from atp import ATPClient, ATPConfig, SigningKey
-from atp.construct import AgentTarget, Construct, ConstructApp, Grant, HttpProxy, Link, Route, asgi
+from atp.construct import AgentTarget, Construct, ConstructApp, Grant, Link, McpProxy, Route, asgi
 from atp.construct.local import EnvSecrets, FileObjectStore, LocalScheduler, SQLiteKeyValueStore
 
 key = SigningKey.generate()
@@ -180,12 +182,10 @@ construct = Construct(
     secrets=EnvSecrets(),  # ATP_SECRET_CRM holds the CRM credential
     scheduler=LocalScheduler(),
     routes=[
-        # A service that is not ATP-compliant: proxied with a held credential.
-        Route(
-            "/crm/contacts/read", HttpProxy("https://crm.internal/contacts", "GET", secret="crm")
-        ),
+        # A whole MCP server that is not ATP-compliant: proxied with a held credential.
+        Route("/crm", McpProxy("https://crm.internal/mcp", secret="crm")),
         # An ATP-compliant Toolbox: linked; its Task becomes a dependency of the use.
-        Route("/kb/search", Link("https://kb.example.com/", did="did:web:…:systems:kb1")),
+        Route("/kb", Link("https://kb.example.com/mcp", did="did:web:…:systems:kb1", transport="mcp")),
     ],
 )
 await construct.start("gateway", url="https://gateway.example.com/")
@@ -194,81 +194,124 @@ app = asgi(ConstructApp(construct))  # mount on any ASGI server: the one entry p
 closed = await construct.run_task(
     AgentTarget(did="did:web:…:systems:a1b2b3", url="https://agent.example.com/"),
     {"q": "Summarize our EU accounts"},
-    [Grant("/crm/contacts/read", pol=[["==", ".region", "EU"]], max_depth=2)],
+    [Grant("/crm", pol=[["like", ".name", "contacts.*"]], max_depth=2), Grant("/kb")],
     deadline=datetime.now(UTC) + timedelta(minutes=10),
 )
 ```
 
-**One entry point.** `ConstructApp.handle` answers `atp.challenge` (JSON-RPC, §12.2) and
-served calls over HTTP (`ATP-Invocation`/`ATP-Proofs` headers), MCP (`tools/call` with
-`_meta["atp/invocation"]`), and A2A (`message/send` with the message `metadata`), per the
-bindings of §7.5. Scheduled events (`handle_event`) close Tasks whose agent never returns
-and retry pending commits.
+**Servers and exact tool names.** To its callers a Construct is an ATP Toolbox with an MCP
+interface. Each route is one *attached server* at one command (`/crm`), with its own MCP
+endpoint `/mcp<cmd>` (`/mcp/crm`): `tools/list` there lists the server's tools under their
+exact upstream names (no prefix, no transformation) with their description and
+`inputSchema`, and `tools/call` calls them by that name. The base path keeps
+`atp.challenge` (JSON-RPC, §12.2), the HTTP binding (`ATP-Invocation`/`ATP-Proofs`
+headers), and A2A (`message/send` with the message `metadata`). A UCAN delegation's `cmd`
+names a server (`/crm`) or every server (`/`).
 
-**Listing.** MCP `tools/list` names the capabilities that the delegation chains in
-`_meta["atp/proofs"]` permit for their holder, one tool per command (`crm.contacts.read` for
-`/crm/contacts/read`, with `_meta["atp/cmd"]` and the chain's policies in `_meta["atp/pol"]`).
-A listing carries no invocation and is not recorded (§7.5); several chains travel in one
-proofs array, each is verified (§9.4 except the policy step), and a chain that fails lists
-nothing.
-
-**Backends behind one interface.** Every backend reaches the agent the same way, as tools
-of the Construct's MCP endpoint: `tools/list` shaped by the caller's delegations, and a
-signed `tools/call` that is recorded as a use. A route serves the commands within its `cmd`:
-
-| Route | Backend | Commands |
+| Route | Backend | Tools |
 |---|---|---|
-| `HttpProxy(url, method, secret)` | a plain HTTP service | every call within `cmd` is one request to `url` |
-| `OpenApiProxy(openapi, url, secret)` | an HTTP API an OpenAPI 3.x document describes | each operation a tool at `cmd/<operationId>` |
-| `McpProxy(url, tool, secret)` | one tool of an MCP server | every call within `cmd` calls `tool` |
-| `McpProxy(url, secret=…)` (no `tool`) | a whole MCP server | each upstream tool at `cmd/<name>` |
-| `Link(url, did, transport="mcp")` (no `tool`) | a whole ATP-compliant Toolbox over MCP | each of its tools at `cmd/<name>` |
+| `McpProxy(url, secret=…)` | a whole MCP server | the server's, from every page of its `tools/list` |
+| `Link(url, did, transport="mcp")` | a whole ATP-compliant Toolbox over MCP | the Toolbox's |
+| `OpenApiProxy(openapi, url, secret)` | an HTTP API an OpenAPI 3.x document describes | one per operation, named by its `operationId` |
+| `McpProxy(url, tool, secret)`, `Link(…, tool=…)` | one tool | `tool` |
+| `HttpProxy(url, method, secret, name)`, `Link` over `http`/`a2a` | a plain HTTP service, a linked system | one: `name` (`tool`), default the command's last segment |
 
-For the whole-server routes, `tools/list` lists the backend's own tools — fetched with the
-upstream `tools/list` (every page, following `nextCursor`) or read from the OpenAPI
-document, kept for `Settings.listing_ttl_seconds` — with their descriptions and
-`inputSchema`, filtered by the commands the caller's chains cover: a delegation of `/crm`
-covers every tool of the server at `/crm`, and `/crm/contacts` only those named
-`contacts.*`. A backend whose listing fails is skipped; the others are listed. A call of
-`/crm/<path>` is a `tools/call` of the upstream tool that `<path>` names (for a link, the
-route's command stripped; the onward invocation is signed for the command called), or the
-OpenAPI operation's HTTP request (path parameters substituted, query and header parameters,
+Listings are kept for `Settings.listing_ttl_seconds`; a backend whose listing fails lists
+nothing and the other servers are unaffected. An OpenAPI call is forwarded as the
+operation's HTTP request (path parameters substituted, query and header parameters,
 `body` as the JSON request body, with the held credential).
 
-Tool names map to command paths reversibly (`atp.construct.command_path` and `path_tool`):
-`a-z`, `0-9`, `_`, `-` are unchanged, `.` separates segments, and an upper-case letter is
-`~` and the letter in lower case — `getContact` ↔ `get~contact`, `contacts.read` ↔
-`contacts/read`. A name with another character, empty or over 128 characters, or with an
-empty dot-separated part has no command and is skipped with a logged warning, as is an
-OpenAPI operation without `operationId`. The Construct lists each tool under the name
-mapped back (`crm.getContact`).
+**The MCP binding** (§7.5). A signed `tools/call` carries the invocation in
+`params._meta["atp/invocation"]`; its `cmd` is the command of the endpoint called (the
+server's, `/crm`; `/` for a system that defines no commands) and its `args` are exactly
+`{"name": params.name, "arguments": params.arguments}`, so the tool name is under the
+signature. `atp.core.signed_requests` has the helpers (`mcp_args`,
+`mcp_tools_call_params`, `RequestVerifier.verify_mcp_tools_call(params, cmd=…)`), and
+`ATPTaskContext.sign_mcp_tools_call` signs a call a Task makes. The Construct's onward
+call to a Toolbox linked over MCP uses the same binding (`cmd` `/`). Over HTTP and A2A
+the `args` are the body or data part: a single-tool server's tool arguments, or a whole
+server's `{"name", "arguments"}`.
+
+**Narrowing** is optional and done with UCAN policies on the binding's `args`, conjunctive
+along the chain: every tool `[]`; one tool `[["==", ".name", "getContact"]]`; a family
+`[["like", ".name", "contacts.*"]]`; several `[["or", [[…], […]]]]`; arguments
+`[["==", ".name", "search"], ["like", ".arguments.q", "atp*"]]`. A listing evaluates each
+chain's policies against each tool with only `.name` known, in three-valued logic
+(`atp.core.policy.evaluate_name`: a statement on any other selector is unknown): a tool is
+listed unless some policy is definitely false for its name. A listing carries no
+invocation, is not a use, and is not recorded; each chain in `_meta["atp/proofs"]` is
+verified (§9.4 except the policy step).
+
+**Serve.** Each call is verified (signature, audience, time, nonce, `args` and `cmd`, and
+the chain of §9.4, including `cmd`, `pol`, and `max_depth`); the Construct checks that `R`
+is open, unexpired, and issued the chain's root delegation; claims the chain head with one
+conditional write; forwards; records the use `U_k` with dependencies `[R, U_(k-1)]` (plus
+the linked Task); stores its Proof; commits it with the system signature; and only then
+returns the response context with `responder_task_id: U_k`. A call failing the checks of
+§7.5 is refused with `-32006` (HTTP 401); one whose chain, command, policy, depth, or Task
+state does not permit it, with `-32007` (HTTP 403); a tool the server does not have, with
+`-32602`. A commit the Exchange does not accept is retried for `hold_seconds`, then the
+response carries `commit_pending: true` and the commit continues in the background.
+
+**Agents that are not ATP-compliant.** A registered agent (one with a DID) signs; it is
+never issued a token. For any other agent the principal may choose token access:
+
+```python
+opened = await construct.open_task(
+    AgentTarget(token=TokenAccess("Support bot", lenient=False), url="https://bot.example/run"),
+    {"q": "…"}, [Grant("/crm", pol=[["==", ".name", "getContact"]])], deadline=deadline,
+)
+opened.access  # IssuedToken: token, label, lenient, expires_at, endpoints, lenient_endpoints
+```
+
+The token (256 random bits) is stored only as its hash, bound to `R`, carries the
+permitted `[{cmd, pol}]`, expires at `R`'s deadline, and is invalid as soon as `R`
+closes. The agent presents it as `Authorization: Bearer <token>` on the MCP endpoints;
+`run_task` sends it, with the endpoints, as `mcp_servers` (`{"type": "url", "name",
+"url", "authorization_token"}`). Each call is checked (cmd, every policy, `R` open,
+expiry) and recorded, committed, and chained as a use exactly as a signed call is; its
+input records the label and the permitted `cmd`/`pol`, never the token. An unknown,
+expired, or invalidated token is refused with HTTP 401, a call outside the permitted
+`cmd`/`pol` with 403 (both `-32007`). `R` closes with dependencies `[U_last]` and the
+agent's answer as received. An agent that becomes ATP-compliant keeps the same endpoints
+and tools, and signs instead.
+
+**Strict and lenient addresses.** The Construct's address refuses handshakes without
+ML-KEM. It may also be reached on a *lenient address*, a second hostname that accepts
+classical key exchange too (`Settings.lenient_hosts`, environment
+`ATP_CONSTRUCT_LENIENT_HOSTS`; the request's `Host`, or `requestContext.domainName` on
+Lambda). There it serves only tokens issued with `lenient=True`, and refuses every signed
+request and every other token (HTTP 403, `-32007`). Issuing a lenient token needs a
+lenient host.
+
+> **Post-quantum caveat.** On the lenient address, a client that does not offer ML-KEM
+> sends its token, its requests, and the responses under classical key exchange; recorded
+> traffic could be decrypted later by a quantum-capable adversary. The principal accepts
+> this per invocation. Records are unaffected: signatures and commits remain ML-DSA, and
+> the strict address is unchanged.
 
 **Link.** `Link(url, did, transport=...)` forwards to an ATP-compliant Toolbox or Agent
-over `http` (signed body digest in `ATP-Invocation`), `mcp` (`tools/call`, signed request
-and request context in `params._meta`), or `a2a` (`message/send`, in the message
+over `http` (signed body digest in `ATP-Invocation`), `mcp` (`tools/call` in the MCP
+binding, request context in `params._meta`), or `a2a` (`message/send`, in the message
 `metadata`). The response context — the body, `_meta["atp/response"]` of the
 `CallToolResult` (beside `_atp_task_id`), or `metadata["atp/response"]` of the reply (§7.5,
 response binding) — is verified against the committed sketch before the result is returned;
 the Construct answers its MCP and A2A callers in the same binding.
 
-**Serve.** Each call is verified (signature, audience, time, nonce, `args`, and the chain
-of §9.4, including `cmd`, `pol`, and `max_depth`); the Construct checks that `R` is open,
-unexpired, and issued the chain's root delegation; claims the chain head with one
-conditional write; forwards; records the use `U_k` with dependencies `[R, U_(k-1)]`
-(plus the linked Task); stores its Proof; commits it with the system signature; and only
-then returns the response context with `responder_task_id: U_k`. A call failing the
-checks of §7.5 is refused with `-32006` (HTTP 401); one whose chain, command, policy,
-depth, or Task state does not permit it, with `-32007` (HTTP 403). A commit the Exchange
-does not accept is retried for `hold_seconds`, then the response carries
-`commit_pending: true` and the commit continues in the background.
-
-**Close.** On the agent's result the Construct verifies its outcome against the
+**Close.** On an ATP agent's result the Construct verifies its outcome against the
 committed sketch (§8.2), runs the omission check (§9.5: every caller Task named by a use
 must list it in its public dependencies, and a caller Task still uncommitted at the end
 of its registered retention window after the use counts as missing; a missing listing is
 reported as Integrity `compromised`. Callers at another Exchange are checked from its
-public commits where it serves them, and otherwise only logged), draws the challenge coin (`Settings.challenge_probability`), and commits
-`R` last with dependencies `[A, U_last]`.
+public commits where it serves them, and otherwise only logged), draws the challenge coin
+(`Settings.challenge_probability`), and commits `R` last with dependencies `[A, U_last]`.
+Scheduled events (`handle_event`) close Tasks whose agent never returns and retry pending
+commits; the events `run_task`, `open_task`, and `close_task` invoke an agent.
+
+**Known limits.** The Construct does not perform an MCP `initialize` handshake or keep a
+session with upstream MCP servers, so a stateful upstream that requires a session fails.
+Its listing request to a Toolbox linked over MCP is unsigned, so a Toolbox that requires
+signed listings shows no tools.
 
 **Ports and backends.** The runtime depends only on ports (`atp.construct.ports`): a
 key-value store with conditional writes, an object store with retention, secrets, a
@@ -289,7 +332,8 @@ resources); `atp.construct.aws.lambda_handler` is the function's entry point. Ho
 Constructs (one organization account, N Constructs behind an API Gateway custom domain
 with post-quantum TLS, one signing key per member who hosts Constructs) are deployed
 instead from three CloudFormation templates released with each version
-(`scripts/release_templates.py`; Template contract v3 in `deploy/aws/HOSTED.md`).
+(`scripts/release_templates.py`; Template contract v4 in `deploy/aws/HOSTED.md`, which
+also describes the optional lenient address).
 
 ```bash
 # The image: Debian 13 (OpenSSL 3.5) with the Lambda runtime interface client, from uv.lock.
@@ -328,7 +372,7 @@ export ATP_API_KEY=aiq-…                 # from the Exchange console; never wr
 atp-construct init --exchange-url https://exchange.example.com --name gateway \
     --url https://gateway.example.com/
 
-# 2. Describe the capabilities the Construct can delegate (see "Grants file" below).
+# 2. Describe the servers the Construct attaches, and its agents (see "Grants file" below).
 $EDITOR grants.json
 
 # 3. Register (type construct) with the key and its key_proof (spec §4.5). Safe to rerun:
@@ -351,7 +395,7 @@ atp-construct rotate-key --retire-after 3600
 
 | Command | Flags | What it does |
 |---|---|---|
-| `init` | `--exchange-url` (or `ATP_EXCHANGE_URL`), `--name`, `--url`, `--backend local\|aws`, `--kid`, `--key-file`, `--kms-key-arn`, `--grants`, `--state-dir`, `--proof-ttl-seconds`, `--challenge-probability`, `--force` | Generates the key (never replaces a key file) or names a KMS key, writes the config and a grants skeleton |
+| `init` | `--exchange-url` (or `ATP_EXCHANGE_URL`), `--name`, `--url`, `--backend local\|aws`, `--kid`, `--key-file`, `--kms-key-arn`, `--grants`, `--state-dir`, `--proof-ttl-seconds`, `--challenge-probability`, `--lenient-host`, `--force` | Generates the key (never replaces a key file) or names a KMS key, writes the config and a grants skeleton |
 | `register` | `--api-key`, `--url`, `--force` | `POST /register` with `keys` and `key_proof`; records `system_id`, `system_uri`, `did` |
 | `rotate-key` | `--api-key`, `--new-kid`, `--key-file`, `--kms-key-arn`, `--retire-after SECONDS`, `--keep-current` | `POST /systems/{id}/keys`, signed by the current key and the new one |
 | `serve` | `--api-key`, `--host`, `--port`, `--ssl-certfile`, `--ssl-keyfile`, `--log-level` | Runs `ConstructApp` under uvicorn; registers on startup |
@@ -378,36 +422,51 @@ given. Errors print one line and exit with status 1.
   "challenge_probability": 0.1,
   "registration": {"system_id": "a1b2b3", "system_uri": "https://exchange.example.com/systems/a1b2b3",
                    "did": "did:web:exchange.example.com:systems:a1b2b3", "registered_at": "…"},
-  "previous_keys": []
+  "previous_keys": [],
+  "lenient_hosts": []
 }
 ```
+
+`lenient_hosts` (or `ATP_CONSTRUCT_LENIENT_HOSTS`) names the lenient address's hostnames;
+`serve` itself accepts only ML-KEM, so a lenient hostname needs a TLS terminator in front
+that also accepts classical key exchange and passes the `Host` header (see the caveat
+above).
 
 A key in AWS KMS is `{"kind": "kms", "kid": "kms-1", "arn": "arn:aws:kms:…"}`; the key
 spec is `ML_DSA_65` with usage `SIGN_VERIFY`, and the private key never leaves KMS.
 
-**Grants file** (JSON, or TOML when it ends in `.toml`; validated on load). Each
-capability names its command and exactly one way it is served: `proxy` (a plain HTTP
-service, with the credential `secret`; or, with `openapi` — a URL, or a file path relative
-to the grants file — the HTTP API that OpenAPI document describes, `url` then optional as
-its base URL), `mcp` (an MCP server: `tool`, or without `tool` the whole server), or
-`link` (an ATP-compliant Toolbox or Agent, `did` and `transport` `http`, `mcp`, or `a2a`;
-over `mcp` without `tool`, the whole Toolbox). `pol` and `max_depth` are the defaults the
-capability is granted with.
+**Grants file** (JSON, or TOML when it ends in `.toml`; validated on load). Each entry of
+`capabilities` is one attached server: its command and exactly one way it is served:
+`proxy` (a plain HTTP service, with the credential `secret` and its one tool's `name`; or,
+with `openapi` — a URL, or a file path relative to the grants file — the HTTP API that
+OpenAPI document describes, `url` then optional as its base URL), `mcp` (an MCP server:
+`tool`, or without `tool` the whole server), or `link` (an ATP-compliant Toolbox or Agent,
+`did` and `transport` `http`, `mcp`, or `a2a`; over `mcp` without `tool`, the whole
+Toolbox). `pol` and `max_depth` are the defaults access to the server is given with. Each
+entry of `agents` is either an ATP agent, `{"did": …}`, or an agent that is not
+ATP-compliant, `{"token": {"label": …, "lenient": false}}` (never both), with optional
+`url` and `transport`.
 
 ```json
 {
   "version": 1,
   "capabilities": [
-    {"cmd": "/crm/contacts/read", "description": "Read CRM contacts",
-     "proxy": {"url": "https://crm.internal/contacts", "method": "GET", "secret": "crm"},
+    {"cmd": "/contacts", "description": "Read CRM contacts",
+     "proxy": {"url": "https://crm.internal/contacts", "method": "GET", "secret": "crm",
+               "name": "readContacts"},
      "pol": [["==", ".region", "EU"]], "max_depth": 1},
-    {"cmd": "/notes/add", "mcp": {"url": "https://notes.internal/mcp", "tool": "add_note"}},
+    {"cmd": "/notes", "mcp": {"url": "https://notes.internal/mcp", "tool": "add_note"}},
     {"cmd": "/github", "description": "GitHub (every tool of its MCP server)",
-     "mcp": {"url": "https://github-mcp.internal/mcp", "secret": "github"}},
+     "mcp": {"url": "https://github-mcp.internal/mcp", "secret": "github"},
+     "pol": [["like", ".name", "list_*"]]},
     {"cmd": "/pets", "proxy": {"openapi": "https://pets.internal/openapi.json", "secret": "pets"}},
-    {"cmd": "/kb/search",
-     "link": {"url": "https://kb.example.com/", "did": "did:web:exchange.example.com:systems:kb1",
-              "transport": "http"}}
+    {"cmd": "/kb",
+     "link": {"url": "https://kb.example.com/mcp", "did": "did:web:exchange.example.com:systems:kb1",
+              "transport": "mcp"}}
+  ],
+  "agents": [
+    {"did": "did:web:exchange.example.com:systems:planner", "url": "https://planner.example/"},
+    {"token": {"label": "Support bot", "lenient": false}, "url": "https://bot.example/run"}
   ]
 }
 ```
@@ -430,10 +489,10 @@ under `/atp/construct/`, and register the stack's KMS key (output `SigningKeyArn
 `atp-construct rotate-key --kms-key-arn <SigningKeyArn> --new-kid kms-1`, since a
 re-registration leaves keys unchanged (§4.5).
 
-`serve` runs the Construct and its served capabilities; opening a Task `R` and
-invoking an agent with grants is done in code with `Construct.run_task` (above), with
-`atp.construct.grants.load_grants(path).grants()` giving each capability's default
-grant.
+`serve` runs the Construct and its servers, printing each MCP endpoint; opening a Task
+`R` and invoking an agent is done in code with `Construct.run_task` or `open_task`
+(above), with `atp.construct.grants.load_grants(path)` giving each server's default
+access (`.grants()`) and the agents (`.agents`).
 
 ---
 

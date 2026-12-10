@@ -1,6 +1,6 @@
 """
 Synthesize the CloudFormation templates of hosted Constructs for a release
-(template contract v3, ``deploy/aws/HOSTED.md``).
+(template contract v4, ``deploy/aws/HOSTED.md``).
 
 Writes ``<out>/<version>/``:
 

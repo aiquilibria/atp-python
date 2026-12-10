@@ -1,6 +1,6 @@
 """
 Synthesize the release-time templates of hosted Constructs (deploy/aws/hosted.py,
-template contract v3) and check them.
+template contract v4) and check them.
 
 Skipped unless the CDK libraries are importable, for example:
 
@@ -103,11 +103,13 @@ def test_templates_need_neither_cdk_assets_nor_a_bootstrap_stack(
         assert hosted.deployment_problems(template) == []
         text = json.dumps(template)
         assert "BootstrapVersion" not in text and "AssetParameters" not in text
-        assert "cdk-" not in text and "Rules" not in template and "Metadata" not in text
+        assert "cdk-" not in text and "Metadata" not in text
+        # The one rule: lenient access needs its certificate (organization template).
+        assert set(template.get("Rules", {})) <= {"LenientNeedsCertificate"}
         assert not any(
             p.get("Type", "").startswith("AWS::SSM") for p in template["Parameters"].values()
         )
-        assert "template contract v3" in template["Description"]
+        assert "template contract v4" in template["Description"]
         assert f"atp-python {VERSION}" in template["Description"]
         assert template["Outputs"]["TemplateVersion"]["Value"] == VERSION
 
@@ -129,6 +131,8 @@ def test_parameters(org: dict[str, Any], user: dict[str, Any], construct: dict[s
         "CertificateArn",
         "ExchangeUrl",
         "ProofRetentionDays",
+        "LenientAccess",
+        "LenientCertificateArn",
     }
     assert org["Parameters"]["ParentDomain"]["Default"] == "aiquilibria.net"
     assert set(user["Parameters"]) == {"UserId", "OrganizationSlug", "ReassignedRoleArns"}
@@ -148,6 +152,7 @@ def test_parameters(org: dict[str, Any], user: dict[str, Any], construct: dict[s
         "Routes",
         "ProofTtlSeconds",
         "RegistrarArn",
+        "LenientHostname",
     }
     assert construct["Parameters"]["ImageUri"]["Default"] == IMAGE
 
@@ -232,7 +237,8 @@ def test_image_uri_without_a_release_image_is_required(hosted: Any, tmp_path: Pa
 
 
 def test_custom_domain_terminates_tls_with_the_pq_policy(org: dict[str, Any]) -> None:
-    _, domain = _one(org, "AWS::ApiGateway::DomainName")
+    domain = _of(org, "AWS::ApiGateway::DomainName")["Domain"]
+    assert "Condition" not in org["Resources"]["Domain"]
     assert domain["DomainName"] == {"Fn::Sub": "${OrganizationSlug}.${ParentDomain}"}
     assert domain["SecurityPolicy"] == PQ_POLICY
     assert domain["EndpointAccessMode"] == "STRICT"
@@ -245,6 +251,85 @@ def test_pq_policy_is_in_the_api_gateway_model() -> None:
     model = botocore.get_session().get_service_model("apigateway")
     assert PQ_POLICY in model.shape_for("SecurityPolicy").enum
     assert "STRICT" in model.shape_for("EndpointAccessMode").enum
+
+
+def test_lenient_domain_only_with_lenient_access(org: dict[str, Any]) -> None:
+    """LenientAccess "true": <slug>.compat.<parent>, the same policy, its own certificate."""
+    access = org["Parameters"]["LenientAccess"]
+    assert (access["Default"], access["AllowedValues"]) == ("false", ["true", "false"])
+    certificate = org["Parameters"]["LenientCertificateArn"]
+    assert certificate["Default"] == ""
+    pattern = certificate["AllowedPattern"]
+    assert re.match(pattern, "") and not re.match(pattern, "arn:aws:iam::1:role/x")
+    assert re.match(pattern, "arn:aws:acm:eu-central-1:123456789012:certificate/ab-12")
+    assert org["Conditions"]["LenientOn"] == {"Fn::Equals": [{"Ref": "LenientAccess"}, "true"]}
+    rule = org["Rules"]["LenientNeedsCertificate"]
+    assert rule["RuleCondition"] == {"Fn::Equals": [{"Ref": "LenientAccess"}, "true"]}
+    assert rule["Assertions"][0]["Assert"] == {
+        "Fn::Not": [{"Fn::Equals": [{"Ref": "LenientCertificateArn"}, ""]}]
+    }
+
+    resource = org["Resources"]["LenientDomain"]
+    assert resource["Condition"] == "LenientOn"
+    domain = resource["Properties"]
+    assert domain["DomainName"] == {"Fn::Sub": "${OrganizationSlug}.compat.${ParentDomain}"}
+    assert domain["SecurityPolicy"] == PQ_POLICY
+    assert domain["EndpointAccessMode"] == "STRICT"
+    assert domain["EndpointConfiguration"] == {"Types": ["REGIONAL"]}
+    assert domain["RegionalCertificateArn"] == {"Ref": "LenientCertificateArn"}
+
+    outputs = org["Outputs"]
+    assert outputs["LenientHostname"]["Value"] == {
+        "Fn::If": ["LenientOn", {"Fn::Sub": "${OrganizationSlug}.compat.${ParentDomain}"}, ""]
+    }
+    assert "Condition" not in outputs["LenientHostname"]  # empty when off
+    for name, attribute in (
+        ("LenientRegionalDomainName", "RegionalDomainName"),
+        ("LenientRegionalHostedZoneId", "RegionalHostedZoneId"),
+    ):
+        assert outputs[name]["Condition"] == "LenientOn"  # absent when off
+        assert outputs[name]["Value"] == {"Fn::GetAtt": ["LenientDomain", attribute]}
+    # Off: only the strict domain is deployed (every other resource is unconditional).
+    conditional = {k for k, r in org["Resources"].items() if "Condition" in r}
+    assert conditional == {"LenientDomain"}
+
+
+def test_construct_on_the_lenient_address(construct: dict[str, Any]) -> None:
+    parameter = construct["Parameters"]["LenientHostname"]
+    assert parameter["Default"] == ""
+    assert re.match(parameter["AllowedPattern"], "")
+    assert re.match(parameter["AllowedPattern"], "acme.compat.aiquilibria.net")
+    assert not re.match(parameter["AllowedPattern"], "https://acme.compat.aiquilibria.net")
+    assert construct["Conditions"]["HasLenient"] == {
+        "Fn::Not": [{"Fn::Equals": [{"Ref": "LenientHostname"}, ""]}]
+    }
+    resource = construct["Resources"]["LenientMapping"]
+    assert resource["Condition"] == "HasLenient" and resource["DependsOn"] == ["Stage"]
+    assert resource["Properties"] == {
+        "DomainName": {"Ref": "LenientHostname"},
+        "BasePath": {"Ref": "ConstructId"},
+        "RestApiId": {"Ref": "Api"},
+        "Stage": "live",
+    }
+    _, function = _one(construct, "AWS::Lambda::Function")
+    env = function["Environment"]["Variables"]
+    assert env["ATP_CONSTRUCT_LENIENT_HOSTS"] == {"Ref": "LenientHostname"}  # empty when off
+    assert construct["Outputs"]["LenientUrl"]["Value"] == {
+        "Fn::If": ["HasLenient", {"Fn::Sub": "https://${LenientHostname}/${ConstructId}"}, ""]
+    }
+    # The API Gateway invoke permission covers both mappings (same stage).
+    permission = construct["Resources"]["ApiInvokes"]["Properties"]
+    assert "/live/*/*" in json.dumps(permission["SourceArn"])
+
+
+def test_lenient_access_on_and_off_changes_no_other_resource(templates: dict[str, Any]) -> None:
+    """LenientAccess and LenientHostname are deploy-time parameters: turning them on or
+    off adds or removes only the lenient domain and each Construct's lenient mapping."""
+    org, construct = templates["atp-org.template.json"], templates["atp-construct.template.json"]
+    conditional = {k: r["Condition"] for k, r in org["Resources"].items() if "Condition" in r}
+    assert conditional == {"LenientDomain": "LenientOn"}
+    conditional = {k: r["Condition"] for k, r in construct["Resources"].items() if "Condition" in r}
+    assert conditional == {"RegistrarInvokes": "HasRegistrar", "LenientMapping": "HasLenient"}
 
 
 def test_shared_bucket_has_object_lock_and_grants_nothing(org: dict[str, Any]) -> None:
@@ -289,6 +374,9 @@ def test_organization_outputs(org: dict[str, Any]) -> None:
         "ProofBucketName",
         "ProofBucketArn",
         "ExchangeUrl",
+        "LenientHostname",
+        "LenientRegionalDomainName",
+        "LenientRegionalHostedZoneId",
     }
     assert outputs["RegionalDomainName"]["Value"] == {
         "Fn::GetAtt": ["Domain", "RegionalDomainName"]
@@ -317,7 +405,8 @@ def test_rest_api_is_reached_only_through_the_custom_domain(construct: dict[str,
     assert api["SecurityPolicy"] == PQ_POLICY
     assert api["EndpointAccessMode"] == "STRICT"
     assert api["BinaryMediaTypes"] == ["*/*"]
-    _, mapping = _one(construct, "AWS::ApiGateway::BasePathMapping")
+    mapping = _of(construct, "AWS::ApiGateway::BasePathMapping")["Mapping"]
+    assert "Condition" not in construct["Resources"]["Mapping"]
     assert mapping == {
         "DomainName": {"Ref": "Hostname"},
         "BasePath": {"Ref": "ConstructId"},
@@ -577,6 +666,7 @@ def test_construct_outputs(construct: dict[str, Any]) -> None:
         "RuntimeRoleArn",
         "RestApiId",
         "ScheduleGroupName",
+        "LenientUrl",
     }
     assert outputs["Url"]["Value"] == {"Fn::Sub": "https://${Hostname}/${ConstructId}"}
     assert outputs["FunctionArn"]["Value"] == {"Fn::GetAtt": ["Runtime", "Arn"]}
@@ -601,7 +691,7 @@ def test_release_script_writes_templates_and_manifest(tmp_path: Path) -> None:
         "manifest.json",
     ]
     manifest = json.loads((target / "manifest.json").read_text())
-    assert manifest["template_contract"] == "3"
+    assert manifest["template_contract"] == "4"
     assert manifest["templates"] == {
         "organization": "atp-org.template.json",
         "user": "atp-user.template.json",

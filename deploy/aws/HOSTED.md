@@ -1,4 +1,4 @@
-# Hosted Constructs on AWS: Template contract v3
+# Hosted Constructs on AWS: Template contract v4
 
 The Constructs of one aqlbr organization run in that organization's AWS member account
 (created by the Exchange in its AWS Organization). They are deployed from three plain
@@ -16,6 +16,10 @@ parameters are free. There is no load balancer and no container service.
 client ──TLS (X25519MLKEM768)──▶ Exchange Caddy ──TLS passthrough, by SNI──▶
   API Gateway REGIONAL custom domain <org>.<parent> (TLS terminates here)
     └─ base path <construct-id> ──▶ REST API of the Construct ──Lambda proxy──▶ atp-<construct-id>
+
+non-ATP client ──TLS (any group)──▶ Exchange Caddy ──TLS passthrough, by SNI──▶
+  API Gateway REGIONAL custom domain <org>.compat.<parent>     (only with LenientAccess)
+    └─ base path <construct-id> ──▶ the same REST API and function
 ```
 
 Caddy never decrypts: it checks that the ClientHello offers X25519MLKEM768 and
@@ -28,6 +32,24 @@ custom domain is the only way in. Per spec §7.7, a client offering no ML-KEM gr
 refused with the TLS alert `insufficient_security` (71) and an unknown hostname with
 `unrecognized_name` (112); the SDK reports both as `TransportSecurityError`.
 
+**Strict and lenient addresses.** `<org>.<parent>` is each Construct's strict address
+(the ATP address above). An organization may also turn on a *lenient address*,
+`<org>.compat.<parent>` (`LenientAccess`), for agents that are not ATP-compliant and
+cannot offer ML-KEM yet: Caddy forwards it unopened without the ML-KEM check, and API
+Gateway terminates TLS there with the same security policy (ML-KEM is still negotiated
+whenever the client offers it). The runtime tells the two apart by the hostname the
+request arrived on (`requestContext.domainName`, matched against
+`ATP_CONSTRUCT_LENIENT_HOSTS`): on the lenient address it serves only the MCP endpoints,
+and only to bearer tokens issued with `lenient: true`; it refuses every signed request
+and every other token (HTTP 403, JSON-RPC `-32007`).
+
+> **Post-quantum caveat.** On the lenient address, a client that does not offer ML-KEM
+> sends its token, its requests, and the responses under classical key exchange;
+> recorded traffic could be decrypted later by a quantum-capable adversary. The
+> principal accepts this per invocation, when it gives an agent a lenient token.
+> Records are unaffected: signatures and commits remain ML-DSA, and the strict address
+> is unchanged.
+
 ## Templates
 
 | File | Stack | One per | Capabilities |
@@ -39,7 +61,7 @@ refused with the TLS alert `insufficient_security` (71) and an unknown hostname 
 Suggested stack names: `atp-org`, `atp-user-<user-id>`, and `atp-construct-<construct-id>`.
 A Construct stack takes the organization stack's and its member's user stack's outputs
 as parameters (no exports, so every stack can be updated independently). Each
-template's `Description` names its release and `template contract v3`; each has the
+template's `Description` names its release and `template contract v4`; each has the
 output `TemplateVersion`.
 
 ### Path layout
@@ -70,6 +92,10 @@ deletion), and the S3 bucket of Proofs shared by the Constructs (`Proofs`: Objec
 `COMPLIANCE` with a default retention of `ProofRetentionDays`, versioned, SSE-S3, all
 public access blocked, TLS-only bucket policy, lifecycle expiration of `proofs/` after
 `ProofRetentionDays`, retained on deletion). See [Proof retention](#proof-retention).
+With `LenientAccess` `true`, also the REGIONAL custom domain
+`<OrganizationSlug>.compat.<ParentDomain>` (same PQ policy, `STRICT`, its own
+certificate; logical id `LenientDomain`, condition `LenientOn`); a rule refuses
+`LenientAccess` `true` without `LenientCertificateArn`.
 
 | Parameter | Default | Meaning |
 |---|---|---|
@@ -78,6 +104,8 @@ public access blocked, TLS-only bucket policy, lifecycle expiration of `proofs/`
 | `CertificateArn` | — | ACM certificate for the hostname, **in this member account and the stack's region** (API Gateway accepts no certificate from another account). The Exchange requests it there and validates it with the DNS records it adds to its zone. |
 | `ExchangeUrl` | — | The Exchange (https); echoed as an output for the Construct stacks |
 | `ProofRetentionDays` | `31` | Days Proofs are kept: Object Lock's default retention (`COMPLIANCE`) and the lifecycle expiration of `proofs/`. Integer, 2–3650. The platform's setting (below); never change it on an existing stack. |
+| `LenientAccess` | `"false"` | `"true"` or `"false"`: whether the organization's Constructs also have the lenient address `<OrganizationSlug>.compat.<ParentDomain>` (see the caveat above). An org admin's setting. |
+| `LenientCertificateArn` | `""` | ACM certificate for the lenient hostname, in this member account and region (requested and validated as `CertificateArn` is). Required when `LenientAccess` is `"true"`. |
 
 | Output | Value |
 |---|---|
@@ -89,6 +117,9 @@ public access blocked, TLS-only bucket policy, lifecycle expiration of `proofs/`
 | `StateTableName`, `StateTableArn` | The shared table |
 | `ProofBucketName`, `ProofBucketArn` | The shared Proof bucket |
 | `ExchangeUrl` | The Exchange |
+| `LenientHostname` | `<OrganizationSlug>.compat.<ParentDomain>`, or `""` when `LenientAccess` is `"false"` (pass to Construct stacks as `LenientHostname`) |
+| `LenientRegionalDomainName` | The lenient domain's API Gateway regional domain: Caddy's upstream for SNI `<OrganizationSlug>.compat.<ParentDomain>`. Present only when `LenientAccess` is `"true"`. |
+| `LenientRegionalHostedZoneId` | Its hosted zone id. Present only when `LenientAccess` is `"true"`. |
 
 ### User template
 
@@ -150,15 +181,18 @@ log group `/aws/lambda/atp-<ConstructId>` (`Logs`, 90 days); the schedule group
 policy, `STRICT`, binary media `*/*`) with `ANY` on `/` and `/{proxy+}` (`RootMethod`,
 `ProxyMethod`, `ProxyResource`), a deployment (`Deployment<hash of the release>`), the
 stage `live` (`Stage`), and the base path mapping `<ConstructId>` on the
-organization's domain (`Mapping`); permissions for API Gateway (`ApiInvokes`) and,
-when set, the registrar (`RegistrarInvokes`). No KMS key and no secret: the
+organization's domain (`Mapping`), and, when `LenientHostname` is set, the same base
+path mapping on the lenient domain (`LenientMapping`, condition `HasLenient`);
+permissions for API Gateway (`ApiInvokes`, both mappings) and, when set, the
+registrar (`RegistrarInvokes`). No KMS key and no secret: the
 Construct signs with its member's key and reads its member's parameters.
 
 The function's environment: `ATP_KMS_KEY_ID` is `UserKeyArn` and `ATP_KID` is unset,
 so the registered `kid` is derived from the public key (`kms-` and the first 12 hex
 digits of its SHA-256, `atp.construct.aws.kms_kid`); `ATP_API_KEY_PARAMETER` is
 `/atp/<UserId>/exchange-api-key`, `ATP_PARAMETER_PREFIX` is
-`/atp/<UserId>/<ConstructId>/`, and `ATP_PROOF_TTL_SECONDS` is `ProofTtlSeconds`.
+`/atp/<UserId>/<ConstructId>/`, `ATP_PROOF_TTL_SECONDS` is `ProofTtlSeconds`, and
+`ATP_CONSTRUCT_LENIENT_HOSTS` is `LenientHostname` (empty: no lenient address).
 
 | Parameter | Default | Meaning |
 |---|---|---|
@@ -173,15 +207,17 @@ digits of its SHA-256, `atp.construct.aws.kms_kid`); `ATP_API_KEY_PARAMETER` is
 | `ExchangeUrl` | — | Organization output `ExchangeUrl` |
 | `ChallengeProbability` | `0` | Probability of challenging the agent at each close, `0`–`1` |
 | `MemorySize` | `512` | Function memory (MB), 128–10240 |
-| `Routes` | `[]` | JSON list of routes, as in `atp.construct.routes_from_config` (a CloudFormation parameter holds at most 4 KB); a route's `secret` names a parameter under `/atp/<UserId>/<ConstructId>/`; a proxied API's `openapi` document is given by URL |
+| `Routes` | `[]` | JSON list of routes, as in `atp.construct.routes_from_config` (a CloudFormation parameter holds at most 4 KB): each route is one attached server at one command, served at the MCP endpoint `https://<Hostname>/<ConstructId>/mcp<cmd>`; a route's `secret` names a parameter under `/atp/<UserId>/<ConstructId>/`; a proxied API's `openapi` document is given by URL |
 | `ProofTtlSeconds` | `2592000` | The registered `proof_ttl_seconds` (30 days). Integer, 86400–315273600; at most `(ProofRetentionDays − 1) × 86400` of the organization stack (below) |
+| `LenientHostname` | `""` | Organization output `LenientHostname`: serve the Construct on the lenient address too. Empty: strict address only. |
 | `RegistrarArn` | `""` | IAM principal (for example a role in the Exchange account) allowed `lambda:InvokeFunction`, for the registration and key change below. Empty: invoke from inside the account (for example through `OrganizationAccountAccessRole`). |
 
 | Output | Value |
 |---|---|
 | `TemplateVersion` | The atp-python release of the template |
 | `ConstructId` | The id |
-| `Url` | `https://<Hostname>/<ConstructId>`: the registered `url` |
+| `Url` | `https://<Hostname>/<ConstructId>`: the registered `url`; each server's MCP endpoint is `<Url>/mcp<cmd>` |
+| `LenientUrl` | `https://<LenientHostname>/<ConstructId>`, or `""` when `LenientHostname` is empty |
 | `FunctionName`, `FunctionArn` | The function to invoke for registration and key changes |
 | `ParameterPathPrefix` | `/atp/<UserId>/<ConstructId>/`: where the Exchange writes the Construct's credentials |
 | `RuntimeRoleArn` | The runtime role (named in `ReassignedRoleArns` during a reassignment) |
@@ -366,7 +402,8 @@ must not expire images a deployed release still names).
 
 1. `CreateStack` `atp-org` from `atp-org.template.json` with `OrganizationSlug`,
    `ParentDomain`, `CertificateArn`, `ExchangeUrl`, and `ProofRetentionDays` (the
-   platform's setting). Read its outputs.
+   platform's setting), and, for lenient access, `LenientAccess=true` with
+   `LenientCertificateArn`. Read its outputs.
 2. For each member who hosts Constructs (once per member), `CreateStack`
    `atp-user-<user-id>` from `atp-user.template.json` with `UserId` and
    `OrganizationSlug`. Read its outputs; then write the member's Exchange API key to
@@ -379,8 +416,11 @@ must not expire images a deployed release still names).
    step 2, `Hostname`, `StateTableName`, `ProofBucketName`, `ExchangeUrl` from step 1,
    `ProofTtlSeconds` (at most `(ProofRetentionDays − 1) × 86400` of step 1), and
    optionally `ConstructName`, `ChallengeProbability`, `MemorySize`, `Routes`,
-   `RegistrarArn`. Leave `ImageUri` at its default.
-4. Route SNI `<Hostname>` in Caddy to `RegionalDomainName:443` (once per organization).
+   `RegistrarArn`, and `LenientHostname` (step 1's output; empty when lenient access is
+   off). Leave `ImageUri` at its default.
+4. Route SNI `<Hostname>` in Caddy to `RegionalDomainName:443` (once per organization),
+   with the ML-KEM check; with lenient access, also SNI `LenientHostname` to
+   `LenientRegionalDomainName:443`, without it.
 5. Register each Construct (below).
 
 Adding a Construct is step 3 (and 5) again, and step 2 first for a member's first
@@ -389,6 +429,17 @@ under `/atp/<user-id>/<construct-id>/` (its Proofs stay in the bucket until thei
 lifecycle). After a member's last Construct is removed, `DeleteStack` of the member's
 user stack schedules the member's key for deletion (7 days); delete
 `/atp/<user-id>/exchange-api-key` too.
+
+### Turning lenient access on or off
+
+On: update `atp-org` with `LenientAccess=true` and `LenientCertificateArn` (other
+parameters `UsePreviousValue`), add the Caddy route, then update each Construct stack
+with `LenientHostname` set to the new `LenientHostname` output. Off: update each
+Construct stack with `LenientHostname=""` first (removing `LenientMapping` and the
+function's lenient host), then `atp-org` with `LenientAccess=false` (removing
+`LenientDomain`; a domain with mappings cannot be deleted), and remove the Caddy route.
+Outstanding lenient tokens then fail to connect; they remain valid on the strict
+address for clients that offer ML-KEM.
 
 ## Reassigning a Construct to another member
 
@@ -447,15 +498,30 @@ change set:
 2. `DescribeChangeSet`: refuse to execute if any change has `Replacement` `True` or
    `Conditional` for `Domain`, `State`, `Proofs` (organization), `Key` (user), or
    `RuntimeRole` (Construct, outside a reassignment): a replaced key means a new
-   registered key, a replaced bucket or table loses Proofs. Within contract v3 logical
+   registered key, a replaced bucket or table loses Proofs. Within contract v4 logical
    ids are stable; a release only replaces `Deployment<hash>` (so that the stage is
    redeployed).
 3. `ExecuteChangeSet` and wait for `UPDATE_COMPLETE`. On failure CloudFormation rolls
    back to release N. To go back later, run the same steps with release N's template
    and image.
 
-A template contract other than `3` (manifest `template_contract`) is not an in-place
+A template contract other than `4` (manifest `template_contract`) is not an in-place
 upgrade; its release notes describe the migration.
+
+## Upgrade notes from contract v3
+
+Contract v4 adds parameters only, each defaulting to off (`LenientAccess`,
+`LenientCertificateArn`, `LenientHostname`), conditional resources (`LenientDomain`,
+`LenientMapping`), and outputs (`LenientHostname`, `LenientRegionalDomainName`,
+`LenientRegionalHostedZoneId`, `LenientUrl`); every v3 logical id is kept, so a v3
+stack updates in place as in [Upgrading](#upgrading-to-release-n1). The runtime of
+the same release changes what `Routes` means to callers: each route is one server with
+its own MCP endpoint `<Url>/mcp<cmd>` listing its tools under their exact upstream
+names (the `~`/dot mapping of tool names to sub-commands is gone), and a signed MCP
+`tools/call` takes the endpoint's command as `cmd` and `{"name", "arguments"}` as
+`args`. UCAN delegations narrowed to a sub-command of a server (`/crm/get~contact`)
+no longer reach a tool: narrow with a policy on `.name` (`[["==", ".name",
+"getContact"]]`) instead.
 
 ## Upgrade notes from contract v2
 
@@ -537,6 +603,58 @@ integration (payload 1.0, every body base64 so digest-bound bodies keep their ex
 bytes). API Gateway keeps the base path in the event's `path`, so the runtime sees the
 path as the client sent it, `/<id>/…`, and answers 404 to a path outside `/<id>`
 (`ATP_PATH_PREFIX`). `/` and unknown first segments are answered by API Gateway (403).
+
+Below `/<id>`: `/<id>` itself is the base path (JSON-RPC `atp.challenge`, the HTTP
+binding with `ATP-Invocation`, A2A `message/send`); `/<id>/mcp<cmd>` is the MCP
+endpoint of the attached server `<cmd>` (`tools/list`, `tools/call`, `initialize`,
+`ping`); another path below `/mcp` is answered 404. The same paths are served on the
+lenient domain, where only the MCP endpoints answer, and only to lenient tokens.
+
+## Invoking an agent
+
+The Exchange invokes the function synchronously with one of these events (`grants` is a
+list of `{"cmd", "pol", "max_depth", "exp"}`: `cmd` names a server (`/crm`) or every
+server (`/`), `pol` narrows it, for example `[["==", ".name", "getContact"]]`;
+`deadline_seconds` defaults to 300):
+
+| Event | Answer |
+|---|---|
+| `{"atp_construct": "run_task", "agent", "request", "grants", "deadline_seconds"}` | opens `R`, invokes the agent at its `url`, closes `R` on its answer: `{task_id, agent_task_id, outcome, omitted, commit_pending}` |
+| `{"atp_construct": "open_task", "agent", "request", "grants", "deadline_seconds"}` | opens `R` without invoking the agent: `{task_id, deadline, delegations, access}` |
+| `{"atp_construct": "close_task", "task_id", "response"}` (or `"error": {code, message}`) | closes `R` with the agent's answer: as `run_task` |
+
+`agent` is `{"did", "url", "transport"}` for an ATP agent, which is sent one UCAN
+delegation per entry of `grants` (`delegations`, base64url envelopes), or
+`{"token": {"label", "lenient"}, "url", "transport"}` for an agent that is not
+ATP-compliant, which is issued one bearer token instead. A registered agent (one with a
+DID) is never given a token. For a token agent, `access` is
+
+```json
+{"token": "atp_…", "label": "Support bot", "lenient": false, "expires_at": 1797000000,
+ "endpoints": {"/crm": "https://acme.aiquilibria.net/gateway/mcp/crm"},
+ "lenient_endpoints": {}}
+```
+
+with `lenient_endpoints` on the lenient domain for a lenient token (which needs the
+Construct's `LenientHostname`). The token is returned only here and in the request
+`run_task` sends the agent (`mcp_servers`: `{"type": "url", "name", "url",
+"authorization_token"}` per server); the Construct stores only its SHA-256 hash, under
+`<construct-id>#token:sha256:…` in the shared table. It expires at `R`'s deadline and
+is invalid once `R` closes. Calls with it (`Authorization: Bearer <token>` on the MCP
+endpoints) are recorded as uses whose input names the agent by its label and the
+token's permitted `cmd`/`pol`; `R` closes with dependencies `[U_last]` and the agent's
+answer as received. Refusals: an unknown, expired, or invalidated token is HTTP 401
+(`WWW-Authenticate: Bearer error="invalid_token"`), a call outside the permitted
+`cmd`/`pol` HTTP 403, both JSON-RPC `-32007`.
+
+## Known limits
+
+- The Construct does not perform an MCP `initialize` handshake or keep a session with
+  upstream MCP servers; a stateful upstream that requires a session
+  (`Mcp-Session-Id`) fails.
+- The Construct's listing request to a Toolbox linked over MCP is unsigned; a Toolbox
+  that requires signed listings lists nothing, and its server shows no tools (a
+  single-tool route is still listed under its configured tool).
 
 ## Self-deploy stack
 

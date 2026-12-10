@@ -1,5 +1,5 @@
 """
-Release-time CloudFormation templates of hosted Constructs (template contract v3).
+Release-time CloudFormation templates of hosted Constructs (template contract v4).
 
 Three templates, synthesized once per release (``scripts/release_templates.py``) and
 deployed by the Exchange through the CloudFormation API alone: every input is a
@@ -11,7 +11,19 @@ asset or bootstrap stack is referenced (the runtime image comes from ``ImageUri`
 - The REGIONAL custom domain ``<OrganizationSlug>.<ParentDomain>`` with the hybrid
   post-quantum security policy (X25519MLKEM768, spec §7.7) and endpoint access mode
   ``STRICT``; clients reach it through the Exchange's TLS passthrough (routed by
-  SNI, never decrypted).
+  SNI, never decrypted), which refuses handshakes that do not offer ML-KEM: the
+  Constructs' strict address.
+- With ``LenientAccess`` ``true``, a second REGIONAL custom domain
+  ``<OrganizationSlug>.compat.<ParentDomain>`` with the same security policy and its
+  own certificate (``LenientCertificateArn``): the Constructs' lenient address, which
+  the passthrough forwards without the ML-KEM check. A Construct serves there only
+  tokens issued for it (``atp.construct.runtime``). Post-quantum caveat: on the
+  lenient address, a client that does not offer ML-KEM sends its token, requests,
+  and responses under classical key exchange; recorded traffic could be decrypted
+  later by a quantum-capable adversary. Records are unaffected: signatures and
+  commits remain ML-DSA, and the strict address is unchanged. Turning it off
+  removes the domain (and, with ``LenientHostname`` emptied, each Construct's
+  mapping): outstanding lenient tokens then fail to connect.
 - The DynamoDB table (partition key ``pk``, TTL ``expires_at``) shared by the
   Constructs, each confined to its keys ``<construct-id>#…`` (``dynamodb:LeadingKeys``).
 - The S3 bucket of Proofs, Object Lock in ``COMPLIANCE`` mode, shared by the
@@ -50,7 +62,11 @@ account, with the organization and user stacks' outputs passed as parameters:
   invoke only this function, for schedules of that group only.
 - The Construct's REST API (default ``execute-api`` endpoint disabled) mapped on the
   organization's domain at the base path ``<ConstructId>``: ``/<ConstructId>`` and
-  everything below it reach the function, which sees the path as the client sent it.
+  everything below it reach the function, which sees the path as the client sent it
+  (its servers' MCP endpoints are ``/<ConstructId>/mcp<cmd>``). With
+  ``LenientHostname`` (the organization stack's ``LenientHostname`` output), a second
+  mapping at the same base path on the lenient domain, and the function's
+  ``ATP_CONSTRUCT_LENIENT_HOSTS`` names it.
 
 See ``HOSTED.md`` for the parameters, outputs, release layout, and upgrades.
 """
@@ -72,7 +88,7 @@ from aws_cdk import aws_s3 as s3
 from aws_cdk import aws_scheduler as scheduler
 from constructs import Construct
 
-TEMPLATE_CONTRACT = "3"
+TEMPLATE_CONTRACT = "4"
 ORG_TEMPLATE = "atp-org.template.json"
 USER_TEMPLATE = "atp-user.template.json"
 CONSTRUCT_TEMPLATE = "atp-construct.template.json"
@@ -81,6 +97,7 @@ CONSTRUCT_TEMPLATE = "atp-construct.template.json"
 SECURITY_POLICY_NAME = "SecurityPolicy_TLS13_1_2_PFS_PQ_2025_09"
 STAGE = "live"
 DEFAULT_PARENT_DOMAIN = "aiquilibria.net"
+LENIENT_LABEL = "compat"  # the lenient hostname: <slug>.compat.<parent domain>
 # Proof retention is a deployment-time setting of the platform (the Exchange's
 # configuration), passed to every organization and Construct stack; these are the
 # templates' defaults and bounds.
@@ -173,11 +190,18 @@ def _logical_id(construct: Construct, logical_id: str) -> None:
     child.override_logical_id(logical_id)
 
 
-def _output(stack: Stack, name: str, value: str, description: str) -> None:
-    """Output ``name``. Outputs are kept in a separate scope, since an output may share
-    its name with a parameter (``ConstructId``, ``ExchangeUrl``)."""
+def _output(
+    stack: Stack,
+    name: str,
+    value: str,
+    description: str,
+    condition: cdk.CfnCondition | None = None,
+) -> None:
+    """Output ``name`` (only under ``condition``, when given). Outputs are kept in a
+    separate scope, since an output may share its name with a parameter
+    (``ConstructId``, ``ExchangeUrl``)."""
     outputs = stack.node.try_find_child("Outputs") or Construct(stack, "Outputs")
-    output = cdk.CfnOutput(outputs, name, value=value, description=description)
+    output = cdk.CfnOutput(outputs, name, value=value, description=description, condition=condition)
     output.override_logical_id(name)
 
 
@@ -377,7 +401,46 @@ class OrganizationStack(Stack):
                 "expiry); the platform's setting, never changed once provisioned"
             ),
         )
+        lenient_access = CfnParameter(
+            self,
+            "LenientAccess",
+            type="String",
+            default="false",
+            allowed_values=["true", "false"],
+            description=(
+                "true: also serve the lenient address <OrganizationSlug>.compat.<ParentDomain>, "
+                "which accepts classical key exchange (tokens issued for it only)"
+            ),
+        )
+        lenient_certificate = CfnParameter(
+            self,
+            "LenientCertificateArn",
+            type="String",
+            default="",
+            allowed_pattern=f"^$|{CERTIFICATE_ARN}",
+            description=(
+                "ACM certificate of the lenient hostname, in this account and region "
+                "(required when LenientAccess is true)"
+            ),
+        )
+        lenient_on = cdk.CfnCondition(
+            self, "LenientOn", expression=Fn.condition_equals(lenient_access, "true")
+        )
+        cdk.CfnRule(
+            self,
+            "LenientNeedsCertificate",
+            rule_condition=Fn.condition_equals(lenient_access.value_as_string, "true"),
+            assertions=[
+                cdk.CfnRuleAssertion(
+                    assert_=Fn.condition_not(
+                        Fn.condition_equals(lenient_certificate.value_as_string, "")
+                    ),
+                    assert_description="LenientAccess true needs LenientCertificateArn",
+                )
+            ],
+        )
         hostname = Fn.sub("${OrganizationSlug}.${ParentDomain}")
+        lenient_hostname = Fn.sub(f"${{OrganizationSlug}}.{LENIENT_LABEL}.${{ParentDomain}}")
 
         domain = apigw.CfnDomainName(
             self,
@@ -391,6 +454,20 @@ class OrganizationStack(Stack):
             # SNI and Host must name this domain (the passthrough keeps both).
             endpoint_access_mode="STRICT",
         )
+        # The lenient address: the same security policy (ML-KEM whenever the client
+        # offers it); the passthrough in front does not require ML-KEM for this name.
+        lenient_domain = apigw.CfnDomainName(
+            self,
+            "LenientDomain",
+            domain_name=lenient_hostname,
+            regional_certificate_arn=lenient_certificate.value_as_string,
+            endpoint_configuration=apigw.CfnDomainName.EndpointConfigurationProperty(
+                types=["REGIONAL"]
+            ),
+            security_policy=SECURITY_POLICY_NAME,
+            endpoint_access_mode="STRICT",
+        )
+        lenient_domain.cfn_options.condition = lenient_on
 
         table = dynamodb.Table(
             self,
@@ -492,6 +569,28 @@ class OrganizationStack(Stack):
             domain.attr_regional_hosted_zone_id,
             "Hosted zone id of the regional domain (for an alias record)",
         )
+        _output(
+            self,
+            "LenientHostname",
+            Fn.condition_if(lenient_on.logical_id, lenient_hostname, "").to_string(),
+            "Hostname of the lenient address, empty when off (pass to Constructs as "
+            "LenientHostname)",
+        )
+        # Absent when LenientAccess is false (the domain does not exist then).
+        _output(
+            self,
+            "LenientRegionalDomainName",
+            lenient_domain.attr_regional_domain_name,
+            "Upstream of the lenient address's passthrough (only when LenientAccess is true)",
+            lenient_on,
+        )
+        _output(
+            self,
+            "LenientRegionalHostedZoneId",
+            lenient_domain.attr_regional_hosted_zone_id,
+            "Hosted zone id of the lenient regional domain (only when LenientAccess is true)",
+            lenient_on,
+        )
         _output(self, "StateTableName", table.table_name, "Shared table (pass to Constructs)")
         _output(self, "StateTableArn", table.table_arn, "Shared table ARN")
         _output(self, "ProofBucketName", proofs.ref, "Shared Proof bucket (pass to Constructs)")
@@ -560,6 +659,17 @@ class ConstructStack(Stack):
             type="String",
             allowed_pattern=DOMAIN_NAME,
             description="Output Hostname of the organization stack",
+        )
+        lenient_hostname = CfnParameter(
+            self,
+            "LenientHostname",
+            type="String",
+            default="",
+            allowed_pattern=f"^$|{DOMAIN_NAME}",
+            description=(
+                "Output LenientHostname of the organization stack to serve the lenient "
+                "address too; empty: not served there"
+            ),
         )
         table_name = CfnParameter(
             self,
@@ -631,6 +741,11 @@ class ConstructStack(Stack):
         )
         has_registrar = cdk.CfnCondition(
             self, "HasRegistrar", expression=Fn.condition_not(Fn.condition_equals(registrar, ""))
+        )
+        has_lenient = cdk.CfnCondition(
+            self,
+            "HasLenient",
+            expression=Fn.condition_not(Fn.condition_equals(lenient_hostname, "")),
         )
 
         function_name = Fn.sub("atp-${ConstructId}")
@@ -774,6 +889,9 @@ class ConstructStack(Stack):
                     "ATP_SCHEDULER_GROUP": group_name,
                     "ATP_PROOF_TTL_SECONDS": proof_ttl.value_as_string,
                     "ATP_CHALLENGE_PROBABILITY": probability.value_as_string,
+                    # The lenient address's hostname (empty: none); there the runtime
+                    # serves only tokens issued for it.
+                    "ATP_CONSTRUCT_LENIENT_HOSTS": lenient_hostname.value_as_string,
                 }
             ),
         )
@@ -852,6 +970,16 @@ class ConstructStack(Stack):
             stage=STAGE,
         )
         mapping.node.add_dependency(stage)
+        lenient_mapping = apigw.CfnBasePathMapping(
+            self,
+            "LenientMapping",
+            domain_name=lenient_hostname.value_as_string,
+            base_path=cid.value_as_string,
+            rest_api_id=api.ref,
+            stage=STAGE,
+        )
+        lenient_mapping.cfn_options.condition = has_lenient
+        lenient_mapping.node.add_dependency(stage)
 
         lambda_.CfnPermission(
             self,
@@ -879,6 +1007,14 @@ class ConstructStack(Stack):
         _output(self, "TemplateVersion", version, "atp-python release of this template")
         _output(self, "ConstructId", cid.value_as_string, "The Construct id")
         _output(self, "Url", url, "The registered url")
+        _output(
+            self,
+            "LenientUrl",
+            Fn.condition_if(
+                has_lenient.logical_id, Fn.sub("https://${LenientHostname}/${ConstructId}"), ""
+            ).to_string(),
+            "The Construct on the lenient address; empty when not served there",
+        )
         _output(self, "FunctionName", function.ref, "The function")
         _output(self, "FunctionArn", function.attr_arn, "Invoke with the register event")
         _output(
