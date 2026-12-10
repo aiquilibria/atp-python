@@ -101,6 +101,7 @@ from atp.construct.ports import (
     SecretStore,
 )
 from atp.construct.stores import PROOF_PREFIX, KVReplayCache, ObjectProofStore, TokenStore
+from atp.construct.streams import STREAM_INTERRUPTED, StreamInterruptedError
 from atp.core.client import ATPClient
 from atp.core.dagcbor import DagCborError
 from atp.core.exceptions import ATPChallengeError, ATPCommitError, ATPError, ATPNotFoundError
@@ -1204,7 +1205,10 @@ class Construct:
             logger.warning(
                 f"Forwarding {context.tool} of {route.cmd} for {use_id} failed: {reason}"
             )
-            forwarded = Forwarded(None, "error", {"code": "forward_failed", "message": str(reason)})
+            # A stream that broke off is recorded with every message received (§7.8).
+            broken = isinstance(e, StreamInterruptedError) or context.recorder.received_any
+            code = STREAM_INTERRUPTED if broken else "forward_failed"
+            forwarded = Forwarded(None, "error", {"code": code, "message": str(reason)})
         dependencies = [Dependency(system_uri=self.system_uri, task_id=task_id)]
         if previous is not None:
             dependencies.append(Dependency(system_uri=self.system_uri, task_id=previous))
@@ -1212,7 +1216,9 @@ class Construct:
         proof = self._build(
             use_id,
             recorded_invocation,
-            build_outcome(forwarded.response, status=forwarded.status, error=forwarded.error),
+            context.recorder.outcome(
+                build_outcome(forwarded.response, status=forwarded.status, error=forwarded.error)
+            ),
             dependencies,
         )
         await self.proofs.save(proof)

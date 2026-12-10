@@ -41,6 +41,7 @@ from atp.construct.forward import (
     Forwarded,
     _body,
     _held_headers,
+    _http_exchange,
     _upstream_error,
 )
 
@@ -327,11 +328,17 @@ class OpenApiProxy:
             headers["content-type"] = "application/json"
         url = base.rstrip("/") + path
         async with ctx.construct.http(url, self.timeout) as http:
-            response = await http.request(
-                operation.method.upper(), url, params=params, headers=headers, content=content
+            response, body = await _http_exchange(
+                ctx,
+                http,
+                operation.method.upper(),
+                url,
+                params=params,
+                headers=headers,
+                content=content,
             )
         if response.is_success:
-            return Forwarded(_body(response))
+            return Forwarded(body)
         return Forwarded(_body(response), "error", _upstream_error(response))
 
 

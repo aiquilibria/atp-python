@@ -28,11 +28,20 @@ A credential is the value of a secret: a JSON object of headers
 
 import json
 import uuid
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
 import httpx
 
+from atp.construct.streams import (
+    A2A,
+    HTTP,
+    MCP,
+    StreamInterruptedError,
+    UseStream,
+    refusal,
+)
 from atp.core.identity import did_from_system_uri, same_principal
 from atp.core.models import Dependency, IntegrityAssessment
 from atp.core.proof import build_request_context, response_context_of
@@ -59,7 +68,9 @@ class ForwardContext:
     called (``tool``, its exact name) and its ``arguments``, the use Task
     ``use_task_id``; ``invocation`` is the verified signed request (``None`` for a call
     made with a token), and ``body`` the transport body an HTTP call's invocation binds
-    by digest.
+    by digest. ``stream`` records the messages of the server's stream, if it answers
+    with one (§7.8); ``progress_token`` is the caller's MCP progress token, passed to
+    the server (progress notifications are forwarded only with one).
     """
 
     construct: "Construct"
@@ -70,6 +81,17 @@ class ForwardContext:
     invocation: Invocation | None = None
     body: bytes | None = None
     content_type: str | None = None
+    stream: UseStream | None = None
+    progress_token: Any = None
+
+    def __post_init__(self) -> None:
+        if self.stream is None:
+            self.stream = UseStream(self.use_task_id)
+
+    @property
+    def recorder(self) -> UseStream:
+        assert self.stream is not None
+        return self.stream
 
 
 @dataclass
@@ -130,8 +152,10 @@ def _upstream_error(response: httpx.Response) -> dict[str, str]:
 
 def _rpc_body(response: httpx.Response) -> Any:
     """
-    A JSON-RPC response: the JSON body, or, from a streamable HTTP server that answers
-    with ``text/event-stream``, the last event that carries a ``result`` or ``error``.
+    A listing's JSON-RPC response (never recorded): the JSON body, or, from a
+    streamable HTTP server that answers with ``text/event-stream``, the last event that
+    carries a ``result`` or ``error``. A served call reads the stream as it arrives
+    and records every message (``_mcp_exchange``).
     """
     if not response.headers.get("content-type", "").startswith("text/event-stream"):
         return _body(response)
@@ -147,6 +171,177 @@ def _rpc_body(response: httpx.Response) -> Any:
         if isinstance(message, dict) and ("result" in message or "error" in message):
             found = message
     return found if found is not None else response.text
+
+
+def _is_event_stream(response: httpx.Response) -> bool:
+    return str(response.headers.get("content-type", "")).startswith("text/event-stream")
+
+
+async def _sse(response: httpx.Response) -> AsyncIterator[str]:
+    """The ``data`` of each server-sent event, as it arrives (multi-line data joined)."""
+    data: list[str] = []
+    async for line in response.aiter_lines():
+        if line == "":
+            if data:
+                yield "\n".join(data)
+            data = []
+            continue
+        name, _, value = line.partition(":")
+        if name == "data":
+            data.append(value.removeprefix(" "))
+    if data:
+        yield "\n".join(data)
+
+
+def _json_or_text(data: str) -> Any:
+    try:
+        return json.loads(data)
+    except ValueError:
+        return data
+
+
+async def _refuse(
+    ctx: ForwardContext,
+    http: httpx.AsyncClient,
+    url: str,
+    headers: dict[str, str],
+    session: str | None,
+    request: dict[str, Any],
+) -> None:
+    """
+    Answer a request from the server (§7.8) with JSON-RPC -32601, recorded with the
+    request; sent as MCP Streamable HTTP sends a client's response: a POST to the
+    endpoint (with the server's ``Mcp-Session-Id``, if it gave one). A server that
+    does not accept it would wait for an answer that cannot come: the call ends.
+    """
+    reply = refusal(request)
+    await ctx.recorder.refused(request, reply)
+    sent = {**headers, **({"mcp-session-id": session} if session else {})}
+    try:
+        answered = await http.post(url, json=reply, headers=sent)
+        accepted, detail = answered.is_success, f"HTTP {answered.status_code}"
+    except httpx.HTTPError as e:
+        accepted, detail = False, str(e) or type(e).__name__
+    if not accepted:
+        raise StreamInterruptedError(
+            f"the server's request {request.get('method')!r} was refused, but the refusal "
+            f"could not be delivered ({detail})"
+        )
+
+
+async def _mcp_exchange(
+    ctx: ForwardContext,
+    url: str,
+    content: bytes,
+    headers: dict[str, str],
+    request_id: Any,
+    timeout: float,
+) -> tuple[httpx.Response, Any]:
+    """
+    Send a ``tools/call`` and read the answer as it arrives: a JSON body, or a stream
+    of which every message is recorded (``ctx.stream``) until the response to the
+    call, which is returned. Notifications may be forwarded to the caller (progress
+    only with the caller's progress token); requests from the server are refused.
+
+    Raises:
+        StreamInterruptedError: the stream ended without the response to the call.
+    """
+    async with ctx.construct.http(url, timeout) as http:
+        async with http.stream("POST", url, content=content, headers=headers) as response:
+            if not response.is_success or not _is_event_stream(response):
+                await response.aread()
+                return response, _body(response)
+            session = response.headers.get("mcp-session-id")
+            async for data in _sse(response):
+                message = _json_or_text(data)
+                if not isinstance(message, dict):
+                    await ctx.recorder.received({"data": data}, kind=MCP, forward=False)
+                    continue
+                method = message.get("method")
+                if message.get("id") == request_id and ("result" in message or "error" in message):
+                    return response, message
+                if isinstance(method, str) and "id" in message:
+                    await _refuse(ctx, http, url, headers, session, message)
+                    continue
+                forward = isinstance(method, str) and (
+                    method != "notifications/progress" or ctx.progress_token is not None
+                )
+                await ctx.recorder.received(message, kind=MCP, forward=forward)
+    raise StreamInterruptedError("the server ended its stream without the result")
+
+
+async def _http_exchange(
+    ctx: ForwardContext, http: httpx.AsyncClient, method: str, url: str, **kwargs: Any
+) -> tuple[httpx.Response, Any]:
+    """
+    Send an HTTP request and read the answer: its body, or, for server-sent events,
+    each event's data (a JSON object, else ``{"data": <text>}``): every event but the
+    last is recorded as it arrives (``ctx.stream``), and the last is the response.
+    """
+    async with http.stream(method, url, **kwargs) as response:
+        if not response.is_success or not _is_event_stream(response):
+            await response.aread()
+            return response, _body(response)
+        held: dict[str, Any] | None = None
+        async for data in _sse(response):
+            message = _json_or_text(data)
+            if not isinstance(message, dict):
+                message = {"data": data}
+            if held is not None:
+                await ctx.recorder.received(held, kind=HTTP)
+            held = message
+    if held is None:
+        raise StreamInterruptedError("the server ended its stream without a message")
+    return response, held
+
+
+A2A_TERMINAL = ("completed", "failed", "canceled", "rejected")
+
+
+def a2a_final(event: Any) -> bool:
+    """
+    Whether an A2A streamed event ends the answer: it carries a response context, or
+    it is a ``message``, a final ``status-update``, or a ``task`` in a terminal state.
+    """
+    if not isinstance(event, dict):
+        return False
+    if response_context_of(event) is not None:
+        return True
+    kind = event.get("kind")
+    if kind == "message":
+        return True
+    if kind == "status-update":
+        return bool(event.get("final"))
+    if kind == "task":
+        return (event.get("status") or {}).get("state") in A2A_TERMINAL
+    return False
+
+
+async def a2a_exchange(
+    recorder: UseStream, http: httpx.AsyncClient, url: str, content: bytes, headers: dict[str, str]
+) -> tuple[httpx.Response, Any]:
+    """
+    Send an A2A JSON-RPC request and read the answer: a JSON body, or the streamed
+    responses of ``message/stream``: each event (a response's ``result``) is recorded
+    as it arrives until the final one (``a2a_final``) or an error, which is returned
+    as its JSON-RPC response.
+
+    Raises:
+        StreamInterruptedError: the stream ended without a final event.
+    """
+    async with http.stream("POST", url, content=content, headers=headers) as response:
+        if not response.is_success or not _is_event_stream(response):
+            await response.aread()
+            return response, _body(response)
+        async for data in _sse(response):
+            message = _json_or_text(data)
+            if not isinstance(message, dict):
+                await recorder.received({"data": data}, kind=A2A, forward=False)
+                continue
+            if "error" in message or a2a_final(message.get("result")):
+                return response, message
+            await recorder.received(message.get("result"), kind=A2A)
+    raise StreamInterruptedError("the agent ended its stream without a final event")
 
 
 MCP_HEADERS = {"content-type": "application/json", "accept": "application/json, text/event-stream"}
@@ -215,7 +410,9 @@ class HttpProxy:
                 params = {
                     k: v if isinstance(v, str) else json.dumps(v) for k, v in ctx.args.items()
                 }
-                response = await http.request(method, self.url, params=params, headers=headers)
+                response, body = await _http_exchange(
+                    ctx, http, method, self.url, params=params, headers=headers
+                )
             else:
                 digest_bound = ctx.invocation is not None and set(ctx.invocation.args) == {"digest"}
                 if ctx.body is not None and digest_bound:
@@ -224,10 +421,12 @@ class HttpProxy:
                 else:
                     content = json.dumps(ctx.args).encode()
                     headers["content-type"] = "application/json"
-                response = await http.request(method, self.url, content=content, headers=headers)
+                response, body = await _http_exchange(
+                    ctx, http, method, self.url, content=content, headers=headers
+                )
         if response.is_success:
-            return Forwarded(_body(response))
-        return Forwarded(_body(response), "error", _upstream_error(response))
+            return Forwarded(body)
+        return Forwarded(body, "error", _upstream_error(response))
 
 
 @dataclass(frozen=True)
@@ -257,18 +456,21 @@ class McpProxy:
         return tools
 
     async def forward(self, ctx: ForwardContext) -> Forwarded:
+        params: dict[str, Any] = {"name": ctx.tool, "arguments": ctx.args}
+        if ctx.progress_token is not None:
+            params["_meta"] = {"progressToken": ctx.progress_token}
         request = {
             "jsonrpc": "2.0",
             "id": ctx.use_task_id,
             "method": "tools/call",
-            "params": {"name": ctx.tool, "arguments": ctx.args},
+            "params": params,
         }
         headers = {**credential_headers(ctx, self.secret), **MCP_HEADERS}
-        async with ctx.construct.http(self.url, self.timeout) as http:
-            response = await http.post(self.url, json=request, headers=headers)
+        response, body = await _mcp_exchange(
+            ctx, self.url, json.dumps(request).encode(), headers, ctx.use_task_id, self.timeout
+        )
         if not response.is_success:
-            return Forwarded(_body(response), "error", _upstream_error(response))
-        body = _rpc_body(response)
+            return Forwarded(body, "error", _upstream_error(response))
         if isinstance(body, dict) and isinstance(body.get("error"), dict):
             error = body["error"]
             return Forwarded(
@@ -409,11 +611,22 @@ class Link:
     async def forward(self, ctx: ForwardContext) -> Forwarded:
         construct = ctx.construct
         content, headers = self._request(ctx)
-        async with construct.http(self.url, self.timeout) as http:
-            response = await http.post(self.url, content=content, headers=headers)
+        if self.transport == "mcp":
+            response, body = await _mcp_exchange(
+                ctx, self.url, content, headers, ctx.use_task_id, self.timeout
+            )
+        else:
+            async with construct.http(self.url, self.timeout) as http:
+                if self.transport == "a2a":
+                    response, body = await a2a_exchange(
+                        ctx.recorder, http, self.url, content, headers
+                    )
+                else:
+                    response, body = await _http_exchange(
+                        ctx, http, "POST", self.url, content=content, headers=headers
+                    )
         if not response.is_success:
-            return Forwarded(_body(response), "error", _upstream_error(response))
-        body = _body(response) if self.transport == "http" else _rpc_body(response)
+            return Forwarded(body, "error", _upstream_error(response))
         received, context, error = self._received(body)
         if error is not None:
             return Forwarded(received, "error", error)
