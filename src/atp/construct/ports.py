@@ -106,6 +106,12 @@ class HttpRequest:
     path: str
     headers: dict[str, str] = field(default_factory=dict)
     body: bytes = b""
+    host: str | None = None  # the hostname it arrived on (default: the Host header)
+
+    @property
+    def hostname(self) -> str | None:
+        """The hostname the request arrived on: ``host``, else the ``Host`` header."""
+        return self.host or self.header("host")
 
     def header(self, name: str) -> str | None:
         """Case-insensitive header lookup."""

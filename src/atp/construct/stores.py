@@ -13,9 +13,19 @@ read from the index, never inferred from the object store: an object store may b
 unable to tell a missing object from a forbidden one (S3 answers ``AccessDenied``
 for a missing key to a principal without ``s3:ListBucket``, which a Construct
 sharing its organization's bucket is not granted).
+
+``TokenStore`` keeps the bearer tokens the Construct issues to agents that are not
+ATP-compliant (spec v0.3 §7.5, token access) in a ``KeyValueStore`` — SQLite locally,
+DynamoDB on AWS — under the SHA-256 hash of each token only: ``token:<hash>`` holds the
+Task the token is bound to, the permitted ``[{cmd, pol}]``, the principal's label for the
+agent, whether the token is valid on the lenient address, and its expiry (also the
+item's ``expires_at``). The token itself is returned once, when it is issued, and never
+stored or recorded.
 """
 
+import hashlib
 import json
+import secrets
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -170,4 +180,68 @@ class ObjectProofStore(ProofStore):
         raise ATPStorageError("The object store is not listed by the runtime")
 
 
-__all__ = ["PROOF_PREFIX", "KVReplayCache", "ObjectProofStore"]
+TOKEN_PREFIX = "token:"
+TOKEN_BYTES = 32  # 256 random bits (§7.5, token access)
+TOKEN_MARK = "atp_"  # makes a leaked token recognizable to secret scanners
+
+
+def token_hash(token: str) -> str:
+    """The hash under which a token is stored: ``sha256:`` and the hex digest."""
+    return "sha256:" + hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+class TokenStore:
+    """Bearer tokens in a ``KeyValueStore``, stored only as hashes (see module docstring)."""
+
+    def __init__(self, kv: KeyValueStore, *, clock: Callable[[], float] = time.time):
+        self.kv = kv
+        self._clock = clock
+
+    @staticmethod
+    def key(digest: str) -> str:
+        return f"{TOKEN_PREFIX}{digest}"
+
+    def issue(
+        self,
+        *,
+        task_id: str,
+        permitted: list[dict[str, Any]],
+        label: str,
+        lenient: bool,
+        expires_at: float,
+    ) -> tuple[str, str]:
+        """
+        Issue a token bound to ``task_id``; returns ``(token, hash)``. Only the hash
+        is stored, with the token's record, until ``expires_at``.
+        """
+        token = TOKEN_MARK + secrets.token_urlsafe(TOKEN_BYTES)
+        digest = token_hash(token)
+        record = {
+            "task_id": task_id,
+            "permitted": permitted,
+            "label": label,
+            "lenient": bool(lenient),
+            "expires_at": expires_at,
+        }
+        self.kv.put(self.key(digest), record, expect=None, expires_at=expires_at)
+        return token, digest
+
+    def lookup(self, token: str) -> tuple[str, dict[str, Any]] | None:
+        """``(hash, record)`` of an issued, unexpired token; ``None`` otherwise."""
+        if not isinstance(token, str) or not token:
+            return None
+        digest = token_hash(token)
+        item = self.kv.get(self.key(digest))
+        if item is None or float(item.value.get("expires_at", 0)) <= self._clock():
+            return None
+        return digest, item.value
+
+
+__all__ = [
+    "PROOF_PREFIX",
+    "KVReplayCache",
+    "ObjectProofStore",
+    "TOKEN_PREFIX",
+    "TokenStore",
+    "token_hash",
+]

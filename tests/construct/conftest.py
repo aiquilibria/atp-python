@@ -146,14 +146,17 @@ async def services(router, exchange) -> Services:
         )
 
     async def linked(
-        request: httpx.Request, envelope: Any, args: dict[str, Any]
+        request: httpx.Request, envelope: Any, args: dict[str, Any], mcp: dict | None = None
     ) -> tuple[str, dict[str, Any]]:
         """Verify a linked call as a Toolbox does (§7.5), record the Task, return it."""
         services.linked_requests.append(json.loads(request.content))
         signed = from_meta(envelope)
         assert signed is not None, "the Construct signs linked calls"
         verifier = RequestVerifier(ExchangeResolver(toolbox.client), toolbox.did)
-        verified = await verifier.verify(signed, args=args)
+        if mcp is not None:  # the MCP binding: cmd "/", args {"name", "arguments"}
+            verified = await verifier.verify_mcp_tools_call(mcp)
+        else:
+            verified = await verifier.verify(signed, args=args)
         assert verified.chain == []
         services.linked_callers.append(verified.invocation.iss)
         caller = envelope["atp_metadata"]["caller_task_id"]
@@ -170,7 +173,7 @@ async def services(router, exchange) -> Services:
         message = json.loads(request.content)
         assert message["method"] == "tools/call"
         params = message["params"]
-        task_id, context = await linked(request, params["_meta"], params["arguments"])
+        task_id, context = await linked(request, params["_meta"], params["arguments"], params)
         response = context["outcome"]["result"]["response"]
         result = {
             "content": [{"type": "text", "text": json.dumps(response)}],
@@ -209,7 +212,7 @@ def make_routes(services: Services) -> list[Route]:
         Route("/kb/search", Link("https://kb.test/", did=services.toolbox.did)),
         Route(
             "/docs/search",
-            Link("https://docs.test/mcp", did=services.toolbox.did, transport="mcp"),
+            Link("https://docs.test/mcp", did=services.toolbox.did, transport="mcp", tool="search"),
             "Search the documentation",
         ),
         Route(

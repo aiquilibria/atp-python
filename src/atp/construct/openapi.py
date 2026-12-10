@@ -1,14 +1,13 @@
 """
 Proxying an HTTP API that an OpenAPI 3.x document describes — spec v0.3 §4.3
 
-``OpenApiProxy`` serves a whole HTTP API as a set of tools, as ``McpProxy`` does an
-MCP server (see ``atp.construct.forward``). The document — a URL or a file path,
+``OpenApiProxy`` serves a whole HTTP API as one attached server whose tools are its
+operations, as ``McpProxy`` does an MCP server (see ``atp.construct.forward``). The document — a URL or a file path,
 JSON, or YAML when PyYAML is installed — is read when first needed and kept for the
 listing TTL (``Settings.listing_ttl_seconds``). Each operation is a tool:
 
 =================  ==============================================================
-name               the ``operationId``, at the command path ``command_path(id)``
-                   below the route's command (``listPets`` → ``<cmd>/list~pets``)
+name               the ``operationId``, exactly (``listPets``)
 description        the operation's ``summary`` and ``description``
 inputSchema        an object with one property per path, query, and header
                    parameter (its ``schema`` and ``description``), and ``body``
@@ -23,8 +22,8 @@ query parameters), ``body`` as the JSON request body, with the held credential
 ``secret`` as ``HttpProxy`` sends it. An argument the operation does not take, or a
 missing path parameter, fails the call.
 
-An operation is skipped, with a logged warning, when it has no ``operationId``, its
-``operationId`` has no command, two of its parameters share a name (or one is named
+An operation is skipped, with a logged warning, when it has no ``operationId``, two
+of its parameters share a name (or one is named
 ``body`` beside a request body), or it requires a request body that is not JSON.
 Cookie parameters, and the header parameters ``Accept``, ``Content-Type``, and
 ``Authorization`` (which OpenAPI ignores), are not taken.
@@ -42,10 +41,7 @@ from atp.construct.forward import (
     Forwarded,
     _body,
     _held_headers,
-    _names_tool,
     _upstream_error,
-    command_path,
-    path_tool,
 )
 
 if TYPE_CHECKING:
@@ -127,7 +123,6 @@ def _operation(path: str, method: str, item: dict[str, Any], op: dict[str, Any])
     operation_id = op.get("operationId")
     if not isinstance(operation_id, str) or not operation_id:
         raise ValueError("no operationId")
-    command_path(operation_id)  # raises when it has no command
     merged: dict[tuple[str, str], dict[str, Any]] = {}
     for parameter in [*(item.get("parameters") or []), *(op.get("parameters") or [])]:
         if isinstance(parameter, dict) and isinstance(parameter.get("name"), str):
@@ -244,9 +239,8 @@ class OpenApiProxy:
     secret: str | None = None
     timeout: float = 30.0
 
-    def serves(self, path: str) -> bool:
-        """Whether a call ``path`` below the route's command names a tool."""
-        return _names_tool(path)
+    def single_tool(self, cmd: str) -> None:
+        return None  # a whole server: one tool per operation
 
     async def _document(self, construct: "Construct") -> dict[str, Any]:
         if _is_url(self.openapi):
@@ -299,7 +293,7 @@ class OpenApiProxy:
 
     async def forward(self, ctx: ForwardContext) -> Forwarded:
         base, found = await self.loaded(ctx.construct)
-        operation_id = path_tool(ctx.path)
+        operation_id = ctx.tool
         operation = found.get(operation_id)
         if operation is None:
             raise ValueError(f"the API has no operation {operation_id!r}")

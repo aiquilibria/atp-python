@@ -1,65 +1,74 @@
 """
-The grants file of a Construct — the capabilities it can delegate and how each is served.
+The grants file of a Construct — its attached servers, the access it gives by default,
+and the agents it may invoke.
 
 A small declarative file, JSON (``.json``) or TOML (``.toml``), validated on load::
 
     {
       "version": 1,
       "capabilities": [
+        {"cmd": "/crm", "description": "The CRM", "mcp": {"url": "https://crm.internal/mcp",
+                                                           "secret": "crm"}},
         {
-          "cmd": "/crm/contacts/read",
+          "cmd": "/contacts",
           "description": "Read CRM contacts",
-          "proxy": {"url": "https://crm.internal/contacts", "method": "GET", "secret": "crm"},
+          "proxy": {"url": "https://crm.internal/contacts", "method": "GET", "secret": "crm",
+                    "name": "readContacts"},
           "pol": [["==", ".region", "EU"]],
           "max_depth": 2
         },
-        {
-          "cmd": "/notes/add",
-          "mcp": {"url": "https://notes.internal/mcp", "tool": "add_note", "secret": "notes"}
-        },
-        {"cmd": "/github", "mcp": {"url": "https://mcp.github.example/", "secret": "gh"}},
+        {"cmd": "/notes", "mcp": {"url": "https://notes.internal/mcp", "tool": "add_note"}},
         {"cmd": "/pets", "proxy": {"openapi": "https://pets.example/openapi.json", "secret": "pets"}},
         {
-          "cmd": "/kb/search",
-          "link": {"url": "https://kb.example.com/", "did": "did:web:exchange.example.com:systems:kb1",
-                   "transport": "http"}
+          "cmd": "/kb",
+          "link": {"url": "https://kb.example.com/mcp", "did": "did:web:exchange.example.com:systems:kb1",
+                   "transport": "mcp"}
         }
+      ],
+      "agents": [
+        {"did": "did:web:exchange.example.com:systems:planner", "url": "https://planner.example/"},
+        {"token": {"label": "Support bot", "lenient": false}, "url": "https://bot.example/run"}
       ]
     }
 
-Each capability names its UCAN command ``cmd`` (spec §7.6) and exactly one way of
-serving it (spec §4.3):
+Each capability is one attached server: its command ``cmd`` (``/crm``; its MCP endpoint
+is ``/mcp/crm``) and exactly one way of serving it (spec §4.3):
 
 ===========  ===================================================================
 ``proxy``    a plain HTTP service that is not ATP-compliant, called with the
              credential ``secret`` (``url``; ``method`` default ``POST``;
-             ``secret`` optional; ``timeout`` seconds); or, with ``openapi``
-             (an http(s) URL or a file path, relative to the grants file), the
-             HTTP API that OpenAPI 3.x document describes, each operation a tool
-             (``url`` the base URL, default the document's first server; no
-             ``method``)
+             ``secret`` optional; ``timeout`` seconds; ``name``, its one tool's
+             name, default the last segment of ``cmd``); or, with ``openapi`` (an
+             http(s) URL or a file path, relative to the grants file), the HTTP API
+             that OpenAPI 3.x document describes, each operation a tool named by
+             its ``operationId`` (``url`` the base URL, default the document's first
+             server; no ``method`` or ``name``)
 ``mcp``      an MCP server that is not ATP-compliant (``url``; ``secret``
-             optional; ``timeout``): ``tools/call`` of ``tool``, or, without
-             ``tool``, of each of the server's tools
+             optional; ``timeout``): each of the server's tools under its exact
+             name, or only ``tool``
 ``link``     an ATP-compliant Toolbox or Agent (``url``, ``did``; ``transport``
-             ``http``, ``mcp``, or ``a2a``; ``tool`` for ``mcp``, without which
+             ``http``, ``mcp``, or ``a2a``; ``tool``, without which, over ``mcp``,
              each of the Toolbox's tools; ``timeout``)
 ===========  ===================================================================
 
-A capability served by a whole server or API — ``mcp`` without ``tool``, ``link``
-over ``mcp`` without ``tool``, ``proxy`` with ``openapi`` — serves each of its tools
-at ``<cmd>/<path>``, where the path is the tool's name (or ``operationId``) mapped to
-a command (``atp.construct.forward.command_path``: ``.`` → ``/``, an upper-case
-letter → ``~`` and the letter, so ``getContact`` is ``get~contact``). The agent sees
-every backend the same way, as tools of the Construct's MCP endpoint: granting
-``cmd`` covers all of them, and a narrower grant some.
+Every server reaches the agent the same way, as the tools of its MCP endpoint, under
+the backend's exact tool names. ``description`` describes a single-tool server's tool
+in listings. ``pol`` (a UCAN policy, the principal's constraints on ``args``: for the
+MCP binding, ``.name`` and ``.arguments``) and ``max_depth`` are the defaults the
+Construct gives access to the server with (``Grant``); narrower access may be chosen
+per Task — one tool ``[["==", ".name", "getContact"]]``, a family ``[["like", ".name",
+"contacts.*"]]``, arguments ``[["like", ".arguments.q", "atp*"]]``. A secret named
+``crm`` is read from ``ATP_SECRET_CRM`` by the local backend and from Parameter Store
+(``/atp/construct/crm`` in the self-deploy stack, ``/atp/<user-id>/<construct-id>/crm``
+when hosted) by the AWS backend.
 
-``description`` is shown to holders that list their capabilities. ``pol`` (a UCAN
-policy, the operator's constraints on ``args``) and ``max_depth`` are the defaults
-the Construct grants the capability with (``Grant``); a narrower grant may be
-chosen per Task. A secret named ``crm`` is read from ``ATP_SECRET_CRM`` by the local
-backend and from Parameter Store (``/atp/construct/crm`` in the self-deploy stack,
-``/atp/<user-id>/<construct-id>/crm`` when hosted) by the AWS backend.
+Each agent is either an ATP agent, ``{"did": "did:web:…"}``, which signs its calls under
+the UCAN delegations the Construct signs for it, or an agent that is not ATP-compliant,
+``{"token": {"label": "…", "lenient": false}}``, which the Construct gives a bearer token
+when it invokes it (``label``: 1–128 characters naming the agent in the records;
+``lenient``: whether the token is also valid on the lenient address, which needs
+``Settings.lenient_hosts``). Never both: a registered agent MUST sign. ``url`` (where it
+takes requests) and ``transport`` (``http`` or ``a2a``) are optional.
 """
 
 import json
@@ -71,7 +80,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from atp.construct.forward import LINK_TRANSPORTS
-from atp.construct.runtime import Grant, Route, routes_from_config
+from atp.construct.runtime import AgentTarget, Grant, Route, TokenAccess, routes_from_config
 from atp.core.exceptions import ATPError
 from atp.core.policy import PolicyError, validate_policy
 from atp.core.ucan import UCANError, validate_command
@@ -83,7 +92,7 @@ HTTP_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
 
 _SERVED_BY = {
     # kind: (required members, optional members)
-    "proxy": (set(), {"url", "method", "secret", "timeout", "openapi"}),
+    "proxy": (set(), {"url", "method", "secret", "timeout", "openapi", "name"}),
     "mcp": ({"url"}, {"tool", "secret", "timeout"}),
     "link": ({"url", "did"}, {"transport", "tool", "timeout"}),
 }
@@ -96,7 +105,7 @@ class GrantsError(ATPError, ValueError):
 
 @dataclass(frozen=True)
 class Capability:
-    """One capability of the grants file: its route entry and its default grant."""
+    """One attached server of the grants file: its route entry and its default access."""
 
     cmd: str
     entry: dict[str, Any]
@@ -114,9 +123,10 @@ class Capability:
 
 @dataclass(frozen=True)
 class GrantsFile:
-    """The validated capabilities of a grants file."""
+    """The validated servers (``capabilities``) and ``agents`` of a grants file."""
 
     capabilities: tuple[Capability, ...]
+    agents: tuple[AgentTarget, ...] = ()
 
     def route_entries(self) -> list[dict[str, Any]]:
         """The entries of ``routes_from_config`` (and of ``ATP_ROUTES`` on AWS)."""
@@ -126,8 +136,12 @@ class GrantsFile:
         return routes_from_config(self.route_entries())
 
     def grants(self) -> list[Grant]:
-        """Each capability granted with its default policy and depth."""
+        """Access to each server with its default policy and depth."""
         return [c.grant for c in self.capabilities]
+
+    def lenient_agents(self) -> list[AgentTarget]:
+        """The agents whose token is also valid on the lenient address."""
+        return [a for a in self.agents if a.token is not None and a.token.lenient]
 
     def secrets(self) -> list[str]:
         """The credential names the proxied services need."""
@@ -173,6 +187,14 @@ def _served_by(where: str, kind: str, spec: Any, base: Path | None = None) -> di
         served["openapi"] = _openapi(f"{where}.proxy.openapi", spec["openapi"], base)
         if "method" in spec:
             raise GrantsError(f"{where}.proxy.method: the OpenAPI document gives each method")
+        if "name" in spec:
+            raise GrantsError(f"{where}.proxy.name: each operation is named by its operationId")
+    if (
+        kind == "proxy"
+        and "name" in spec
+        and (not isinstance(spec["name"], str) or not spec["name"])
+    ):
+        raise GrantsError(f"{where}.proxy.name: a tool name")
     if kind == "proxy" and "method" in spec:
         if not isinstance(spec["method"], str) or spec["method"].upper() not in HTTP_METHODS:
             raise GrantsError(f"{where}.proxy.method: one of {', '.join(HTTP_METHODS)}")
@@ -218,7 +240,7 @@ def _capability(index: int, entry: Any, base: Path | None = None) -> Capability:
             f"{where}.cmd: a lowercase command beginning with '/', got {entry.get('cmd')!r}"
         ) from None
     if cmd == "/":
-        raise GrantsError(f"{where}.cmd: '/' would delegate every capability; name one")
+        raise GrantsError(f"{where}.cmd: '/' names every server; name this one")
     where = f"capabilities[{index}] ({cmd})"
     kinds = [k for k in _SERVED_BY if k in entry]
     if len(kinds) != 1:
@@ -244,6 +266,51 @@ def _capability(index: int, entry: Any, base: Path | None = None) -> Capability:
     return Capability(cmd, route, Grant(cmd, pol=list(pol), max_depth=max_depth))
 
 
+_AGENT_MEMBERS = {"did", "token", "url", "transport"}
+AGENT_TRANSPORTS = ("http", "a2a")
+MAX_LABEL = 128
+
+
+def _agent(index: int, entry: Any) -> AgentTarget:
+    where = f"agents[{index}]"
+    if not isinstance(entry, dict):
+        raise GrantsError(f"{where}: an object")
+    unknown = set(entry) - _AGENT_MEMBERS
+    if unknown:
+        raise GrantsError(f"{where}: unknown member {', '.join(sorted(unknown))}")
+    if ("did" in entry) == ("token" in entry):
+        raise GrantsError(
+            f"{where}: name exactly one of did (an ATP agent, which signs) and token "
+            "(an agent that is not ATP-compliant)"
+        )
+    did: str | None = None
+    access: TokenAccess | None = None
+    if "did" in entry:
+        did = entry["did"]
+        if not isinstance(did, str) or not did.startswith("did:web:"):
+            raise GrantsError(f"{where}.did: a did:web DID, got {did!r}")
+    else:
+        token = entry["token"]
+        if not isinstance(token, dict):
+            raise GrantsError(f"{where}.token: an object {{label, lenient}}")
+        extra = set(token) - {"label", "lenient"}
+        if extra:
+            raise GrantsError(f"{where}.token: unknown member {', '.join(sorted(extra))}")
+        label, lenient = token.get("label"), token.get("lenient", False)
+        if not isinstance(label, str) or not label.strip() or len(label) > MAX_LABEL:
+            raise GrantsError(f"{where}.token.label: 1-{MAX_LABEL} characters naming the agent")
+        if not isinstance(lenient, bool):
+            raise GrantsError(f"{where}.token.lenient: true or false")
+        access = TokenAccess(label, lenient)
+    url = entry.get("url")
+    if url is not None:
+        _http_url(f"{where}.url", url)
+    transport = entry.get("transport", "http")
+    if transport not in AGENT_TRANSPORTS:
+        raise GrantsError(f"{where}.transport: one of {', '.join(AGENT_TRANSPORTS)}")
+    return AgentTarget(did=did, url=url, transport=transport, token=access)
+
+
 def parse_grants(data: Any, base: Path | None = None) -> GrantsFile:
     """
     Validate the contents of a grants file; a relative OpenAPI document path is
@@ -251,7 +318,7 @@ def parse_grants(data: Any, base: Path | None = None) -> GrantsFile:
     """
     if not isinstance(data, dict):
         raise GrantsError("a grants file is an object with a 'capabilities' list")
-    unknown = set(data) - {"version", "capabilities"}
+    unknown = set(data) - {"version", "capabilities", "agents"}
     if unknown:
         raise GrantsError(f"unknown member {', '.join(sorted(unknown))}")
     if data.get("version", GRANTS_VERSION) != GRANTS_VERSION:
@@ -265,7 +332,17 @@ def parse_grants(data: Any, base: Path | None = None) -> GrantsFile:
         if c.cmd in seen:
             raise GrantsError(f"{c.cmd} is listed twice")
         seen.add(c.cmd)
-    return GrantsFile(capabilities)
+    entries = data.get("agents", [])
+    if not isinstance(entries, list):
+        raise GrantsError("'agents' is a list")
+    agents = tuple(_agent(i, e) for i, e in enumerate(entries))
+    names: set[str] = set()
+    for agent in agents:
+        name = agent.did or (agent.token.label if agent.token is not None else "")
+        if name in names:
+            raise GrantsError(f"the agent {name} is listed twice")
+        names.add(name)
+    return GrantsFile(capabilities, agents)
 
 
 def load_grants(path: str | Path) -> GrantsFile:
@@ -291,23 +368,25 @@ def skeleton() -> dict[str, Any]:
         "version": GRANTS_VERSION,
         "capabilities": [
             {
-                "cmd": "/crm/contacts/read",
+                "cmd": "/contacts",
                 "description": "Read CRM contacts (proxied with the credential ATP_SECRET_CRM)",
                 "proxy": {
                     "url": "https://crm.internal.example/contacts",
                     "method": "GET",
                     "secret": "crm",
+                    "name": "readContacts",
                 },
                 "pol": [["==", ".region", "EU"]],
                 "max_depth": 1,
             },
             {
-                "cmd": "/kb/search",
+                "cmd": "/kb",
                 "description": "Search the knowledge base (an ATP-compliant Toolbox)",
                 "link": {
                     "url": "https://kb.example.com/",
                     "did": "did:web:exchange.example.com:systems:kb1",
                     "transport": "http",
+                    "tool": "search",
                 },
             },
         ],

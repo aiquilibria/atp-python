@@ -1,7 +1,8 @@
-"""Whole-server routes (spec v0.3 §4.3, §7.5 capability listings): a proxied MCP server, a
-linked ATP Toolbox over MCP, and an HTTP API an OpenAPI document describes, each presented
-to the agent as tools of the Construct's MCP endpoint — listed as its delegations permit,
-each call a signed, recorded use — and the reversible mapping of tool names to commands."""
+"""Attached servers (spec v0.3 §4.3, §7.5): a proxied MCP server, a linked ATP Toolbox
+over MCP, and an HTTP API an OpenAPI document describes, each one command with its own
+MCP endpoint ``/mcp<cmd>`` that lists the backend's tools under their exact names —
+narrowed by policies on ``.name`` (three-valued at listing) and ``.arguments`` — and
+serves each call as a signed (MCP binding) or token use."""
 
 import json
 from typing import Any
@@ -11,72 +12,21 @@ import pytest
 
 from atp.construct import (
     Grant,
+    HttpProxy,
     HttpRequest,
     Link,
     McpProxy,
     OpenApiProxy,
     Route,
-    command_path,
-    path_tool,
     routes_from_config,
-    tool_name,
 )
 from atp.construct.grants import GrantsError, load_grants, parse_grants
 from atp.construct.openapi import operations
-from atp.core.proof import new_task_id
-from atp.core.signed_requests import SignedEnvelopes, invoke, with_meta
-from atp.core.ucan import decode_invocation, validate_command
+from atp.core.ucan import decode_invocation
 
 from .conftest import CRM_TOKEN, agent_target
-from .test_link_and_listing import names, tools_list
+from .test_link_and_listing import mcp_call, names, tools_list
 from .test_runtime import call, deadline, sketch
-
-# ---------------------------------------------------------------------------
-# Tool names and commands
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("tool", "path"),
-    [
-        ("search", "search"),
-        ("list_issues", "list_issues"),
-        ("brave-web-search", "brave-web-search"),
-        ("getContact", "get~contact"),
-        ("contacts.read", "contacts/read"),
-        ("CRM.v2.GetURL", "~c~r~m/v2/~get~u~r~l"),
-        ("a_B-c.D9", "a_~b-c/~d9"),
-        ("x" * 128, "x" * 128),
-    ],
-)
-def test_tool_names_map_to_commands_and_back(tool, path):
-    assert command_path(tool) == path
-    assert path_tool(path) == tool
-    validate_command(f"/crm/{path}")  # a UCAN command: lowercase, no empty segment
-    assert tool_name(f"/crm/{path}") == f"crm.{tool}"
-
-
-@pytest.mark.parametrize(
-    "tool", ["", ".a", "a.", "a..b", "a b", "a/b", "a~b", "a:b", "café", "x" * 129, None]
-)
-def test_a_tool_name_without_a_command_is_refused(tool):
-    with pytest.raises(ValueError):
-        command_path(tool)
-
-
-@pytest.mark.parametrize(
-    "path", ["", "A", "a//b", "/a", "a/", "~", "a~", "~1", "~~a", "a.b", "a b", "~a" + "a" * 128]
-)
-def test_a_command_path_that_names_no_tool_is_refused(path):
-    with pytest.raises(ValueError):
-        path_tool(path)
-
-
-def test_tool_name_of_a_command_that_names_no_tool():
-    assert tool_name("/") == "root"
-    assert tool_name("/crm/contacts/read") == "crm.contacts.read"
-    assert tool_name("/a.b/c") == "a.b.c"  # not a tool's command: segments joined with "."
-
 
 # ---------------------------------------------------------------------------
 # Fakes: an MCP server (paged tools/list), and an HTTP API with an OpenAPI document
@@ -98,8 +48,8 @@ UPSTREAM_TOOLS = [
             "required": ["id"],
         },
     },
-    {"name": "bad name!", "description": "unmappable", "inputSchema": {"type": "object"}},
     {"name": "deals.list", "inputSchema": {"type": "object"}},
+    {"name": "Find-Deal_v2", "title": "Find a deal", "annotations": {"readOnlyHint": True}},
 ]
 PAGE = 2
 
@@ -265,8 +215,12 @@ def tools_by_name(answer: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {t["name"]: t for t in answer["result"]["tools"]}
 
 
+def uses(gateway, opened) -> list[dict[str, Any]]:
+    return gateway.construct.task_record(opened.task_id)["uses"]
+
+
 # ---------------------------------------------------------------------------
-# A proxied MCP server
+# A proxied MCP server: exact names, per-server endpoint
 # ---------------------------------------------------------------------------
 
 
@@ -280,133 +234,153 @@ async def crm_gateway(make_gateway, upstream, pets):
     )
 
 
-async def test_a_broad_delegation_lists_every_upstream_tool(crm_gateway, agent, upstream, clock):
-    opened = await open_grants(crm_gateway, agent, clock, Grant("/crm"))
-    answer = await tools_list(crm_gateway, opened.delegations)
-    # Every page was fetched; the tool without a command is skipped.
-    assert [m["params"] for m in upstream.lists] == [{}, {"cursor": "2"}, {"cursor": "4"}]
-    assert names(answer) == [
-        "crm.contacts.read",
-        "crm.contacts.write",
-        "crm.deals.list",
-        "crm.getAccount",
-    ]
-    tools = tools_by_name(answer)
-    account = tools["crm.getAccount"]
-    assert account["description"] == "One account"
-    assert account["inputSchema"] == UPSTREAM_TOOLS[2]["inputSchema"]
-    assert account["_meta"] == {"atp/cmd": "/crm/get~account", "atp/pol": [[]]}
-    # A tool without a description is described by the route.
-    assert tools["crm.deals.list"]["description"] == "The CRM"
-    # Listing is not a use.
-    record = crm_gateway.construct.task_record(opened.task_id)
-    assert record["uses"] == [] and record["head"] is None and upstream.calls == []
-
-
-async def test_a_narrowed_delegation_lists_a_subset(crm_gateway, agent, clock):
-    opened = await open_grants(
-        crm_gateway, agent, clock, Grant("/crm/contacts"), Grant("/crm/get~account")
-    )
-    contacts, account = opened.delegations
-    assert names(await tools_list(crm_gateway, [contacts])) == [
-        "crm.contacts.read",
-        "crm.contacts.write",
-    ]
-    assert names(await tools_list(crm_gateway, [account])) == ["crm.getAccount"]
-    # A command below the server that names no upstream tool lists nothing.
-    opened = await open_grants(crm_gateway, agent, clock, Grant("/crm/nothing"))
-    assert names(await tools_list(crm_gateway, opened.delegations)) == []
-
-
-async def test_a_call_through_a_broad_grant_is_forwarded_and_recorded(
-    crm_gateway, agent, upstream, exchange, clock
-):
-    opened = await open_grants(crm_gateway, agent, clock, Grant("/crm"))
-    status, body = await call(
-        crm_gateway, agent, opened.delegations, "/crm/get~account", {"id": 7}, clock=clock
-    )
-    assert status == 200 and body["outcome"]["status"] == "success", body
-    [sent] = upstream.calls
-    assert sent["params"] == {"name": "getAccount", "arguments": {"id": 7}}
-    use = body["atp_metadata"]["responder_task_id"]
-    [recorded] = crm_gateway.construct.task_record(opened.task_id)["uses"]
-    assert recorded["task_id"] == use
-    sketch(exchange, crm_gateway.construct.system_id, use)  # committed
-
-
-async def test_an_mcp_caller_lists_then_calls_an_upstream_tool(crm_gateway, agent, upstream, clock):
-    """The one interface: tools/list, then a signed tools/call of a listed tool."""
-    opened = await open_grants(crm_gateway, agent, clock, Grant("/crm/contacts"))
-    [tool, _] = (await tools_list(crm_gateway, opened.delegations))["result"]["tools"]
-    arguments = {"region": "EU"}
-    invocation = invoke(
-        agent.key,
-        iss=agent.did,
-        aud=crm_gateway.construct.did,
-        cmd=tool["_meta"]["atp/cmd"],
-        args=arguments,
-        chain=opened.delegations,
-        caller_task_id=new_task_id(),
-    )
-    params = {
-        "name": tool["name"],
-        "arguments": arguments,
-        "_meta": with_meta({}, SignedEnvelopes.of(invocation, opened.delegations)),
-    }
-    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
-    response = await crm_gateway.app.handle(
-        HttpRequest("POST", "/", {}, json.dumps(request).encode())
-    )
-    result = json.loads(response.body)["result"]
-    assert "isError" not in result
-    assert json.loads(result["content"][0]["text"]) == {
-        "tool": "contacts.read",
-        "arguments": arguments,
-    }
-    assert upstream.calls[-1]["params"]["name"] == "contacts.read"
-    assert len(crm_gateway.construct.task_record(opened.task_id)["uses"]) == 1
-
-
-async def test_a_command_that_names_no_tool_is_refused_and_not_recorded(
+async def test_a_broad_delegation_lists_every_upstream_tool_exactly(
     crm_gateway, agent, upstream, clock
 ):
     opened = await open_grants(crm_gateway, agent, clock, Grant("/crm"))
-    for cmd in ("/crm", "/crm/a~1"):
-        status, body = await call(crm_gateway, agent, opened.delegations, cmd, {}, clock=clock)
+    answer = await tools_list(crm_gateway, opened.delegations, server="/crm")
+    # Every page was fetched; every tool is listed under its exact upstream name.
+    assert [m["params"] for m in upstream.lists] == [{}, {"cursor": "2"}, {"cursor": "4"}]
+    assert names(answer) == [t["name"] for t in UPSTREAM_TOOLS]
+    tools = tools_by_name(answer)
+    assert tools["getAccount"] == UPSTREAM_TOOLS[2]
+    assert tools["contacts.read"] == UPSTREAM_TOOLS[0]
+    # No description is invented; title and annotations pass through; a missing
+    # inputSchema is the empty object schema; no ATP members are added.
+    assert tools["deals.list"] == {"name": "deals.list", "inputSchema": {"type": "object"}}
+    assert tools["Find-Deal_v2"] == {
+        "name": "Find-Deal_v2",
+        "title": "Find a deal",
+        "annotations": {"readOnlyHint": True},
+        "inputSchema": {"type": "object"},
+    }
+    # Listing is not a use.
+    assert uses(crm_gateway, opened) == [] and upstream.calls == []
+    # Another server's endpoint lists nothing for a delegation of /crm.
+    assert names(await tools_list(crm_gateway, opened.delegations, server="/pets")) == []
+
+
+@pytest.mark.parametrize(
+    ("pol", "listed"),
+    [
+        ([["==", ".name", "getAccount"]], ["getAccount"]),
+        (
+            [["!=", ".name", "getAccount"]],
+            ["contacts.read", "contacts.write", "deals.list", "Find-Deal_v2"],
+        ),
+        ([["like", ".name", "contacts.*"]], ["contacts.read", "contacts.write"]),
+        (
+            [["or", [["==", ".name", "getAccount"], ["like", ".name", "deals.*"]]]],
+            ["getAccount", "deals.list"],
+        ),
+        ([["not", ["like", ".name", "contacts.*"]]], ["getAccount", "deals.list", "Find-Deal_v2"]),
+        # A statement on the arguments is unknown at listing: it hides nothing.
+        ([["like", ".arguments.region", "E*"]], [t["name"] for t in UPSTREAM_TOOLS]),
+        ([["==", ".name", "getAccount"], ["<", ".arguments.id", 10]], ["getAccount"]),
+        (
+            [["or", [["==", ".name", "getAccount"], ["==", ".arguments.id", 1]]]],
+            [t["name"] for t in UPSTREAM_TOOLS],
+        ),
+        ([["and", [["==", ".name", "getAccount"], ["==", ".arguments.id", 1]]]], ["getAccount"]),
+        ([["==", ".name", "nothing"]], []),
+    ],
+)
+async def test_policies_on_the_name_narrow_the_listing(crm_gateway, agent, clock, pol, listed):
+    opened = await open_grants(crm_gateway, agent, clock, Grant("/crm", pol=pol))
+    assert names(await tools_list(crm_gateway, opened.delegations, server="/crm")) == listed
+
+
+async def test_a_broad_delegation_of_every_server(crm_gateway, agent, clock):
+    opened = await open_grants(crm_gateway, agent, clock, Grant("/"))
+    assert len(names(await tools_list(crm_gateway, opened.delegations, server="/crm"))) == 5
+    assert names(await tools_list(crm_gateway, opened.delegations, server="/pets")) == [
+        "listPets",
+        "createPet",
+        "showPetById",
+    ]
+
+
+async def test_exact_names_are_called_and_recorded(crm_gateway, agent, upstream, exchange, clock):
+    opened = await open_grants(crm_gateway, agent, clock, Grant("/crm"))
+    for name, arguments in (("getAccount", {"id": 7}), ("contacts.read", {"region": "EU"})):
+        status, answer = await mcp_call(
+            crm_gateway, agent, opened.delegations, "/crm", name, arguments
+        )
+        assert status == 200 and "isError" not in answer["result"], answer
+        assert upstream.calls[-1]["params"] == {"name": name, "arguments": arguments}
+        text = json.loads(answer["result"]["content"][0]["text"])
+        assert text == {"tool": name, "arguments": arguments}
+        use = answer["result"]["_meta"]["_atp_task_id"]
+        sketch(exchange, crm_gateway.construct.system_id, use)  # committed
+        proof = await crm_gateway.construct.proofs.get(use)
+        invocation = decode_invocation(proof.invocation["input"]["parts"][0]["data"])
+        assert invocation.cmd == "/crm"
+        assert invocation.args == {"name": name, "arguments": arguments}
+    assert len(uses(crm_gateway, opened)) == 2
+
+
+async def test_narrowing_is_enforced_on_calls(crm_gateway, agent, upstream, clock):
+    pol = [["==", ".name", "getAccount"], ["<", ".arguments.id", 10]]
+    opened = await open_grants(crm_gateway, agent, clock, Grant("/crm", pol=pol))
+    chain = opened.delegations
+    status, answer = await mcp_call(crm_gateway, agent, chain, "/crm", "getAccount", {"id": 7})
+    assert "result" in answer, answer
+    for name, arguments in (("getAccount", {"id": 70}), ("contacts.read", {})):
+        status, answer = await mcp_call(crm_gateway, agent, chain, "/crm", name, arguments)
+        assert status == 200 and answer["error"]["code"] == -32007, answer
+    assert [c["params"]["name"] for c in upstream.calls] == ["getAccount"]
+    assert len(uses(crm_gateway, opened)) == 1
+
+
+async def test_a_signed_call_names_the_endpoint_server(crm_gateway, agent, upstream, clock):
+    opened = await open_grants(crm_gateway, agent, clock, Grant("/"))
+    chain = opened.delegations
+    # cmd must be the endpoint's server: /pets is not /crm, and / is not either.
+    for cmd in ("/pets", "/"):
+        status, answer = await mcp_call(
+            crm_gateway, agent, chain, "/crm", "getAccount", {"id": 1}, cmd=cmd
+        )
+        assert answer["error"]["code"] == -32006, answer
+    assert upstream.calls == [] and uses(crm_gateway, opened) == []
+
+
+async def test_a_whole_server_over_the_http_binding(crm_gateway, agent, upstream, clock):
+    opened = await open_grants(crm_gateway, agent, clock, Grant("/crm"))
+    chain = opened.delegations
+    args = {"name": "getAccount", "arguments": {"id": 7}}
+    status, body = await call(crm_gateway, agent, chain, "/crm", args, clock=clock)
+    assert status == 200 and body["outcome"]["status"] == "success", body
+    assert upstream.calls[-1]["params"] == args
+    # A call of a whole server that names no tool, or of a command below the server
+    # (no longer a tool), is refused and not recorded.
+    for cmd, args in (("/crm", {"id": 7}), ("/crm/get~account", {"id": 7})):
+        status, body = await call(crm_gateway, agent, chain, cmd, args, clock=clock)
         assert status == 403, body
-    assert upstream.calls == []
-    assert crm_gateway.construct.task_record(opened.task_id)["uses"] == []
+    assert len(uses(crm_gateway, opened)) == 1
 
 
 async def test_upstream_listings_are_kept_for_the_ttl(crm_gateway, agent, upstream, clock):
     opened = await open_grants(crm_gateway, agent, clock, Grant("/crm"))
-    await tools_list(crm_gateway, opened.delegations)
-    await tools_list(crm_gateway, opened.delegations)
+    await tools_list(crm_gateway, opened.delegations, server="/crm")
+    await tools_list(crm_gateway, opened.delegations, server="/crm")
     assert len(upstream.lists) == 3  # one listing of three pages
     clock.advance(crm_gateway.construct.settings.listing_ttl_seconds + 1)
     opened = await open_grants(crm_gateway, agent, clock, Grant("/crm"))
-    await tools_list(crm_gateway, opened.delegations)
+    await tools_list(crm_gateway, opened.delegations, server="/crm")
     assert len(upstream.lists) == 6
 
 
-async def test_a_failing_upstream_does_not_break_the_listing(crm_gateway, agent, upstream, clock):
+async def test_a_failing_upstream_does_not_break_other_listings(
+    crm_gateway, agent, upstream, clock
+):
     upstream.failing = True
-    opened = await open_grants(
-        crm_gateway, agent, clock, Grant("/crm"), Grant("/pets"), Grant("/crm/get~account")
-    )
-    crm, pets, account = opened.delegations
-    # The failing server lists nothing; the API beside it is listed.
-    assert names(await tools_list(crm_gateway, [crm], [pets])) == [
-        "pets.createPet",
-        "pets.listPets",
-        "pets.showPetById",
-    ]
-    # A grant of one tool is listed by its command, though the server cannot be listed.
-    [tool] = (await tools_list(crm_gateway, [account]))["result"]["tools"]
-    assert tool["name"] == "crm.getAccount" and tool["inputSchema"] == {"type": "object"}
+    opened = await open_grants(crm_gateway, agent, clock, Grant("/"))
+    chain = opened.delegations
+    assert names(await tools_list(crm_gateway, chain, server="/crm")) == []
+    assert len(names(await tools_list(crm_gateway, chain, server="/pets"))) == 3
     # A failure is not kept: once the server answers, it is listed.
     upstream.failing = False
-    assert len(names(await tools_list(crm_gateway, [crm]))) == 4
+    assert len(names(await tools_list(crm_gateway, chain, server="/crm"))) == 5
 
 
 async def test_mcp_listing_and_calls_over_server_sent_events(make_gateway, router, agent, clock):
@@ -416,54 +390,57 @@ async def test_mcp_listing_and_calls_over_server_sent_events(make_gateway, route
         routes=[Route("/crm", McpProxy("https://crm-mcp.test/", secret="crm"))]
     )
     opened = await open_grants(gateway, agent, clock, Grant("/crm"))
-    assert names(await tools_list(gateway, opened.delegations)) == [
-        "crm.contacts.read",
-        "crm.contacts.write",
-        "crm.getAccount",
+    assert names(await tools_list(gateway, opened.delegations, server="/crm")) == [
+        "contacts.read",
+        "contacts.write",
+        "getAccount",
     ]
-    status, body = await call(
-        gateway, agent, opened.delegations, "/crm/contacts/write", {"n": 1}, clock=clock
+    status, answer = await mcp_call(
+        gateway, agent, opened.delegations, "/crm", "contacts.write", {"n": 1}
     )
-    assert status == 200 and body["outcome"]["status"] == "success", body
-    response = body["outcome"]["result"]["response"]
-    assert json.loads(response["content"][0]["text"])["tool"] == "contacts.write"
+    assert "isError" not in answer["result"], answer
+    assert json.loads(answer["result"]["content"][0]["text"])["tool"] == "contacts.write"
 
 
-async def test_a_narrower_route_inside_a_whole_server_route(make_gateway, upstream, agent, clock):
-    from atp.construct import HttpProxy
-
+async def test_a_single_tool_server(make_gateway, upstream, agent, clock):
     gateway = await make_gateway(
         routes=[
-            Route("/crm", McpProxy("https://crm-mcp.test/mcp", secret="crm")),
             Route(
-                "/crm/get~account",
-                HttpProxy("https://crm.test/contacts", "GET", secret="crm"),
-                "Accounts over HTTP",
+                "/notes",
+                McpProxy("https://crm-mcp.test/mcp", tool="getAccount", secret="crm"),
+                "Accounts",
+            ),
+            Route("/plain", HttpProxy("https://crm.test/contacts", "GET", secret="crm")),
+            Route(
+                "/named",
+                HttpProxy("https://crm.test/contacts", "GET", secret="crm", name="readContacts"),
             ),
         ]
     )
-    opened = await open_grants(gateway, agent, clock, Grant("/crm"))
-    tools = tools_by_name(await tools_list(gateway, opened.delegations))
-    # The narrower route serves (and describes) the command the upstream tool maps to.
-    assert tools["crm.getAccount"]["description"] == "Accounts over HTTP"
-    assert tools["crm.getAccount"]["inputSchema"] == {"type": "object"}
-    assert len(tools) == 4
-
-
-async def test_the_single_tool_form_still_forwards_every_call_to_its_tool(
-    make_gateway, upstream, agent, clock
-):
-    gateway = await make_gateway(
-        routes=[
-            Route("/notes", McpProxy("https://crm-mcp.test/mcp", tool="getAccount", secret="crm"))
-        ]
-    )
-    opened = await open_grants(gateway, agent, clock, Grant("/notes"))
-    assert names(await tools_list(gateway, opened.delegations)) == ["notes"]
-    assert upstream.lists == []  # a single-tool route is not listed upstream
-    status, body = await call(gateway, agent, opened.delegations, "/notes", {"id": 1}, clock=clock)
-    assert status == 200 and body["outcome"]["status"] == "success"
-    assert upstream.calls[-1]["params"]["name"] == "getAccount"
+    opened = await open_grants(gateway, agent, clock, Grant("/"))
+    chain = opened.delegations
+    # The one tool is the configured tool, as the upstream server lists it.
+    assert (await tools_list(gateway, chain, server="/notes"))["result"]["tools"] == [
+        UPSTREAM_TOOLS[2]
+    ]
+    assert names(await tools_list(gateway, chain, server="/plain")) == ["plain"]
+    assert names(await tools_list(gateway, chain, server="/named")) == ["readContacts"]
+    status, answer = await mcp_call(gateway, agent, chain, "/notes", "getAccount", {"id": 1})
+    assert "isError" not in answer["result"], answer
+    assert upstream.calls[-1]["params"] == {"name": "getAccount", "arguments": {"id": 1}}
+    # Over HTTP, a single-tool server's args are the tool's arguments.
+    status, body = await call(gateway, agent, chain, "/notes", {"id": 2}, clock=clock)
+    assert status == 200 and upstream.calls[-1]["params"]["arguments"] == {"id": 2}
+    # Another name is not a tool of the server: refused, not recorded.
+    status, answer = await mcp_call(gateway, agent, chain, "/notes", "contacts.read", {})
+    assert answer["error"]["code"] == -32602
+    assert len(uses(gateway, opened)) == 2
+    # When the upstream cannot be listed, the tool is still listed, described by the route.
+    upstream.failing = True
+    gateway.construct._cache.clear()
+    assert (await tools_list(gateway, chain, server="/notes"))["result"]["tools"] == [
+        {"name": "getAccount", "description": "Accounts", "inputSchema": {"type": "object"}}
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -487,7 +464,8 @@ async def docs_gateway(make_gateway, router, services):
                 "name": "search",
                 "description": "Search the documentation",
                 "inputSchema": {"type": "object", "properties": {"q": {"type": "string"}}},
-            }
+            },
+            {"name": "docs.fetchPage", "inputSchema": {"type": "object"}},
         ]
         return httpx.Response(
             200, json={"jsonrpc": "2.0", "id": message["id"], "result": {"tools": tools}}
@@ -506,43 +484,48 @@ async def docs_gateway(make_gateway, router, services):
     return gateway
 
 
-async def test_a_linked_toolbox_is_called_with_the_route_prefix_stripped(
+async def test_a_linked_toolbox_is_called_in_the_mcp_binding(
     docs_gateway, agent, services, exchange, clock
 ):
     opened = await open_grants(docs_gateway, agent, clock, Grant("/docs"))
-    status, body = await call(
-        docs_gateway, agent, opened.delegations, "/docs/search", {"q": "atp"}, clock=clock
+    status, answer = await mcp_call(
+        docs_gateway, agent, opened.delegations, "/docs", "search", {"q": "atp"}
     )
-    assert status == 200 and body["outcome"]["status"] == "success", body
+    assert "isError" not in answer["result"], answer
     params = services.linked_requests[-1]["params"]
     assert params["name"] == "search" and params["arguments"] == {"q": "atp"}
-    # The onward call is signed by the Construct for the command called.
+    # The onward call is signed by the Construct in the MCP binding: cmd "/" (the
+    # Toolbox's endpoint), args {name, arguments} (the Toolbox verified it so).
     invocation = decode_invocation(params["_meta"]["atp/invocation"])
-    assert invocation.cmd == "/docs/search" and invocation.iss == docs_gateway.construct.did
-    use = body["atp_metadata"]["responder_task_id"]
+    assert invocation.cmd == "/" and invocation.iss == docs_gateway.construct.did
+    assert invocation.args == {"name": "search", "arguments": {"q": "atp"}}
+    use = answer["result"]["_meta"]["_atp_task_id"]
     deps = sketch(exchange, docs_gateway.construct.system_id, use)["dependencies"]
     assert deps[-1]["evaluations"][0]["evaluation_result"] == "verified"
 
 
 async def test_a_linked_toolbox_lists_its_own_tools(docs_gateway, agent, clock):
     opened = await open_grants(docs_gateway, agent, clock, Grant("/docs"))
-    [tool] = (await tools_list(docs_gateway, opened.delegations))["result"]["tools"]
-    assert tool["name"] == "docs.search" and tool["description"] == "Search the documentation"
-    assert tool["inputSchema"]["properties"] == {"q": {"type": "string"}}
-    assert tool["_meta"]["atp/cmd"] == "/docs/search"
+    tools = (await tools_list(docs_gateway, opened.delegations, server="/docs"))["result"]["tools"]
+    assert [t["name"] for t in tools] == ["search", "docs.fetchPage"]
+    assert tools[0]["description"] == "Search the documentation"
+    assert tools[0]["inputSchema"]["properties"] == {"q": {"type": "string"}}
     assert docs_gateway.listed[0]["params"] == {}
     assert "_meta" not in docs_gateway.listed[0]["params"]  # an unsigned listing
 
 
-def test_link_tool_names():
-    link = Link("https://x/", did="did:web:x", transport="mcp")
-    assert link.serves("") and link.serves("search") and not link.serves("a~1")
-    assert Link("https://x/", did="did:web:x").serves("a~1")  # over HTTP: any command
-    assert Link("https://x/", did="did:web:x", transport="mcp", tool="t").serves("a~1")
+def test_single_tool_names():
+    assert Link("https://x/", did="did:web:x", transport="mcp").single_tool("/docs") is None
+    assert Link("https://x/", did="did:web:x", transport="mcp", tool="t").single_tool("/d") == "t"
+    assert Link("https://x/", did="did:web:x").single_tool("/kb/search") == "search"
+    assert Link("https://x/", did="did:web:x", tool="find").single_tool("/kb") == "find"
+    assert McpProxy("https://x/").single_tool("/crm") is None
+    assert HttpProxy("https://x/").single_tool("/crm/contacts/read") == "read"
+    assert OpenApiProxy("https://x/o.json").single_tool("/pets") is None
 
 
 # ---------------------------------------------------------------------------
-# An HTTP API described by OpenAPI
+# An HTTP API described by OpenAPI: each operation a tool named by its operationId
 # ---------------------------------------------------------------------------
 
 
@@ -592,7 +575,6 @@ def test_openapi_operations_become_tools(caplog):
 @pytest.mark.parametrize(
     ("change", "reason"),
     [
-        ({"operationId": "a b"}, "no command"),
         (
             {
                 "operationId": "x",
@@ -631,55 +613,54 @@ async def test_openapi_calls_are_forwarded_as_http_requests(
     opened = await open_grants(crm_gateway, agent, clock, Grant("/pets"))
     chain = opened.delegations
 
-    status, body = await call(
-        crm_gateway, agent, chain, "/pets/create~pet", {"body": {"name": "Rex"}}, clock=clock
-    )
-    assert status == 200 and body["outcome"]["status"] == "success", body
+    async def pet_call(name, arguments):
+        status, answer = await mcp_call(crm_gateway, agent, chain, "/pets", name, arguments)
+        assert status == 200, answer
+        return answer["result"]
+
+    result = await pet_call("createPet", {"body": {"name": "Rex"}})
+    assert "isError" not in result, result
     sent = pets.requests[-1]
     assert sent.method == "POST" and str(sent.url) == "https://pets.test/v1/pets"
     assert sent.headers["content-type"] == "application/json"
     assert sent.headers["authorization"] == f"Bearer {CRM_TOKEN}"
     assert json.loads(sent.content) == {"name": "Rex"}
-    sketch(exchange, crm_gateway.construct.system_id, body["atp_metadata"]["responder_task_id"])
+    sketch(exchange, crm_gateway.construct.system_id, result["_meta"]["_atp_task_id"])
 
-    args = {"petId": "a b/c", "X-Request-Id": "r1"}
-    status, body = await call(crm_gateway, agent, chain, "/pets/show~pet~by~id", args, clock=clock)
-    assert status == 200 and body["outcome"]["status"] == "success", body
+    result = await pet_call("showPetById", {"petId": "a b/c", "X-Request-Id": "r1"})
+    assert "isError" not in result, result
     sent = pets.requests[-1]
     assert sent.method == "GET" and sent.url.raw_path == b"/v1/pets/a%20b%2Fc"
     assert sent.headers["x-request-id"] == "r1" and sent.content == b""
 
-    args = {"limit": 5, "tags": ["dog", "cat"]}
-    status, body = await call(crm_gateway, agent, chain, "/pets/list~pets", args, clock=clock)
-    assert status == 200 and body["outcome"]["status"] == "success", body
+    result = await pet_call("listPets", {"limit": 5, "tags": ["dog", "cat"]})
     sent = pets.requests[-1]
     assert sent.url.params.multi_items() == [("limit", "5"), ("tags", "dog"), ("tags", "cat")]
 
     # An upstream error is recorded as the use's error.
-    status, body = await call(
-        crm_gateway, agent, chain, "/pets/show~pet~by~id", {"petId": "missing"}, clock=clock
-    )
-    assert body["outcome"]["status"] == "error"
-    assert body["outcome"]["error"]["code"] == "upstream_404"
+    result = await pet_call("showPetById", {"petId": "missing"})
+    outcome = result["_meta"]["atp/response"]["outcome"]
+    assert result["isError"] and outcome["error"]["code"] == "upstream_404"
 
     # The document was read once, for the listing TTL.
     assert pets.document_fetches == 1
-    assert len(crm_gateway.construct.task_record(opened.task_id)["uses"]) == 4
+    assert len(uses(crm_gateway, opened)) == 4
 
 
 async def test_openapi_calls_that_do_not_fit_the_operation_fail(crm_gateway, agent, pets, clock):
     opened = await open_grants(crm_gateway, agent, clock, Grant("/pets"))
     chain = opened.delegations
     before = len(pets.requests)
-    for cmd, args, message in (
-        ("/pets/list~pets", {"color": "red"}, "does not take color"),
-        ("/pets/show~pet~by~id", {}, "path parameter 'petId'"),
-        ("/pets/nothing", {}, "no operation 'nothing'"),
+    for name, args, message in (
+        ("listPets", {"color": "red"}, "does not take color"),
+        ("showPetById", {}, "path parameter 'petId'"),
+        ("nothing", {}, "no operation 'nothing'"),
+        ("list~pets", {}, "no operation 'list~pets'"),
     ):
-        status, body = await call(crm_gateway, agent, chain, cmd, args, clock=clock)
-        assert status == 200
-        assert body["outcome"]["error"]["code"] == "forward_failed"
-        assert message in body["outcome"]["error"]["message"]
+        status, answer = await mcp_call(crm_gateway, agent, chain, "/pets", name, args)
+        outcome = answer["result"]["_meta"]["atp/response"]["outcome"]
+        assert outcome["error"]["code"] == "forward_failed"
+        assert message in outcome["error"]["message"]
     assert len(pets.requests) == before
 
 
@@ -690,13 +671,12 @@ async def test_openapi_from_a_file_with_a_base_url(make_gateway, pets, agent, cl
     gateway = await make_gateway(
         routes=[Route("/pets", OpenApiProxy(str(path), url="https://pets.test/v1/", secret="crm"))]
     )
-    opened = await open_grants(gateway, agent, clock, Grant("/pets/list~pets"))
-    [tool] = (await tools_list(gateway, opened.delegations))["result"]["tools"]
-    assert tool["name"] == "pets.listPets" and tool["description"].startswith("List pets")
-    status, body = await call(
-        gateway, agent, opened.delegations, "/pets/list~pets", {}, clock=clock
-    )
-    assert status == 200 and body["outcome"]["status"] == "success", body
+    pol = [["==", ".name", "listPets"]]
+    opened = await open_grants(gateway, agent, clock, Grant("/pets", pol=pol))
+    [tool] = (await tools_list(gateway, opened.delegations, server="/pets"))["result"]["tools"]
+    assert tool["name"] == "listPets" and tool["description"].startswith("List pets")
+    status, answer = await mcp_call(gateway, agent, opened.delegations, "/pets", "listPets", {})
+    assert "isError" not in answer["result"], answer
     assert str(pets.requests[-1].url) == "https://pets.test/v1/pets"
     assert pets.document_fetches == 0
 
@@ -706,7 +686,7 @@ async def test_openapi_document_without_an_absolute_server(make_gateway, agent, 
     path.write_text(json.dumps(PETS_DOCUMENT))  # servers: /v1, relative to a file
     gateway = await make_gateway(routes=[Route("/pets", OpenApiProxy(str(path)))])
     opened = await open_grants(gateway, agent, clock, Grant("/pets"))
-    assert names(await tools_list(gateway, opened.delegations)) == []
+    assert names(await tools_list(gateway, opened.delegations, server="/pets")) == []
 
 
 # ---------------------------------------------------------------------------
@@ -720,17 +700,24 @@ def test_whole_server_routes_from_config():
             {"cmd": "/crm", "mcp": {"url": "https://crm-mcp.test/mcp", "secret": "crm"}},
             {"cmd": "/docs", "link": {"url": "https://d/", "did": "did:web:d", "transport": "mcp"}},
             {"cmd": "/pets", "proxy": {"openapi": "https://pets.test/openapi.json", "secret": "p"}},
-            {"cmd": "/crm2", "proxy": {"url": "https://crm.test/contacts", "method": "GET"}},
+            {
+                "cmd": "/crm2",
+                "proxy": {"url": "https://crm.test/contacts", "method": "GET", "name": "read"},
+            },
         ]
     )
     assert isinstance(server.forward, McpProxy) and server.forward.tool is None
     assert isinstance(toolbox.forward, Link) and toolbox.forward.tool is None
     assert isinstance(api.forward, OpenApiProxy) and api.forward.url is None
     assert api.forward.secret == "p"
-    assert not isinstance(plain.forward, OpenApiProxy)
-    assert server.serves("/crm/get~account") and not server.serves("/crm")
-    assert not server.serves("/crm/a~1") and not server.serves("/other")
-    assert plain.serves("/crm2") and plain.serves("/crm2/anything~1")
+    assert isinstance(plain.forward, HttpProxy) and plain.single_tool == "read"
+    assert [r.single_tool for r in (server, toolbox, api)] == [None, None, None]
+    assert [r.endpoint for r in (server, toolbox, api, plain)] == [
+        "/mcp/crm",
+        "/mcp/docs",
+        "/mcp/pets",
+        "/mcp/crm2",
+    ]
 
 
 def test_grants_file_with_whole_server_routes(tmp_path):
@@ -768,3 +755,16 @@ def test_grants_file_with_whole_server_routes(tmp_path):
     ):
         with pytest.raises(GrantsError, match=message):
             parse_grants(entry, tmp_path)
+
+
+def test_the_endpoint_path_under_a_base_path():
+    from atp.construct import ConstructApp
+
+    app = ConstructApp(None, base_path="/c1")  # type: ignore[arg-type]
+    assert app.endpoint("/c1") == "/" and app.endpoint("/c1/") == "/"
+    assert app.endpoint("/c1/mcp/crm") == "/mcp/crm"
+    assert app.endpoint("/c1/mcp/crm/") == "/mcp/crm"
+    assert app.endpoint("/mcp/crm", "") == "/mcp/crm"
+    assert app.endpoint("/c10/mcp/crm") == "/c10/mcp/crm"  # not below the base path
+    assert HttpRequest("POST", "/", {"Host": "a.example:443"}).hostname == "a.example:443"
+    assert HttpRequest("POST", "/", {"Host": "a"}, b"", "b.example").hostname == "b.example"

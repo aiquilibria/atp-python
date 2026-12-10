@@ -257,7 +257,7 @@ async def _lifespan(app: Any) -> list[dict[str, Any]]:
     return sent
 
 
-async def _post(app: Any, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+async def _post(app: Any, body: dict[str, Any], path: str = "/") -> tuple[int, dict[str, Any]]:
     sent: list[dict[str, Any]] = []
     chunks = [{"type": "http.request", "body": json.dumps(body).encode()}]
 
@@ -267,7 +267,7 @@ async def _post(app: Any, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     async def send(message: dict[str, Any]) -> None:
         sent.append(message)
 
-    scope = {"type": "http", "method": "POST", "path": "/", "headers": []}
+    scope = {"type": "http", "method": "POST", "path": path, "headers": []}
     await app(scope, receive, send)
     return sent[0]["status"], json.loads(sent[1]["body"])
 
@@ -277,7 +277,7 @@ def test_serve_app_registers_on_startup_and_answers(workdir, exchange) -> None:
     assert run("register") == 0
     conf = cli.ConstructConfig.load(workdir / "atp-construct.json")
     construct = cli.build_construct(conf, "test-key")
-    assert [r.cmd for r in construct.routes] == ["/crm/contacts/read", "/kb/search"]
+    assert [r.cmd for r in construct.routes] == ["/contacts", "/kb"]
     assert construct.settings.challenge_probability == 0.1
     app = cli.serve_app(construct, conf)
 
@@ -287,7 +287,8 @@ def test_serve_app_registers_on_startup_and_answers(workdir, exchange) -> None:
             {"type": "lifespan.shutdown.complete"},
         ]
         assert construct.system_id == conf.system_id
-        status, body = await _post(app, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        request = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        status, body = await _post(app, request, "/mcp/contacts")
         assert status == 200 and body["result"] == {"tools": []}  # no chain, no tools
 
     asyncio.run(scenario())

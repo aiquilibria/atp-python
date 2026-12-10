@@ -211,15 +211,16 @@ async def test_mcp_tools_call_binding(gateway, agent, services, exchange, clock)
     opened = await gateway.construct.open_task(
         agent_target(agent), "note", [Grant("/notes/create")], deadline=deadline(clock)
     )
-    from atp.core.signed_requests import invoke
+    from atp.core.signed_requests import invoke, mcp_args
 
     arguments = {"text": "call Ada"}
+    # The MCP binding (§7.5): cmd is the endpoint's server, args {name, arguments}.
     invocation = invoke(
         agent.key,
         iss=agent.did,
         aud=gateway.construct.did,
         cmd="/notes/create",
-        args=arguments,
+        args=mcp_args("create_note", arguments),
         chain=opened.delegations,
         caller_task_id=new_task_id(),
     )
@@ -231,7 +232,9 @@ async def test_mcp_tools_call_binding(gateway, agent, services, exchange, clock)
         ),
     }
     request = {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": params}
-    response = await gateway.app.handle(HttpRequest("POST", "/", {}, json.dumps(request).encode()))
+    response = await gateway.app.handle(
+        HttpRequest("POST", "/mcp/notes/create", {}, json.dumps(request).encode())
+    )
     result = json.loads(response.body)["result"]
     assert result["content"][0]["text"] == "noted: call Ada"
     use = result["_meta"]["_atp_task_id"]
@@ -603,7 +606,7 @@ async def test_chain_head_claims_race_across_connections(gateway, agent, tmp_pat
         try:
             for _ in range(10):
                 use = {"task_id": new_task_id(), "iss": agent.did, "caller_task_id": None}
-                construct._claim(opened.task_id, use, opened.delegations[0])
+                construct._claim(opened.task_id, use, root=opened.delegations[0])
         except BaseException as e:  # noqa: BLE001
             errors.append(e)
 
@@ -764,31 +767,45 @@ async def test_args_bind_a_large_http_body_by_digest(gateway, agent, services, c
 
 
 async def test_mcp_and_a2a_refusals_use_the_json_rpc_codes(gateway, agent, clock):
-    from atp.core.signed_requests import invoke
+    from atp.core.signed_requests import invoke, mcp_args
 
-    opened = await open_crm(gateway, agent, clock)
+    # Over MCP the policy constrains the binding's args: .name and .arguments.
+    opened = await open_crm(gateway, agent, clock, pol=[["==", ".arguments.region", "EU"]])
     us = {"region": "US", "limit": 1}
-    invocation = invoke(
-        agent.key,
-        iss=agent.did,
-        aud=gateway.construct.did,
-        cmd=CRM,
-        args=us,
-        chain=opened.delegations,
-        caller_task_id=new_task_id(),
-    )
-    meta = with_meta({}, SignedEnvelopes.of(invocation, opened.delegations))
-    params = {"name": "contacts", "arguments": us, "_meta": meta}
-    for params, code in ((params, REFUSED), ({"name": "contacts", "arguments": us}, INVALID)):
+
+    def signed(name, arguments, cmd=CRM):
+        invocation = invoke(
+            agent.key,
+            iss=agent.did,
+            aud=gateway.construct.did,
+            cmd=cmd,
+            args=mcp_args(name, arguments),
+            chain=opened.delegations,
+            caller_task_id=new_task_id(),
+        )
+        meta = with_meta({}, SignedEnvelopes.of(invocation, opened.delegations))
+        return {"name": name, "arguments": arguments, "_meta": meta}
+
+    cases = [
+        (signed("read", us), REFUSED),  # the policy on .arguments.region does not hold
+        ({"name": "read", "arguments": us}, INVALID),  # unsigned
+        (signed("read", ARGS, cmd="/"), INVALID),  # cmd is not the endpoint's server
+        ({**signed("read", ARGS), "name": "other"}, INVALID),  # the name is under the signature
+        (signed("other", ARGS), -32602),  # the server has no such tool
+    ]
+    for params, code in cases:
         request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
         response = await gateway.app.handle(
-            HttpRequest("POST", "/", {}, json.dumps(request).encode())
+            HttpRequest("POST", "/mcp" + CRM, {}, json.dumps(request).encode())
         )
-        assert json.loads(response.body)["error"]["code"] == code
+        assert response.status == 200
+        assert json.loads(response.body)["error"]["code"] == code, params
     message = {"role": "user", "messageId": "m", "parts": [{"kind": "data", "data": ARGS}]}
     request = {"jsonrpc": "2.0", "id": 2, "method": "message/send", "params": {"message": message}}
     response = await gateway.app.handle(HttpRequest("POST", "/", {}, json.dumps(request).encode()))
     assert json.loads(response.body)["error"]["code"] == INVALID
+    # No refused call was recorded.
+    assert gateway.construct.task_record(opened.task_id)["uses"] == []
 
 
 # ---------------------------------------------------------------------------

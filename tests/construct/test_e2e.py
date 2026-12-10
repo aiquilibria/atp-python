@@ -72,18 +72,21 @@ async def test_delegation_through_a_construct_over_mcp(router, exchange, tmp_pat
     out = await run_scenario(router, EXCHANGE, "test-key", tmp_path, over_mcp=True)
     t, construct = out.tasks, out.construct.system_id
 
-    # tools/list named exactly what the subagent's onward chain permits.
+    # tools/list on /mcp/kb named exactly the Toolbox's tool, as the Toolbox lists it.
     [tool] = out.listed
-    assert tool["name"] == "kb.search" and tool["description"] == "Search the knowledge base"
-    assert tool["inputSchema"] == KB_TOOL["inputSchema"]  # the Toolbox's own listing
-    assert tool["_meta"]["atp/cmd"] == "/kb/search"
-    assert tool["_meta"]["atp/pol"] == [[["like", ".q", "*"]], [["like", ".q", "atp*"]]]
+    assert tool == {
+        "name": "search",
+        "description": "Search the knowledge base",
+        "inputSchema": KB_TOOL["inputSchema"],
+    }
 
-    # The Construct reached the Toolbox with a signed MCP tools/call of its tool "search"
-    # (the route's command /kb stripped), signed for the command called.
+    # The Construct reached the Toolbox with a signed MCP tools/call of "search", in the
+    # MCP binding: cmd "/" (the Toolbox's endpoint), args {name, arguments}.
     [kb_call] = out.kb_requests
     assert kb_call["method"] == "tools/call" and kb_call["params"]["name"] == "search"
-    assert decode_invocation(kb_call["params"]["_meta"]["atp/invocation"]).cmd == "/kb/search"
+    invocation = decode_invocation(kb_call["params"]["_meta"]["atp/invocation"])
+    assert invocation.cmd == "/"
+    assert invocation.args == {"name": "search", "arguments": {"q": "atp delegation"}}
     assert kb_call["params"]["_meta"]["atp_metadata"]["caller_task_id"] == t["U3"]
 
     assert deps_of(exchange, construct, t["R"]) == [t["A"], t["U3"]]

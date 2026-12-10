@@ -30,8 +30,18 @@ written to the config file. The config file (default ``atp-construct.json``, or
       "proof_ttl_seconds": 7776000,
       "challenge_probability": 0.1,
       "registration": {"system_id": …, "system_uri": …, "did": …, "registered_at": …},
-      "previous_keys": [{"kind": "file", "kid": …, "path": …, "valid_until": …}]
+      "previous_keys": [{"kind": "file", "kid": …, "path": …, "valid_until": …}],
+      "lenient_hosts": ["gateway-compat.example.com"]
     }
+
+``lenient_hosts`` (optional; ``ATP_CONSTRUCT_LENIENT_HOSTS``, comma-separated, takes
+precedence) names the hostnames of a lenient address: requests arriving there (by their
+``Host`` header) are served only to tokens issued with ``lenient: true``. ``serve``
+itself accepts only post-quantum key exchange; the lenient hostname needs a TLS
+terminator in front that also accepts classical key exchange. Caveat: on the lenient
+address, a client that does not offer ML-KEM sends its token, requests, and responses
+under classical key exchange, and recorded traffic could be decrypted later by a
+quantum-capable adversary; records are unaffected (ML-DSA signatures and commits).
 
 ``key`` is ``{"kind": "kms", "kid": "kms-1", "arn": …}`` for a key in AWS KMS (extra
 ``aws``). Relative paths are resolved against the directory of the config file. The
@@ -66,6 +76,7 @@ from atp.core.keys import ML_DSA_65, Signer, SigningKey, VerifyingKey, validate_
 from atp.core.transport import X25519MLKEM768
 
 PROG = "atp-construct"
+LENIENT_HOSTS_ENV = "ATP_CONSTRUCT_LENIENT_HOSTS"
 CONFIG_VERSION = 1
 DEFAULT_CONFIG = "atp-construct.json"
 CONFIG_ENV = "ATP_CONSTRUCT_CONFIG"
@@ -105,6 +116,7 @@ class ConstructConfig:
     challenge_probability: float = DEFAULT_CHALLENGE_PROBABILITY
     registration: dict[str, Any] | None = None
     previous_keys: list[dict[str, Any]] = field(default_factory=list)
+    lenient_hosts: list[str] = field(default_factory=list)
 
     def resolve(self, value: str) -> Path:
         """A path of the config file, relative to its directory."""
@@ -130,6 +142,8 @@ class ConstructConfig:
             "registration": self.registration,
             "previous_keys": self.previous_keys,
         }
+        if self.lenient_hosts:
+            data["lenient_hosts"] = self.lenient_hosts
         return data
 
     def save(self) -> None:
@@ -167,6 +181,7 @@ class ConstructConfig:
                 ),
                 registration=data.get("registration"),
                 previous_keys=list(data.get("previous_keys") or []),
+                lenient_hosts=[str(h) for h in data.get("lenient_hosts") or []],
             )
         except (TypeError, ValueError) as e:
             raise CLIError(f"{path}: {e}") from None
@@ -358,6 +373,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         grants=args.grants,
         state_dir=args.state_dir,
         proof_ttl_seconds=args.proof_ttl_seconds,
+        lenient_hosts=list(args.lenient_host or []),
         challenge_probability=args.challenge_probability,
     )
     same = previous is not None and (previous.exchange_url, previous.name) == (
@@ -447,21 +463,23 @@ def _toml_skeleton() -> str:
     return (
         "version = 1\n\n"
         "[[capabilities]]\n"
-        'cmd = "/crm/contacts/read"\n'
+        'cmd = "/contacts"\n'
         'description = "Read CRM contacts (proxied with the credential ATP_SECRET_CRM)"\n'
         'pol = [["==", ".region", "EU"]]\n'
         "max_depth = 1\n"
         "[capabilities.proxy]\n"
         'url = "https://crm.internal.example/contacts"\n'
         'method = "GET"\n'
-        'secret = "crm"\n\n'
+        'secret = "crm"\n'
+        'name = "readContacts"\n\n'
         "[[capabilities]]\n"
-        'cmd = "/kb/search"\n'
+        'cmd = "/kb"\n'
         'description = "Search the knowledge base (an ATP-compliant Toolbox)"\n'
         "[capabilities.link]\n"
         'url = "https://kb.example.com/"\n'
         'did = "did:web:exchange.example.com:systems:kb1"\n'
         'transport = "http"\n'
+        'tool = "search"\n'
     )
 
 
@@ -631,8 +649,20 @@ def build_construct(
         secrets=EnvSecrets(),
         scheduler=LocalScheduler(),
         routes=grants.routes(),
-        settings=Settings(challenge_probability=config.challenge_probability),
+        settings=Settings(
+            challenge_probability=config.challenge_probability,
+            lenient_hosts=configured_lenient_hosts(config),
+        ),
     )
+
+
+def configured_lenient_hosts(config: ConstructConfig) -> tuple[str, ...]:
+    """The lenient address's hostnames: ``ATP_CONSTRUCT_LENIENT_HOSTS`` when set, else
+    the config's ``lenient_hosts``."""
+    env = os.environ.get(LENIENT_HOSTS_ENV)
+    if env is not None:
+        return tuple(h.strip() for h in env.split(",") if h.strip())
+    return tuple(config.lenient_hosts)
 
 
 def serve_app(construct: Construct, config: ConstructConfig) -> Any:
@@ -687,7 +717,14 @@ def cmd_serve(args: argparse.Namespace) -> int:
             "serve needs an ASGI server: pip install 'atp-python[serve]' (uvicorn), or mount "
             "atp.construct.asgi(ConstructApp(construct)) on another"
         ) from None
-    construct = build_construct(config, api_key(args))
+    grants = load_grants(config.resolve(config.grants))
+    if grants.lenient_agents() and not configured_lenient_hosts(config):
+        labels = ", ".join(a.token.label for a in grants.lenient_agents() if a.token)
+        raise CLIError(
+            f"lenient token access ({labels}) needs a lenient address: set lenient_hosts in "
+            f"the config file or {LENIENT_HOSTS_ENV}"
+        )
+    construct = build_construct(config, api_key(args), grants=grants)
     tls = bool(args.ssl_certfile)
     if not tls and args.host not in ("127.0.0.1", "localhost", "::1"):
         print(
@@ -707,9 +744,15 @@ def cmd_serve(args: argparse.Namespace) -> int:
     server_config.load()
     if server_config.ssl is not None:
         harden_server_tls(server_config.ssl)
-    routes = ", ".join(r.cmd for r in construct.routes) or "none"
+    routes = ", ".join(r.endpoint for r in construct.routes) or "none"
     scheme = "https" if tls else "http"
-    print(f"Serving {config.name} at {scheme}://{args.host}:{args.port}/ (capabilities: {routes})")
+    print(f"Serving {config.name} at {scheme}://{args.host}:{args.port}/ (MCP endpoints: {routes})")
+    if construct.settings.lenient_hosts:
+        print(
+            f"Lenient address: {', '.join(construct.settings.lenient_hosts)}. Its TLS must also "
+            "accept classical key exchange (a terminator in front): traffic there may be "
+            "readable in future by anyone who recorded it; the records stay post-quantum signed."
+        )
     server = uvicorn.Server(server_config)
     server.run()
     return 0 if getattr(server, "started", True) else 1
@@ -964,6 +1007,12 @@ def parser() -> argparse.ArgumentParser:
         default=DEFAULT_CHALLENGE_PROBABILITY,
         metavar="P",
         help="chance of challenging the agent's Task at close (default: 0.1)",
+    )
+    init.add_argument(
+        "--lenient-host",
+        action="append",
+        metavar="HOST",
+        help="hostname of a lenient address, served only to lenient tokens (repeatable)",
     )
     init.add_argument("--force", action="store_true", help="rewrite an existing config file")
     init.set_defaults(func=cmd_init)

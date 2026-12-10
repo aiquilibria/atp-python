@@ -1,39 +1,72 @@
 """
-The Construct runtime — spec v0.3 §4.3, §5.6, §7.6, §8.5, §9.5
+The Construct runtime — spec v0.3 §4.3, §5.6, §7.5, §7.6, §8.5, §9.5
 
-A Construct acts for its operator. It opens a Task ``R``, grants capabilities to
-the agent it invokes by signing delegations, serves those capabilities to the
-holders of a valid chain while ``R`` is open, records each use as a Task, and
-closes ``R`` when the agent returns:
+A Construct acts for its principal, the party that invokes it. It opens a Task ``R``,
+gives the agent it invokes access to its attached servers, serves those servers to the
+agent (and to the holders of a valid chain) while ``R`` is open, records each use as a
+Task, and closes ``R`` when the agent returns:
 
 ========  ========================================================================
-Open      start ``R``, sign one delegation per grant (``root_task_id`` and
+Open      start ``R``; for an ATP agent (identified by its DID), sign one UCAN
+          delegation per server the agent may use (``root_task_id`` and
           ``issuer_task_id`` ``R``, optional ``max_depth``, ``exp`` no later than
-          the deadline), invoke the agent with ``caller_task_id: R`` and the
-          delegations (``open_task``, ``run_task``)
-Serve     verify the signed request and its chain (§7.5, §9.4), check that ``R``
-          is open and unexpired and that the root delegation is a grant of ``R``,
-          claim the chain head with a conditional write, forward (proxy or link,
-          §4.3), record the use ``U_k`` with dependencies ``[R, U_(k-1)]``, store
-          its Proof, commit it, and only then return the response with
-          ``responder_task_id: U_k`` (``serve``)
-Close     on the agent's result: verify its outcome against the committed sketch
-          (§8.2), run the omission check (§9.5), draw the challenge coin, and
-          commit ``R`` last with dependencies ``[A, U_last]`` (``close_task``)
+          the deadline); for an agent that is not ATP-compliant and has token
+          access, issue one bearer token instead (below); invoke the agent with
+          ``caller_task_id: R`` (``open_task``, ``run_task``)
+Serve     verify the signed request and its chain (§7.5, §9.4) or the token,
+          check that ``R`` is open and unexpired and that the chain or token is
+          ``R``'s, claim the chain head with a conditional write, forward (proxy
+          or link, §4.3), record the use ``U_k`` with dependencies
+          ``[R, U_(k-1)]``, store its Proof, commit it, and only then return the
+          response with ``responder_task_id: U_k`` (``serve``, ``serve_token``)
+Close     on the agent's result: for an ATP agent, verify its outcome against the
+          committed sketch (§8.2), run the omission check (§9.5), and draw the
+          challenge coin; commit ``R`` last with dependencies ``[A, U_last]``
+          (``[U_last]`` for an agent with token access, whose answer ``R``'s
+          outcome records as received) (``close_task``)
 ========  ========================================================================
 
-``R``'s record in the key-value store holds its state, deadline, grants, the use
-chain and its head. Every change to it is a conditional write, so concurrent calls
-are serialized (the atomic chain head of §8.5) and no use is served once ``R`` is
-closed. A commit the Exchange does not accept is retried for ``hold_seconds``;
-then the response is released with ``atp_metadata.commit_pending: true`` and the
-commit is retried in the background until the Exchange accepts it.
+**Servers.** Each ``Route`` is one attached server at one command (``/crm``), served
+at the MCP endpoint ``/mcp<cmd>`` under the exact tool names of its backend
+(``atp.construct.forward``). A UCAN delegation's ``cmd`` names a server or, with ``/``,
+every server; narrowing to tools or arguments is done with policies on the MCP
+binding's ``args`` (``[["==", ".name", "getContact"]]``).
+
+**Token access** (§7.5). An agent that is registered at an Exchange signs; it is never
+issued a token. For an agent that is not ATP-compliant, the principal may choose token
+access (``AgentTarget(token=TokenAccess(label, lenient))``): ``open_task`` issues an
+opaque bearer token of 256 random bits, stored only as its hash (``TokenStore``), bound
+to ``R``, carrying the permitted ``[{cmd, pol}]`` (the shape of the UCAN delegations
+it replaces), expiring at ``R``'s deadline and invalid as soon as ``R`` closes. The agent
+presents it as ``Authorization: Bearer <token>`` on the MCP endpoints. Each call is
+checked (cmd, every policy, ``R`` open, expiry) and recorded, committed, and chained as
+a use exactly as a signed call, except that it carries no signed invocation: the use's
+input records the agent's label and the permitted ``cmd``/``pol``, never the token. The
+§9.4 chain checks and the §9.5 omission check do not apply (there is no caller Task).
+
+**Lenient address** (§7.5). A Construct may be reached on a second hostname that also
+accepts classical key exchange (``Settings.lenient_hosts``). There it serves only token
+callers whose token was issued with ``lenient=True``, and refuses every signed request
+and every other token. Post-quantum caveat: on the lenient address, a client that does
+not offer ML-KEM sends its token, requests, and responses under classical key exchange;
+recorded traffic could be decrypted later by a quantum-capable adversary. The principal
+accepts this per invocation. Records are unaffected: signatures and commits remain
+ML-DSA, and the strict address is unchanged.
+
+``R``'s record in the key-value store holds its state, deadline, the CIDs of its UCAN
+delegations (or its token's hash), the use chain and its head. Every change to it is a
+conditional write, so concurrent calls are serialized (the atomic chain head of §8.5)
+and no use is served once ``R`` is closed. A commit the Exchange does not accept is
+retried for ``hold_seconds``; then the response is released with
+``atp_metadata.commit_pending: true`` and the commit is retried in the background until
+the Exchange accepts it.
 
 The Construct's Tasks use the methods of §5.4: ``R``'s invocation has
-``trigger.source: "construct"`` and carries the delegations and the request to the
-agent as content parts; each use has ``trigger.source: "agent"`` and carries the
-signed request, the delegations of its chain, and the request as received; its
-outcome records the response returned to the caller (§5.6).
+``trigger.source: "construct"`` and carries the UCAN delegations (or the token's label
+and permitted ``cmd``/``pol``) and the request to the agent as content parts; each use
+has ``trigger.source: "agent"`` and carries the signed request, the delegations of its
+chain, and the request as received; its outcome records the response returned to the
+caller (§5.6).
 """
 
 import asyncio
@@ -46,6 +79,7 @@ from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -56,9 +90,7 @@ from atp.construct.forward import (
     HttpProxy,
     Link,
     McpProxy,
-    command_path,
-    join_command,
-    sub_path,
+    last_segment,
 )
 from atp.construct.openapi import OpenApiProxy
 from atp.construct.ports import (
@@ -68,7 +100,7 @@ from atp.construct.ports import (
     Scheduler,
     SecretStore,
 )
-from atp.construct.stores import PROOF_PREFIX, KVReplayCache, ObjectProofStore
+from atp.construct.stores import PROOF_PREFIX, KVReplayCache, ObjectProofStore, TokenStore
 from atp.core.client import ATPClient
 from atp.core.dagcbor import DagCborError
 from atp.core.exceptions import ATPChallengeError, ATPCommitError, ATPError, ATPNotFoundError
@@ -97,6 +129,7 @@ from atp.core.parts import (
     invocation_part,
     validate_parts,
 )
+from atp.core.policy import PolicyError, evaluate, evaluate_name, validate_policy
 from atp.core.proof import (
     build_outcome,
     build_proof,
@@ -111,6 +144,7 @@ from atp.core.signed_requests import (
     RequestVerifier,
     SignedEnvelopes,
     delegate,
+    mcp_args,
     verify_chain,
 )
 from atp.core.transport import transport_security_error
@@ -137,8 +171,12 @@ EVENT = "atp_construct"  # the member naming a scheduled event's kind
 # JSON-RPC codes for refused served calls (§7.5, §12.2): -32006 for checks 1-5 and the
 # resolution codes come from the signed request checks; a call whose chain, command,
 # policy, depth, or Task state does not permit it is refused with -32007.
+# A token call is refused with -32007 too: HTTP 401 for an unknown, expired, or
+# invalidated token, 403 for a call outside its permitted cmd/pol or a call the lenient
+# address refuses. An MCP call of a tool the server does not have is -32602.
 DENIED = DELEGATED_CALL_REFUSED
 BUSY = -32603
+INVALID_PARAMS = -32602
 
 
 # ---------------------------------------------------------------------------
@@ -149,9 +187,12 @@ BUSY = -32603
 @dataclass(frozen=True)
 class Grant:
     """
-    A capability the Construct grants the agent (§7.6): ``cmd`` under ``pol`` (the
-    operator's constraints on ``args``), optionally ``max_depth`` and an ``exp``
-    earlier than the deadline.
+    Access the Construct gives the agent to one command (§7.6): ``cmd`` names an
+    attached server (``/crm``) or every server (``/``), under ``pol`` (the principal's
+    constraints on ``args``; for the MCP binding, on ``.name`` and ``.arguments``),
+    optionally ``max_depth`` and an ``exp`` earlier than the deadline. For an ATP agent
+    it becomes one UCAN delegation; for an agent with token access, one permitted
+    ``{cmd, pol}`` of its token.
     """
 
     cmd: str
@@ -161,24 +202,61 @@ class Grant:
 
 
 @dataclass(frozen=True)
-class AgentTarget:
+class TokenAccess:
     """
-    The agent the Construct invokes: its DID (the ``aud`` of the delegations), the
-    URL that takes its requests, and the transport, ``"http"`` (a JSON body with the
-    request context of §7.2, delegations in ``ATP-Proofs``) or ``"a2a"``
-    (``message/send``, request context and delegations in the message ``metadata``).
+    Token access for an agent that is not ATP-compliant: the principal's ``label``
+    for the agent (recorded with each use), and whether the token is also valid on the
+    lenient address (``lenient``; see the module docstring for the caveat).
     """
 
-    did: str
-    url: str
+    label: str
+    lenient: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.label, str) or not self.label.strip():
+            raise ValueError("token access names the agent with a label")
+        if not isinstance(self.lenient, bool):
+            raise ValueError("token access: lenient is true or false")
+
+
+@dataclass(frozen=True)
+class AgentTarget:
+    """
+    The agent the Construct invokes: either an ATP agent, by its DID ``did`` (the
+    ``aud`` of the UCAN delegations; it signs its calls), or an agent that is not
+    ATP-compliant, with ``token`` access (never both: a registered agent MUST sign);
+    the URL that takes its requests (needed to invoke it, ``invoke_agent``); and the
+    transport, ``"http"`` (a JSON body with the request context of §7.2, delegations
+    in ``ATP-Proofs``) or ``"a2a"`` (``message/send``, request context and delegations
+    in the message ``metadata``).
+
+    An agent with token access receives, beside the request, ``mcp_servers``: one
+    ``{"type": "url", "name", "url", "authorization_token"}`` per server it may use
+    (the lenient address's endpoints for a lenient token), in the JSON body (HTTP) or
+    the message ``metadata`` (A2A).
+    """
+
+    did: str | None = None
+    url: str | None = None
     transport: str = "http"
+    token: TokenAccess | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.token, dict):
+            object.__setattr__(self, "token", TokenAccess(**self.token))
+        if self.did is not None and self.token is not None:
+            raise ValueError(
+                "an agent identified by its DID signs its calls; it is never issued a token"
+            )
+        if self.did is None and self.token is None:
+            raise ValueError("an agent is identified by its DID, or given token access")
 
 
 @dataclass(frozen=True)
 class Route:
     """
-    A served capability: calls within ``cmd`` are forwarded by ``forward``;
-    ``description`` is shown to holders that list their capabilities (MCP
+    An attached server at the command ``cmd``, forwarded by ``forward``.
+    ``description`` describes a single-tool server's tool in listings (MCP
     ``tools/list``) when the backend gives none.
     """
 
@@ -186,15 +264,25 @@ class Route:
     forward: Forwarder
     description: str | None = None
 
-    def serves(self, cmd: str) -> bool:
+    @property
+    def single_tool(self) -> str | None:
         """
-        Whether the route serves ``cmd``: ``cmd`` is within the route's command and,
-        for a whole-server route, the path below it names a tool.
+        The tool of a single-tool server (``None`` for a whole server): the
+        forwarder's ``single_tool``, else the last segment of the command.
         """
-        if not command_covers(self.cmd, cmd):
-            return False
-        serves = getattr(self.forward, "serves", None)
-        return serves is None or bool(serves(sub_path(self.cmd, cmd)))
+        single = getattr(self.forward, "single_tool", None)
+        if single is None:
+            return last_segment(self.cmd)
+        name: str | None = single(self.cmd)
+        return name
+
+    @property
+    def endpoint(self) -> str:
+        """The path of the server's MCP endpoint: ``/mcp`` and the command."""
+        return MCP_PATH + self.cmd
+
+
+MCP_PATH = "/mcp"
 
 
 def routes_from_config(entries: Iterable[dict[str, Any]]) -> list[Route]:
@@ -203,17 +291,17 @@ def routes_from_config(entries: Iterable[dict[str, Any]]) -> list[Route]:
     ``"description"``) with one of:
 
     ==========================================  ==========================================
-    ``"proxy": {"url", "method", "secret"}``    ``HttpProxy``: every call within ``cmd`` is
-                                                one request to ``url``
+    ``"proxy": {"url", "method", "secret",      ``HttpProxy``: a single-tool server, one
+    "name"}``                                   request to ``url`` per call; its tool is
+                                                ``name`` (default: the last segment of
+                                                ``cmd``)
     ``"proxy": {"openapi", "url", "secret"}``   ``OpenApiProxy``: the HTTP API the OpenAPI
                                                 3.x document ``openapi`` (a URL or file
-                                                path) describes; each operation a tool at
-                                                ``<cmd>/<command_path(operationId)>``;
-                                                ``url`` (the base URL) is optional
+                                                path) describes; one tool per operation,
+                                                named by its ``operationId``; ``url``
+                                                (the base URL) is optional
     ``"mcp": {"url", "tool", "secret"}``        ``McpProxy`` of one tool
-    ``"mcp": {"url", "secret"}``                ``McpProxy`` of the whole MCP server: each
-                                                upstream tool at
-                                                ``<cmd>/<command_path(name)>``
+    ``"mcp": {"url", "secret"}``                ``McpProxy`` of the whole MCP server
     ``"link": {"url", "did", "transport",       ``Link`` to an ATP-compliant Toolbox or
     "tool"}``                                   Agent; ``transport`` ``http``, ``mcp``, or
                                                 ``a2a``; over ``mcp`` without ``tool``, the
@@ -221,10 +309,9 @@ def routes_from_config(entries: Iterable[dict[str, Any]]) -> list[Route]:
     ==========================================  ==========================================
 
     Every route takes ``timeout`` (seconds). However the backend is reached, the agent
-    sees one interface, the Construct's MCP endpoint: ``tools/list`` lists the
-    backend's own tools (name, description, ``inputSchema``) that its delegation
-    chains cover — a delegation of ``cmd`` covers a whole server, a narrower one some
-    of its tools — and every ``tools/call`` is a signed call, recorded as a use.
+    sees one interface: the server's MCP endpoint ``/mcp<cmd>``, whose ``tools/list``
+    lists the backend's own tools (exact name, description, ``inputSchema``) that its
+    access permits, and every ``tools/call`` of which is recorded as a use.
     """
     routes = []
     for entry in entries:
@@ -237,6 +324,16 @@ def routes_from_config(entries: Iterable[dict[str, Any]]) -> list[Route]:
         forwarder: Forwarder = kind(**spec)
         routes.append(Route(validate_command(entry["cmd"]), forwarder, entry.get("description")))
     return routes
+
+
+def normalize_host(host: str | None) -> str:
+    """A hostname as compared with ``Settings.lenient_hosts``: lowercase, no port or dot."""
+    if not host:
+        return ""
+    host = host.strip().lower()
+    if host.startswith("["):  # an IPv6 literal
+        return host.split("]")[0] + "]"
+    return host.rsplit(":", 1)[0].rstrip(".") if ":" in host else host.rstrip(".")
 
 
 @dataclass
@@ -255,9 +352,13 @@ class Settings:
             a Task still uncommitted counts as omitting the use (§9.5).
         classification: The classification of the Construct's Tasks (default:
             ``unclassified``; classifying delegated work is on the roadmap, §16).
-        listing_ttl_seconds: How long the tools a whole-server route's backend lists
-            (and an OpenAPI document) are kept before they are fetched again; a
-            listing that fails is not kept.
+        listing_ttl_seconds: How long the tools a server's backend lists (and an
+            OpenAPI document) are kept before they are fetched again; a listing that
+            fails is not kept.
+        lenient_hosts: The hostnames of the Construct's lenient address (environment
+            ``ATP_CONSTRUCT_LENIENT_HOSTS``, comma-separated); empty: none. A request
+            that arrives on one of them is served only to a token issued with
+            ``lenient=True``; issuing such a token needs at least one.
     """
 
     challenge_probability: float = 0.0
@@ -268,6 +369,17 @@ class Settings:
     omission_recheck_seconds: float = 30.0
     classification: Capability | None = None
     listing_ttl_seconds: float = 300.0
+    lenient_hosts: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        hosts = self.lenient_hosts
+        if isinstance(hosts, str):
+            hosts = tuple(h for h in hosts.split(","))
+        self.lenient_hosts = tuple(h for h in (normalize_host(h) for h in hosts) if h)
+
+    def is_lenient(self, host: str | None) -> bool:
+        """Whether a request that arrived on ``host`` arrived on the lenient address."""
+        return bool(self.lenient_hosts) and normalize_host(host) in self.lenient_hosts
 
 
 class ServeError(ATPError):
@@ -278,7 +390,7 @@ class ServeError(ATPError):
 
 
 class ServeDeniedError(ServeError):
-    """No open, unexpired Task issued this chain, or the command is not served."""
+    """No open, unexpired Task issued this chain or token, or the call is not permitted."""
 
 
 class ServeBusyError(ServeError):
@@ -288,9 +400,57 @@ class ServeBusyError(ServeError):
     http_status = 503
 
 
+class UnknownToolError(ServeError):
+    """The server has no tool by the name called (MCP: invalid params)."""
+
+    code = INVALID_PARAMS
+
+
+class TokenInvalidError(ServeError):
+    """
+    An unknown or expired token, or one whose Task ``R`` is closed or past its
+    deadline (§7.5, token access): HTTP 401.
+    """
+
+    http_status = 401
+
+
+class LenientAddressError(ServeError):
+    """
+    A request the lenient address refuses: a signed request, or a token not issued
+    with ``lenient=True`` (§7.5, strict and lenient addresses): HTTP 403.
+    """
+
+
+@dataclass(frozen=True)
+class IssuedToken:
+    """
+    A token issued to an agent with token access, returned once by ``open_task``
+    (``OpenedTask.access``) and never stored: the ``token``, the agent's ``label``,
+    ``lenient``, its expiry (``expires_at``, seconds; ``R``'s deadline), and the MCP
+    endpoint of each server it may use, by command, on the strict address
+    (``endpoints``) and, for a lenient token, on the lenient address
+    (``lenient_endpoints``).
+    """
+
+    token: str
+    label: str
+    lenient: bool
+    expires_at: int
+    endpoints: dict[str, str]
+    lenient_endpoints: dict[str, str] = field(default_factory=dict)
+
+    def to_json(self) -> dict[str, Any]:
+        return asdict(self)
+
+
 @dataclass
 class OpenedTask:
-    """An opened Task ``R`` and the request that invokes the agent."""
+    """
+    An opened Task ``R`` and the request that invokes the agent: the UCAN delegations
+    signed for an ATP agent, or ``access``, the token issued to an agent with token
+    access.
+    """
 
     task_id: str
     agent: AgentTarget
@@ -298,6 +458,7 @@ class OpenedTask:
     body: bytes
     headers: dict[str, str]
     deadline: datetime
+    access: IssuedToken | None = None
 
 
 @dataclass
@@ -312,21 +473,6 @@ class ServedUse:
     @property
     def commit_pending(self) -> bool:
         return bool(self.context.get("commit_pending"))
-
-
-@dataclass(frozen=True)
-class PermittedCapability:
-    """
-    A capability a holder's chain permits: the command, the route that serves it,
-    and the policies of the chain's delegations, root first (conjunctive, §7.6); for
-    a tool its backend lists, the tool's ``description`` and ``input_schema``.
-    """
-
-    cmd: str
-    route: Route
-    pol: list[list[Any]]
-    description: str | None = None
-    input_schema: dict[str, Any] | None = None
 
 
 @dataclass
@@ -374,6 +520,26 @@ def _forward_args(args: dict[str, Any] | None, body: bytes | None) -> dict[str, 
     return parsed if isinstance(parsed, dict) else {}
 
 
+_TOOL_MEMBERS = ("title", "description", "outputSchema", "annotations")
+
+
+def _tool(tool: Any) -> dict[str, Any] | None:
+    """
+    An MCP ``Tool`` as listed: the backend's exact ``name`` and its ``title``,
+    ``description``, ``inputSchema`` (default ``{"type": "object"}``), ``outputSchema``,
+    and ``annotations``; ``None`` for an entry without a name.
+    """
+    if not isinstance(tool, dict) or not isinstance(tool.get("name"), str) or not tool["name"]:
+        return None
+    listed: dict[str, Any] = {"name": tool["name"]}
+    for member in _TOOL_MEMBERS:
+        if member in tool and tool[member] is not None:
+            listed[member] = tool[member]
+    schema = tool.get("inputSchema")
+    listed["inputSchema"] = schema if isinstance(schema, dict) else {"type": "object"}
+    return listed
+
+
 def _same_system(a: str | None, b: str | None) -> bool:
     if not a or not b:
         return False
@@ -413,11 +579,11 @@ class Construct:
         kv: Key-value store with conditional writes.
         objects: Object store with retention, for Proofs (their content; whether a
             Proof exists and when it expires is recorded in ``kv``).
-        secrets: Credentials for proxied services.
+        secrets: Credentials the Construct holds for its principal's proxied services.
         scheduler: Optional; without one, pending commits are retried by a task on
             the running event loop and an overdue ``R`` is refused at use but not
             closed until ``close_task`` or ``handle_event`` is called.
-        routes: The capabilities the Construct serves.
+        routes: The attached servers, one command each.
         settings: See ``Settings``.
         recognized_exchanges: Further Exchanges whose systems may call.
         clock: Wall clock in seconds (for tests).
@@ -453,6 +619,8 @@ class Construct:
         self.resolver = ExchangeResolver(client, recognized_exchanges=recognized_exchanges)
         self.proofs = ObjectProofStore(objects, kv, prefix=proof_prefix, clock=clock)
         self.replay_cache = KVReplayCache(kv)
+        self.tokens = TokenStore(kv, clock=clock)
+        self.url: str | None = None
         self._clock = clock
         self._rng = rng or random.SystemRandom()
         self._verifier: RequestVerifier | None = None
@@ -467,10 +635,15 @@ class Construct:
     async def start(
         self, name: str, url: str | None = None, capabilities: list[dict] | None = None
     ) -> SystemRegistration:
-        """Register (idempotently) as a ``construct`` whose key is ``signer``."""
-        return await self.client.register_system(
+        """
+        Register (idempotently) as a ``construct`` whose key is ``signer``. ``url``
+        (else the registered ``url``) is the base of the MCP endpoints a token names.
+        """
+        registration = await self.client.register_system(
             name, system_type="construct", url=url, capabilities=capabilities, keys=[self.signer]
         )
+        self.url = url or registration.url
+        return registration
 
     def _registered(self, value: str | None) -> str:
         if value is None:
@@ -556,7 +729,7 @@ class Construct:
         raise ServeBusyError(f"the record of Task {task_id} stayed contended")
 
     def withdraw_grant(self, task_id: str, delegation: Delegation | str) -> None:
-        """Stop serving chains rooted in a grant of ``R`` (§7.6)."""
+        """Stop serving chains rooted in one of ``R``'s UCAN delegations (§7.6)."""
         cid = delegation if isinstance(delegation, str) else str(delegation.cid)
 
         def change(record: dict[str, Any]) -> dict[str, Any]:
@@ -565,6 +738,68 @@ class Construct:
         self._update_task(task_id, change)
 
     # -- open ------------------------------------------------------------
+
+    def endpoint_urls(self, cmds: Iterable[str], *, lenient: bool = False) -> dict[str, str]:
+        """
+        The MCP endpoint of each attached server within ``cmds``, by command: the
+        Construct's ``url`` and ``/mcp<cmd>`` (on the first of ``lenient_hosts`` with
+        ``lenient``; a bare path when the Construct has no ``url``).
+        """
+        scopes = list(cmds)
+        base = (self.url or "").rstrip("/")
+        if lenient and base:
+            parts = urlsplit(base)
+            port = f":{parts.port}" if parts.port else ""
+            base = urlunsplit(parts._replace(netloc=self.settings.lenient_hosts[0] + port))
+        return {
+            r.cmd: base + r.endpoint
+            for r in self.routes
+            if any(command_covers(scope, r.cmd) for scope in scopes)
+        }
+
+    def _issue_token(
+        self, task_id: str, access: TokenAccess, grants: list[Grant], exp: int
+    ) -> tuple[IssuedToken, str, list[dict[str, Any]]]:
+        """Issue ``R``'s token; returns it, its hash, and its permitted ``[{cmd, pol}]``."""
+        if access.lenient and not self.settings.lenient_hosts:
+            raise ValueError("a lenient token needs a lenient address (Settings.lenient_hosts)")
+        permitted: list[dict[str, Any]] = []
+        for g in grants:
+            validate_command(g.cmd)
+            validate_policy(list(g.pol))
+            entry: dict[str, Any] = {"cmd": g.cmd, "pol": list(g.pol)}
+            if g.exp is not None and g.exp < exp:
+                entry["exp"] = g.exp
+            permitted.append(entry)
+        token, digest = self.tokens.issue(
+            task_id=task_id,
+            permitted=permitted,
+            label=access.label,
+            lenient=access.lenient,
+            expires_at=exp,
+        )
+        cmds = [g.cmd for g in grants]
+        issued = IssuedToken(
+            token,
+            access.label,
+            access.lenient,
+            exp,
+            self.endpoint_urls(cmds),
+            self.endpoint_urls(cmds, lenient=True) if access.lenient else {},
+        )
+        return issued, digest, permitted
+
+    @staticmethod
+    def _mcp_servers(issued: IssuedToken, *, with_token: bool) -> list[dict[str, Any]]:
+        """The servers an agent with token access is told of (the token left out to record)."""
+        endpoints = issued.lenient_endpoints if issued.lenient else issued.endpoints
+        servers = []
+        for cmd, url in endpoints.items():
+            server = {"type": "url", "name": cmd.strip("/").replace("/", "-") or "root", "url": url}
+            if with_token:
+                server["authorization_token"] = issued.token
+            servers.append(server)
+        return servers
 
     async def open_task(
         self,
@@ -575,36 +810,63 @@ class Construct:
         deadline: datetime,
     ) -> OpenedTask:
         """
-        Open ``R``: sign the delegations, record ``R``'s invocation, and build the
-        request to the agent (§8.5 step 1). Send it with ``invoke_agent``.
+        Open ``R`` and build the request to the agent (§8.5 step 1): for an ATP agent,
+        sign one UCAN delegation per ``Grant``; for an agent with token access, issue
+        its token (``OpenedTask.access``, returned only here). Record ``R``'s
+        invocation, and send the request with ``invoke_agent``.
+
+        Raises:
+            ValueError: a lenient token without a lenient address configured.
         """
         task_id = new_task_id()
         exp = int(deadline.timestamp())
-        delegations = [
-            delegate(
-                self.signer,
-                iss=self.did,
-                aud=agent.did,
-                cmd=g.cmd,
-                pol=list(g.pol),
-                exp=min(g.exp, exp) if g.exp is not None else exp,
-                root_task_id=task_id,
-                max_depth=g.max_depth,
-            )
-            for g in grants
-        ]
+        grants = list(grants)
+        issued: IssuedToken | None = None
+        digest: str | None = None
+        permitted: list[dict[str, Any]] = []
+        delegations: list[Delegation] = []
+        if agent.token is not None:
+            issued, digest, permitted = self._issue_token(task_id, agent.token, grants, exp)
+        else:
+            assert agent.did is not None
+            delegations = [
+                delegate(
+                    self.signer,
+                    iss=self.did,
+                    aud=agent.did,
+                    cmd=g.cmd,
+                    pol=list(g.pol),
+                    exp=min(g.exp, exp) if g.exp is not None else exp,
+                    root_task_id=task_id,
+                    max_depth=g.max_depth,
+                )
+                for g in grants
+            ]
         context = build_request_context(task_id, requester_system_uri=self.system_uri)
         proofs = [d.to_base64url() for d in delegations]
-        # The delegations travel as ucan/delegation parts of the request, and also in
-        # the proofs binding of the transport (§7.5, "Delegations without an invocation").
-        granted = [delegation_part(d) for d in delegations]
+        # The UCAN delegations travel as ucan/delegation parts of the request, and also
+        # in the proofs binding of the transport (§7.5, "Delegations without an
+        # invocation"). A token travels only in the request sent; R records the request
+        # without it.
+        signed_parts = [delegation_part(d) for d in delegations]
         headers = {"content-type": "application/json"}
+        url = agent.url or "about:blank"  # no URL: the principal delivers the request
         if agent.transport == "a2a":
             message = self._a2a_message(request)
-            message["parts"] = [*message["parts"], *({"kind": "data", "data": g} for g in granted)]
+            message["parts"] = [
+                *message["parts"],
+                *({"kind": "data", "data": g} for g in signed_parts),
+            ]
             message["metadata"] = {**message.get("metadata", {}), **context}
             if proofs:
                 message["metadata"][META_PROOFS_KEY] = proofs
+            recorded_message = message
+            if issued is not None:
+                recorded_message = json.loads(json.dumps(message))
+                recorded_message["metadata"]["mcp_servers"] = self._mcp_servers(
+                    issued, with_token=False
+                )
+                message["metadata"]["mcp_servers"] = self._mcp_servers(issued, with_token=True)
             payload: dict[str, Any] = {
                 "jsonrpc": "2.0",
                 "id": task_id,
@@ -612,26 +874,34 @@ class Construct:
                 "params": {"message": message},
             }
             body = json.dumps(payload).encode()
-            request_part = a2a_message_part(message)
+            request_part = a2a_message_part(recorded_message)
         elif agent.transport == "http":
             payload = {**request} if isinstance(request, dict) else {"query": request}
-            if granted:
-                payload["parts"] = [*payload.get("parts", []), *granted]
+            if signed_parts:
+                payload["parts"] = [*payload.get("parts", []), *signed_parts]
             payload.update(context)
+            recorded_body = None
+            if issued is not None:
+                recorded = {**payload, "mcp_servers": self._mcp_servers(issued, with_token=False)}
+                recorded_body = json.dumps(recorded).encode()
+                payload["mcp_servers"] = self._mcp_servers(issued, with_token=True)
             body = json.dumps(payload).encode()
             if proofs:
                 headers[HTTP_PROOFS_HEADER] = ",".join(proofs)
             request_part = http_request_part(
-                "POST", agent.url, {"content-type": "application/json"}, body
+                "POST", url, {"content-type": "application/json"}, recorded_body or body
             )
         else:
             raise ValueError(f"unknown agent transport {agent.transport!r}")
-        parts = [*granted, request_part]
+        parts = [*signed_parts, request_part]
         validate_parts(parts)
+        invocation_input: dict[str, Any] = {"parts": parts}
+        if issued is not None:
+            invocation_input = {"label": issued.label, "permitted": permitted, "parts": parts}
         invocation = {
             "method": "query",
             "trigger": {"source": "construct"},
-            "input": {"parts": parts},
+            "input": invocation_input,
         }
         record = {
             "task_id": task_id,
@@ -640,6 +910,7 @@ class Construct:
             "deadline": deadline.timestamp(),
             "agent": asdict(agent),
             "grants": [str(d.cid) for d in delegations],
+            "token": digest,
             "invocation": invocation,
             "uses": [],
             "head": None,
@@ -649,7 +920,7 @@ class Construct:
             self.scheduler.schedule(
                 f"deadline-{task_id}", deadline, {EVENT: "deadline", "task_id": task_id}
             )
-        return OpenedTask(task_id, agent, delegations, body, headers, deadline)
+        return OpenedTask(task_id, agent, delegations, body, headers, deadline, issued)
 
     @staticmethod
     def _a2a_message(request: Any) -> dict[str, Any]:
@@ -666,6 +937,8 @@ class Construct:
 
     async def invoke_agent(self, opened: OpenedTask) -> Any:
         """Send the request to the agent and return its JSON response."""
+        if not opened.agent.url:
+            raise ValueError("the agent has no url to invoke")
         timeout = max(1.0, opened.deadline.timestamp() - self._clock())
         async with self.http(opened.agent.url, timeout) as http:
             response = await http.post(
@@ -697,32 +970,61 @@ class Construct:
     # -- serve -----------------------------------------------------------
 
     def route_for(self, cmd: str) -> Route | None:
-        """The served capability whose command covers ``cmd`` most narrowly."""
-        matches = [r for r in self.routes if command_covers(r.cmd, cmd)]
-        return max(matches, key=lambda r: len(r.cmd)) if matches else None
+        """The attached server whose command is ``cmd``."""
+        return next((r for r in self.routes if r.cmd == cmd), None)
 
-    def _claim(self, task_id: str, use: dict[str, Any], root: Delegation) -> str | None:
+    def _claim(
+        self,
+        task_id: str,
+        use: dict[str, Any],
+        *,
+        root: Delegation | None = None,
+        token: str | None = None,
+    ) -> str | None:
         """
         Claim the chain head of ``R`` for a use (§8.5): one conditional write that
-        checks ``R`` is open, unexpired, and issued the chain's root delegation, and
-        appends the use. Returns the previous head.
+        checks ``R`` is open, unexpired, and issued the chain's root delegation (or the
+        token with hash ``token``), and appends the use. Returns the previous head.
         """
         now = self._clock()
-        cid = str(root.cid)
+        refused: type[ServeError] = TokenInvalidError if token is not None else ServeDeniedError
 
         def change(record: dict[str, Any]) -> dict[str, Any]:
             if record["state"] != OPEN:
-                raise ServeDeniedError(f"Task {task_id} is closed")
+                raise refused(f"Task {task_id} is closed")
             if now >= record["deadline"]:
-                raise ServeDeniedError(f"Task {task_id} is past its deadline")
-            if cid not in record["grants"]:
-                raise ServeDeniedError("the chain is not rooted in a grant of this Task")
+                raise refused(f"Task {task_id} is past its deadline")
+            if root is not None and str(root.cid) not in record["grants"]:
+                raise ServeDeniedError("the chain is not rooted in a UCAN delegation of this Task")
+            if token is not None and record.get("token") != token:
+                raise TokenInvalidError("the token was not issued for this Task")
             claimed = {**use, "prev": record["head"]}
             return {**record, "head": use["task_id"], "uses": [*record["uses"], claimed]}
 
         before, _ = self._update_task(task_id, change)
         previous: str | None = before["head"]
         return previous
+
+    @staticmethod
+    def _tool_call(route: Route, args: dict[str, Any], *, mcp: bool) -> tuple[str, dict[str, Any]]:
+        """
+        The tool called and its arguments. An MCP call (``args`` the MCP binding's
+        ``{"name", "arguments"}``) names a tool of the server: the single tool of a
+        single-tool server. Over HTTP or A2A, a single-tool server's ``args`` are the
+        tool's arguments, and a whole server's are ``{"name", "arguments"}``.
+        """
+        single = route.single_tool
+        if mcp or single is None:
+            name, arguments = args.get("name"), args.get("arguments", {})
+            if not isinstance(name, str) or not name or not isinstance(arguments, dict):
+                raise UnknownToolError(
+                    f"a call of the server {route.cmd} names a tool: "
+                    '{"name": …, "arguments": {…}}'
+                )
+            if single is not None and name != single:
+                raise UnknownToolError(f"the server {route.cmd} has no tool {name!r}")
+            return name, arguments
+        return single, args
 
     async def serve(
         self,
@@ -732,31 +1034,39 @@ class Construct:
         args: dict[str, Any] | None = None,
         body: bytes | None = None,
         content_type: str | None = None,
+        route: Route | None = None,
     ) -> ServedUse:
         """
-        Serve a call that exercises a delegated capability (§8.5 steps 3–4).
+        Serve a signed call under a UCAN delegation chain (§8.5 steps 3–4).
 
         Args:
             signed: The signed request and its delegations, as the transport carried them.
             received: The request as received, as a content part (§5.6).
             args: The request parameters the invocation's ``args`` must equal, or
             body: the transport body its ``args`` binds by digest.
+            route: The server whose MCP endpoint was called: ``args`` are then the MCP
+                binding's ``{"name", "arguments"}`` and the invocation's ``cmd`` must
+                be the server's command (§7.5, MCP binding). ``None`` for the HTTP and
+                A2A bindings, whose invocation's ``cmd`` names the server.
 
         Raises:
             SignedRequestError: a check of §7.5 or §9.4 failed.
             ServeError: ``R`` is unknown, closed, or past its deadline; the chain is
-                not rooted in a grant of ``R``; or the command is not served.
+                not rooted in a UCAN delegation of ``R``; the command names no server;
+                or the server has no such tool.
         """
-        verified = await self.verifier.verify(signed, args=args, body=body)
+        verified = await self.verifier.verify(
+            signed, args=args, body=body, cmd=route.cmd if route is not None else None
+        )
         invocation, chain = verified.invocation, verified.chain
         if not chain:
-            raise ServeDeniedError("a delegated capability needs a delegation chain (§9.4)")
+            raise ServeDeniedError("a call to a Construct's server needs a delegation chain")
         if not same_principal(chain[0].iss, self.did):
             raise ServeDeniedError("the chain is not rooted in this Construct")
-        route = self.route_for(invocation.cmd)
-        if route is None or not route.serves(invocation.cmd):
+        served = route if route is not None else self.route_for(invocation.cmd)
+        if served is None:
             raise ServeDeniedError(f"{invocation.cmd} is not served by this Construct")
-        task_id = verified.root_task_id or ""
+        tool, arguments = self._tool_call(served, _forward_args(args, body), mcp=route is not None)
         use_id = new_task_id()
         caller = {
             "task_id": use_id,
@@ -764,18 +1074,8 @@ class Construct:
             "caller_task_id": verified.caller_task_id,
             "used_at": self._clock(),
         }
-        previous = self._claim(task_id, caller, chain[0])
-
-        context = ForwardContext(
-            self, invocation, _forward_args(args, body), use_id, body, content_type, route.cmd
-        )
-        try:
-            forwarded = await route.forward.forward(context)
-        except (httpx.HTTPError, ATPError, KeyError, ValueError) as e:
-            reason = transport_security_error(e) or e
-            logger.warning(f"Forwarding {invocation.cmd} for use {use_id} failed: {reason}")
-            forwarded = Forwarded(None, "error", {"code": "forward_failed", "message": str(reason)})
-
+        task_id = verified.root_task_id or ""
+        previous = self._claim(task_id, caller, root=chain[0])
         recorded_invocation = {
             "method": "query",
             "trigger": {
@@ -791,6 +1091,120 @@ class Construct:
                 ]
             },
         }
+        context = ForwardContext(
+            self,
+            served.cmd,
+            tool,
+            arguments,
+            use_id,
+            invocation=invocation,
+            body=body,
+            content_type=content_type,
+        )
+        return await self._use(task_id, previous, served, context, recorded_invocation)
+
+    def _token(self, token: str, *, lenient: bool) -> tuple[str, dict[str, Any]]:
+        """
+        The hash and record of a token that is known and unexpired, whose ``R`` is open
+        and unexpired, and that the address it arrived on accepts.
+        """
+        found = self.tokens.lookup(token)
+        if found is None:
+            raise TokenInvalidError("unknown or expired token")
+        digest, record = found
+        task = self.task_record(record["task_id"])
+        if task is None or task.get("token") != digest:
+            raise TokenInvalidError("unknown or expired token")
+        if task["state"] != OPEN or self._clock() >= task["deadline"]:
+            raise TokenInvalidError(f"Task {record['task_id']} is closed")
+        if lenient and not record.get("lenient"):
+            raise LenientAddressError(
+                "this address serves only tokens issued for it; use the standard address"
+            )
+        return digest, record
+
+    def _permitted(self, record: dict[str, Any], cmd: str) -> list[list[Any]]:
+        """The policies of each of a token's permitted entries that covers ``cmd``, now."""
+        now = self._clock()
+        return [
+            list(p.get("pol") or [])
+            for p in record.get("permitted") or []
+            if command_covers(str(p.get("cmd")), cmd) and now <= float(p.get("exp", now))
+        ]
+
+    async def serve_token(
+        self,
+        token: str,
+        route: Route,
+        params: dict[str, Any],
+        *,
+        received: dict[str, Any],
+        lenient: bool = False,
+    ) -> ServedUse:
+        """
+        Serve an MCP ``tools/call`` of ``route`` made with a bearer token (§7.5, token
+        access): the token is known and unexpired, its ``R`` open and unexpired, the
+        address accepts it (``lenient``: the call arrived on the lenient address), and
+        some permitted ``{cmd, pol}`` covers the server's command with a ``pol`` that
+        the MCP binding's ``args`` satisfy. The use is recorded and committed as a
+        signed call's is; its input records the agent's label and the token's permitted
+        ``cmd``/``pol``, never the token.
+
+        Raises:
+            TokenInvalidError: an unknown, expired, or invalidated token (HTTP 401).
+            LenientAddressError: a token the lenient address refuses (HTTP 403).
+            ServeDeniedError: a call outside the permitted cmd/pol (HTTP 403).
+            UnknownToolError: the server has no such tool.
+        """
+        digest, record = self._token(token, lenient=lenient)
+        name, arguments = params.get("name"), params.get("arguments")
+        if not isinstance(name, str) or not name:
+            raise UnknownToolError("tools/call names a tool")
+        if arguments is not None and not isinstance(arguments, dict):
+            raise UnknownToolError("tools/call arguments must be an object")
+        args = mcp_args(name, arguments)
+        policies = self._permitted(record, route.cmd)
+        try:
+            allowed = any(evaluate(pol, args) for pol in policies)
+        except PolicyError as e:
+            raise ServeDeniedError(f"a permitted policy is malformed: {e}") from e
+        if not allowed:
+            raise ServeDeniedError(f"the token does not permit this call of {route.cmd}")
+        tool, arguments = self._tool_call(route, args, mcp=True)
+        use_id = new_task_id()
+        use = {"task_id": use_id, "token": record["label"], "used_at": self._clock()}
+        task_id = record["task_id"]
+        previous = self._claim(task_id, use, token=digest)
+        recorded_invocation = {
+            "method": "query",
+            "trigger": {"source": "agent", "authenticated": True},
+            "input": {
+                "label": record["label"],
+                "permitted": record["permitted"],
+                "parts": [received],
+            },
+        }
+        context = ForwardContext(self, route.cmd, tool, arguments, use_id)
+        return await self._use(task_id, previous, route, context, recorded_invocation)
+
+    async def _use(
+        self,
+        task_id: str,
+        previous: str | None,
+        route: Route,
+        context: ForwardContext,
+        recorded_invocation: dict[str, Any],
+    ) -> ServedUse:
+        """Forward a claimed use, record it with ``[R, U_(k-1)]``, and commit it."""
+        use_id = context.use_task_id
+        try:
+            forwarded = await route.forward.forward(context)
+        except (httpx.HTTPError, ATPError, KeyError, ValueError) as e:
+            reason = transport_security_error(e) or e
+            logger.warning(
+                f"Forwarding {context.tool} of {route.cmd} for {use_id} failed: {reason}"
+            )
+            forwarded = Forwarded(None, "error", {"code": "forward_failed", "message": str(reason)})
         dependencies = [Dependency(system_uri=self.system_uri, task_id=task_id)]
         if previous is not None:
             dependencies.append(Dependency(system_uri=self.system_uri, task_id=previous))
@@ -811,29 +1225,63 @@ class Construct:
             meta["commit_pending"] = True
         return ServedUse(use_id, previous, proof.outcome, meta)
 
-    async def permitted(
+    # -- listings ----------------------------------------------------------
+
+    async def tools(
+        self,
+        route: Route,
+        *,
+        proofs: Iterable[Delegation | bytes | str] = (),
+        token: str | None = None,
+        lenient: bool = False,
+    ) -> list[dict[str, Any]]:
+        """
+        The tools of ``route`` its caller may use (§7.5, capability listings; MCP
+        ``tools/list`` on the server's endpoint), as MCP ``Tool`` objects with the
+        backend's exact name, description, and ``inputSchema``.
+
+        With ``proofs`` (the listing's proofs binding: one or more chains, each root
+        first, a chain starting at each delegation whose ``iss`` is its ``sub``), each
+        chain is verified as on receipt (§9.4, every step but the policy step) for the
+        holder its last delegation names — the same holder for every chain — and ``R``
+        must be open and unexpired and must have issued its root; a chain that fails,
+        or whose command does not cover the server's, is disregarded. With ``token``,
+        its permitted ``{cmd, pol}`` that cover the server's command take the chains'
+        place (an invalid token raises ``TokenInvalidError``; one the lenient address
+        refuses, ``LenientAddressError``).
+
+        Each remaining chain's policies (or entry's) are evaluated against each tool
+        with only ``.name`` known (``atp.core.policy.evaluate_name``): a tool is listed
+        when, for some chain, no policy is false for its name. A listing carries no
+        invocation, is not a use, and is not recorded.
+        """
+        alternatives: list[list[list[Any]]] = []
+        if token is not None:
+            _, record = self._token(token, lenient=lenient)
+            alternatives = [[pol] for pol in self._permitted(record, route.cmd)]
+        else:
+            for chain in await self._permitting_chains(proofs):
+                if command_covers(chain[-1].cmd, route.cmd):
+                    alternatives.append([list(d.pol) for d in chain])
+        if not alternatives:
+            return []
+        listed = []
+        for tool in await self._route_tools(route):
+            name = tool["name"]
+            try:
+                if any(
+                    all(evaluate_name(pol, name) is not False for pol in policies)
+                    for policies in alternatives
+                ):
+                    listed.append(tool)
+            except PolicyError as e:
+                logger.info(f"A malformed policy lists nothing: {e}")
+        return listed
+
+    async def _permitting_chains(
         self, proofs: Iterable[Delegation | bytes | str]
-    ) -> list[PermittedCapability]:
-        """
-        The capabilities the delegation chains in a listing's proofs binding permit
-        for their holder (§7.5, capability listings; MCP ``tools/list``).
-
-        For a whole-server route, the commands are those of the tools its backend
-        lists (``Forwarder.list_tools``, kept for ``Settings.listing_ttl_seconds``),
-        each with the tool's description and input schema; a chain lists the ones its
-        command covers. A route that is not whole-server, or whose listing fails, is
-        listed by its own command when the chain covers it, and a chain narrower than
-        the route by the chain's command, if the route serves it.
-
-        A listing carries no invocation, is not a use, and is not recorded. ``proofs``
-        holds one or more chains, each root first; a chain starts at each delegation
-        whose ``iss`` is its ``sub`` (the Construct). Each chain is verified as on
-        receipt (§9.4, every step but the policy step, which has no call parameters
-        to test) for the holder its last delegation names — the same holder for every
-        chain — and ``R`` must be open and unexpired and must have issued its root, as
-        for a use. A chain that fails lists nothing; listed commands carry the
-        policies of the chain that permits them.
-        """
+    ) -> list[list[Delegation]]:
+        """The chains of a listing's proofs that verify for their (one) holder."""
         try:
             delegations = _decode_proofs(proofs)
         except ATPError:
@@ -845,103 +1293,47 @@ class Construct:
             else:
                 chains[-1].append(d)
         holder = chains[0][-1].aud if chains else None
-        permitting = [
+        return [
             chain
             for chain in chains
             if holder is not None
             and same_principal(chain[-1].aud, holder)
             and await self._chain_permits(chain, holder)
         ]
-        scopes = [chain[-1].cmd for chain in permitting]
-        listed = [
-            r
-            for r in self.routes
-            if any(command_covers(s, r.cmd) or command_covers(r.cmd, s) for s in scopes)
-        ]
-        tools = dict(
-            zip(
-                (id(r) for r in listed),
-                await asyncio.gather(*(self._route_tools(r) for r in listed)),
-                strict=True,
-            )
-        )
-        found: dict[str, PermittedCapability] = {}
-        for chain, scope in zip(permitting, scopes, strict=True):
-            pol = [list(d.pol) for d in chain]
-            # command -> (the route whose backend listed it, the tool), or (None, None)
-            candidates: dict[str, tuple[Route | None, dict[str, Any] | None]] = {}
-            for route in listed:
-                if not (command_covers(scope, route.cmd) or command_covers(route.cmd, scope)):
-                    continue
-                route_tools = tools[id(route)]
-                if route_tools:
-                    for cmd, listed_tool in route_tools.items():
-                        candidates.setdefault(cmd, (route, listed_tool))
-                elif command_covers(scope, route.cmd):
-                    candidates.setdefault(route.cmd, (None, None))
-            narrowed = self.route_for(scope)
-            if narrowed is not None and not tools.get(id(narrowed)):
-                candidates.setdefault(scope, (None, None))
-            for cmd in sorted(candidates):
-                served = self.route_for(cmd)
-                if (
-                    served is None
-                    or cmd in found
-                    or not command_covers(scope, cmd)
-                    or not served.serves(cmd)
-                ):
-                    continue
-                lister, tool = candidates[cmd]
-                if lister is not served:
-                    tool = None  # a narrower route serves the command
-                found[cmd] = PermittedCapability(
-                    cmd,
-                    served,
-                    pol,
-                    tool.get("description") if tool else None,
-                    tool.get("inputSchema") if tool else None,
-                )
-        return [found[cmd] for cmd in sorted(found)]
 
-    async def _route_tools(self, route: Route) -> dict[str, dict[str, Any]] | None:
+    async def _route_tools(self, route: Route) -> list[dict[str, Any]]:
         """
-        The tools a whole-server route's backend lists, by command (``None`` for any
-        other route, or when the listing fails: one backend that cannot be listed
-        does not keep the others from being listed).
+        The server's tools, kept for ``Settings.listing_ttl_seconds``: a whole
+        server's as its backend lists them (none when the listing fails: one backend
+        that cannot be listed does not keep the others from being listed); a single
+        tool as its backend lists it, else named and described by the route.
         """
+        single = route.single_tool
         list_tools = getattr(route.forward, "list_tools", None)
-        if list_tools is None:
-            return None
+        listed: list[dict[str, Any]] = []
+        if list_tools is not None:
 
-        async def load() -> dict[str, dict[str, Any]] | None:
-            listed = await list_tools(self)
-            if listed is None:
-                return None
-            commands: dict[str, dict[str, Any]] = {}
-            for tool in listed:
-                name = tool.get("name")
-                try:
-                    cmd = join_command(route.cmd, command_path(name))
-                except ValueError:
-                    logger.warning(f"The tool {name!r} under {route.cmd} has no command")
-                    continue
-                schema = tool.get("inputSchema")
-                description = tool.get("description")
-                commands.setdefault(
-                    cmd,
-                    {
-                        "description": description if isinstance(description, str) else None,
-                        "inputSchema": schema if isinstance(schema, dict) else None,
-                    },
-                )
-            return commands
+            async def load() -> list[dict[str, Any]]:
+                found = [_tool(t) for t in await list_tools(self)]
+                return [t for t in found if t is not None]
 
-        try:
-            result: dict[str, dict[str, Any]] | None = await self.cached(("tools", id(route)), load)
-        except Exception as e:  # a listing never fails the others
-            logger.warning(f"Listing the tools under {route.cmd} failed: {e}")
-            return None
-        return result
+            try:
+                listed = await self.cached(("tools", id(route)), load)
+            except Exception as e:  # a listing never fails the others
+                logger.warning(f"Listing the tools of {route.cmd} failed: {e}")
+                listed = []
+        if single is None:
+            return listed
+        for tool in listed:
+            if tool["name"] == single:
+                return [tool]
+        return [
+            {
+                "name": single,
+                "description": route.description or f"The server {route.cmd} (ATP Construct)",
+                "inputSchema": {"type": "object"},
+            }
+        ]
 
     async def _chain_permits(self, chain: list[Delegation], holder: str) -> bool:
         """A listed chain: valid now for ``holder`` (§9.4 on receipt) within an open ``R``."""
@@ -972,9 +1364,12 @@ class Construct:
     ) -> ClosedTask:
         """
         Close ``R`` on the agent's result (§8.5 step 6), or with ``error`` when the
-        agent failed or never returned: no use is served afterward; the agent's
-        outcome is verified (§8.2); the omission check runs (§9.5); the challenge
-        coin is drawn; and ``R`` is committed after its uses with ``[A, U_last]``.
+        agent failed or never returned: no use is served afterward (a token issued for
+        ``R`` is invalid from now on); for an ATP agent, the agent's outcome is verified
+        (§8.2), the omission check runs (§9.5), and the challenge coin is drawn; ``R``
+        is committed after its uses with ``[A, U_last]``. For an agent with token
+        access there is no agent Task: ``R``'s dependencies are ``[U_last]`` and its
+        outcome records the agent's answer as received.
         """
         closed_at = self._clock()
 
@@ -989,7 +1384,7 @@ class Construct:
         agent = AgentTarget(**record["agent"])
 
         agent_dependency: Dependency | None = None
-        if response is not None and error is None:
+        if response is not None and error is None and agent.did is not None:
             context = response_context(response)
             if context is None:
                 error = {"code": "no_response_context", "message": "the agent named no Task"}
@@ -1018,8 +1413,10 @@ class Construct:
             _set_integrity(agent_dependency, IntegrityAssessment.COMPROMISED)
 
         challenged = False
-        if agent_dependency is not None and (
-            self._rng.random() < self.settings.challenge_probability
+        if (
+            agent_dependency is not None
+            and agent.did is not None
+            and self._rng.random() < self.settings.challenge_probability
         ):
             challenged = await self._challenge(agent.did, agent_dependency, task_id)
 
@@ -1355,7 +1752,14 @@ class Construct:
         """
         Handle a scheduled event: ``deadline`` (close an ``R`` whose agent never
         returned), ``commit`` (retry a pending commit), ``omission`` (check again
-        the caller Tasks not yet committed), or ``run_task`` (open, invoke, close).
+        the caller Tasks not yet committed), or an invocation by the principal:
+        ``run_task`` (open, invoke, close), ``open_task`` (open ``R`` without invoking
+        the agent; answers ``{task_id, deadline, delegations, access}``, ``access``
+        the issued token and its endpoints for an agent with token access), and
+        ``close_task`` (close ``R`` with the agent's ``response``, or an ``error``).
+        ``agent`` is ``{"did", "url", "transport"}`` or ``{"token": {"label",
+        "lenient"}, "url", "transport"}``; ``grants`` is a list of ``{"cmd", "pol",
+        "max_depth", "exp"}``; ``deadline_seconds`` defaults to 300.
         """
         kind = event.get(EVENT)
         task_id = str(event.get("task_id", ""))
@@ -1388,21 +1792,43 @@ class Construct:
                 only=event.get("pending"),
             )
             return {"omitted": report.omitted, "pending": report.pending}
-        if kind == "run_task":
+        if kind in ("run_task", "open_task"):
             agent = AgentTarget(**event["agent"])
             grants = [Grant(**g) for g in event.get("grants", [])]
             deadline = datetime.fromtimestamp(
                 self._clock() + float(event.get("deadline_seconds", 300)), tz=UTC
             )
+            if kind == "open_task":
+                opened = await self.open_task(
+                    agent, event.get("request"), grants, deadline=deadline
+                )
+                return {
+                    "task_id": opened.task_id,
+                    "deadline": int(opened.deadline.timestamp()),
+                    "delegations": [d.to_base64url() for d in opened.delegations],
+                    "access": opened.access.to_json() if opened.access is not None else None,
+                }
             closed = await self.run_task(agent, event.get("request"), grants, deadline=deadline)
-            return {
-                "task_id": closed.task_id,
-                "agent_task_id": closed.agent_task_id,
-                "outcome": closed.outcome,
-                "omitted": closed.omissions.omitted,
-                "commit_pending": closed.commit_pending,
-            }
+            return _closed_summary(closed)
+        if kind == "close_task":
+            error = event.get("error")
+            closed = await self.close_task(
+                task_id,
+                event.get("response"),
+                error=dict(error) if isinstance(error, dict) else None,
+            )
+            return _closed_summary(closed)
         raise ValueError(f"unknown event {kind!r}")
+
+
+def _closed_summary(closed: ClosedTask) -> dict[str, Any]:
+    return {
+        "task_id": closed.task_id,
+        "agent_task_id": closed.agent_task_id,
+        "outcome": closed.outcome,
+        "omitted": closed.omissions.omitted,
+        "commit_pending": closed.commit_pending,
+    }
 
 
 def _decode_proofs(proofs: Iterable[Delegation | bytes | str]) -> list[Delegation]:
@@ -1426,6 +1852,9 @@ __all__ = [
     "ClosedTask",
     "Construct",
     "Grant",
+    "IssuedToken",
+    "LenientAddressError",
+    "MCP_PATH",
     "OmissionReport",
     "OpenedTask",
     "Route",
@@ -1434,6 +1863,10 @@ __all__ = [
     "ServeError",
     "ServedUse",
     "Settings",
+    "TokenAccess",
+    "TokenInvalidError",
+    "UnknownToolError",
+    "normalize_host",
     "response_context",
     "routes_from_config",
 ]

@@ -413,6 +413,9 @@ def construct_from_env(
     ``ATP_PROOF_TTL_SECONDS``,      retention of Proofs, challenge probability,
     ``ATP_CHALLENGE_PROBABILITY``,  hold bound
     ``ATP_HOLD_SECONDS``
+    ``ATP_CONSTRUCT_LENIENT_HOSTS`` comma-separated hostnames of the lenient
+                                    address (``Settings.lenient_hosts``; empty:
+                                    none)
     ==============================  ================================================
 
     ``clients`` maps service names (``dynamodb``, ``s3``, ``kms``,
@@ -456,6 +459,7 @@ def construct_from_env(
     settings = Settings(
         challenge_probability=float(env.get("ATP_CHALLENGE_PROBABILITY", "0")),
         hold_seconds=float(env.get("ATP_HOLD_SECONDS", "5")),
+        lenient_hosts=lenient_hosts(env),
     )
     return Construct(
         client=atp_client,
@@ -470,6 +474,14 @@ def construct_from_env(
         settings=settings,
         proof_prefix=env.get("ATP_PROOF_PREFIX", PROOF_PREFIX),
     )
+
+
+LENIENT_HOSTS_ENV = "ATP_CONSTRUCT_LENIENT_HOSTS"
+
+
+def lenient_hosts(env: Mapping[str, str]) -> tuple[str, ...]:
+    """The lenient address's hostnames, from ``ATP_CONSTRUCT_LENIENT_HOSTS``."""
+    return tuple(h.strip() for h in env.get(LENIENT_HOSTS_ENV, "").split(",") if h.strip())
 
 
 def _function_url(env: Mapping[str, str], clients: Mapping[str, Any]) -> str | None:
@@ -614,12 +626,18 @@ def _header_values(event: dict[str, Any]) -> dict[str, str]:
 def _http_request(event: dict[str, Any]) -> HttpRequest:
     body = event.get("body") or ""
     raw = base64.b64decode(body) if event.get("isBase64Encoded") else body.encode("utf-8")
+    context = event.get("requestContext") or {}
     if "httpMethod" in event:  # API Gateway REST API, Lambda proxy integration (1.0)
         method, path = str(event["httpMethod"]), str(event.get("path") or "/")
     else:  # a Lambda function URL (2.0)
-        method = event.get("requestContext", {}).get("http", {}).get("method", "POST")
+        method = context.get("http", {}).get("method", "POST")
         path = str(event.get("rawPath", "/"))
-    return HttpRequest(method, path, _header_values(event), raw)
+    # The hostname the request arrived on, as the platform saw it (the custom domain,
+    # whose TLS handshake and Host header API Gateway matched in STRICT mode).
+    host = context.get("domainName")
+    return HttpRequest(
+        method, path, _header_values(event), raw, str(host) if isinstance(host, str) else None
+    )
 
 
 def _is_http(event: dict[str, Any]) -> bool:
@@ -644,8 +662,10 @@ async def handle_lambda_event(
 
     ``path_prefix`` (default: ``ATP_PATH_PREFIX``): the path under which this
     Construct is served, ``/<construct-id>`` when Constructs share a hostname; a
-    call outside it is answered 404. The path is passed on unchanged, as the
-    caller sent it.
+    call outside it is answered 404. Below it are the base path (``/``) and the
+    servers' MCP endpoints (``/mcp<cmd>``); the request keeps the path as the caller
+    sent it. The hostname is ``requestContext.domainName`` (the strict or the
+    lenient domain the base path is mapped on).
     """
     if _is_http(event):
         request = _http_request(event)
@@ -653,7 +673,7 @@ async def handle_lambda_event(
         if not _within(request.path, prefix):
             response = HttpResponse(404, b'{"error":{"code":-32600,"message":"Not found"}}')
         else:
-            response = await app.handle(request)
+            response = await app.handle(request, base_path=prefix)
         return {
             "statusCode": response.status,
             "headers": response.headers,
@@ -688,6 +708,7 @@ __all__ = [
     "construct_from_env",
     "external_mu",
     "kms_kid",
+    "lenient_hosts",
     "handle_lambda_event",
     "lambda_handler",
     "registration_result",

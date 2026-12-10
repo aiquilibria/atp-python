@@ -5,6 +5,7 @@ signs with a local ML-DSA-65 key (requests still validated against the KMS model
 
 import asyncio
 import base64
+import hashlib
 import json
 from datetime import UTC, datetime, timedelta
 
@@ -35,6 +36,12 @@ from atp.core.proof import (  # noqa: E402
     build_outcome,
     build_proof,
     new_task_id,
+)
+from atp.core.signed_requests import (  # noqa: E402
+    SignedEnvelopes,
+    invoke,
+    mcp_args,
+    mcp_tools_call_params,
 )
 
 from ._world import Participant  # noqa: E402
@@ -498,7 +505,13 @@ def hosted_env(**extra) -> dict[str, str]:
     )
 
 
-def rest_event(method: str, path: str, headers: dict[str, str], body: bytes) -> dict:
+def rest_event(
+    method: str,
+    path: str,
+    headers: dict[str, str],
+    body: bytes,
+    domain: str = "acme.aiquilibria.net",
+) -> dict:
     """An API Gateway REST API Lambda proxy event (payload 1.0) with ``*/*`` binary."""
     return {
         "resource": "/gateway/{proxy+}",
@@ -512,7 +525,7 @@ def rest_event(method: str, path: str, headers: dict[str, str], body: bytes) -> 
             "resourcePath": "/gateway/{proxy+}",
             "httpMethod": method,
             "path": path,
-            "domainName": "acme.aiquilibria.net",
+            "domainName": domain,
             "stage": "live",
         },
         "body": base64.b64encode(body).decode(),
@@ -770,3 +783,77 @@ async def test_change_key_from_a_key_the_stack_no_longer_names(
     keys = {k["kid"]: k for k in exchange.systems[system_id]["keys"]}
     assert set(keys) == {"kms-1", app.construct.signer.kid}
     assert keys["kms-1"]["valid_until"] == answer["retired"]["valid_until"]
+
+
+COMPAT = "acme.compat.aiquilibria.net"
+
+
+async def test_hosted_mcp_endpoints_and_the_lenient_domain(
+    aws_env, router, exchange, services, agent, clock, monkeypatch
+):
+    """Per-server MCP endpoints under the base path, on the strict and the lenient domain."""
+    monkeypatch.setattr(aws, "_app", None)
+    app = await aws.app_from_env(
+        hosted_env(ATP_CONSTRUCT_LENIENT_HOSTS=COMPAT),
+        clients=aws_clients(aws_env, FakeKms()),
+        function_arn=FUNCTION_ARN,
+    )
+    construct = app.construct
+    assert construct.settings.lenient_hosts == (COMPAT,)
+    cmd = "/crm/contacts/read"
+    path = f"/gateway/mcp{cmd}"
+
+    # A signed MCP call on the strict domain, under the base path.
+    opened = await construct.open_task(
+        agent_target(agent),
+        "q",
+        [Grant(cmd, [["==", ".arguments.region", "EU"]])],
+        deadline=datetime.now(UTC) + timedelta(minutes=10),
+    )
+    invocation = invoke(
+        agent.key,
+        iss=agent.did,
+        aud=construct.did,
+        cmd=cmd,
+        args=mcp_args("read", {"region": "EU"}),
+        chain=opened.delegations,
+        caller_task_id=new_task_id(),
+    )
+    params = mcp_tools_call_params(
+        "read", {"region": "EU"}, SignedEnvelopes.of(invocation, opened.delegations)
+    )
+    request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params})
+    answer = await aws.handle_lambda_event(
+        rest_event("POST", path, {}, request.encode()), app, path_prefix="/gateway"
+    )
+    assert answer["statusCode"] == 200 and "result" in json.loads(answer["body"]), answer
+    # The same signed request on the lenient domain is refused.
+    refused = await aws.handle_lambda_event(
+        rest_event("POST", path, {}, request.encode(), COMPAT), app, path_prefix="/gateway"
+    )
+    assert refused["statusCode"] == 403
+
+    # A lenient token, issued by the open_task event, is served on the lenient domain.
+    event = {
+        "atp_construct": "open_task",
+        "agent": {"token": {"label": "Chat", "lenient": True}},
+        "grants": [{"cmd": cmd}],
+        "request": {"q": "hi"},
+    }
+    opened_event = await aws.handle_lambda_event(event, app)
+    access = opened_event["access"]
+    assert access["endpoints"] == {cmd: f"https://acme.aiquilibria.net/gateway/mcp{cmd}"}
+    assert access["lenient_endpoints"] == {cmd: f"https://{COMPAT}/gateway/mcp{cmd}"}
+    call = {"name": "read", "arguments": {"region": "EU"}}
+    request = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": call})
+    headers = {"Authorization": f"Bearer {access['token']}"}
+    for domain in (COMPAT, "acme.aiquilibria.net"):
+        served = await aws.handle_lambda_event(
+            rest_event("POST", path, headers, request.encode(), domain), app, path_prefix="/gateway"
+        )
+        assert served["statusCode"] == 200 and "result" in json.loads(served["body"]), served
+    # Stored by hash only, under the Construct's prefix of the shared table.
+    items = aws_env["dynamodb"].scan(TableName=TABLE)["Items"]
+    assert access["token"] not in json.dumps(items)
+    digest = "sha256:" + hashlib.sha256(access["token"].encode()).hexdigest()
+    assert any(i["pk"]["S"] == f"gateway#token:{digest}" for i in items)

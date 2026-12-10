@@ -1,8 +1,11 @@
 """
 ATP Construct runtime — spec v0.3 §4.3, §8.5, §9.5
 
-A Construct grants its operator's capabilities to the agents it invokes and serves
-them, recording every use as a Task when it occurs. The runtime depends only on
+A Construct acts for its principal, the party that invokes it: it gives the agents it
+invokes access to the principal's attached servers — by signing UCAN delegations for an
+ATP agent, or by issuing a bearer token to an agent that is not ATP-compliant — serves
+each server at its own MCP endpoint (``/mcp<cmd>``), and records every use as a Task
+when it occurs. The runtime depends only on
 ports (``atp.construct.ports``); ``atp.construct.local`` and ``atp.construct.aws``
 (extra ``aws``) supply them.
 
@@ -21,9 +24,6 @@ from atp.construct.forward import (
     HttpProxy,
     Link,
     McpProxy,
-    command_path,
-    path_tool,
-    tool_name,
 )
 from atp.construct.openapi import OpenApiProxy
 from atp.construct.ports import (
@@ -42,19 +42,23 @@ from atp.construct.runtime import (
     ClosedTask,
     Construct,
     Grant,
+    IssuedToken,
+    LenientAddressError,
     OmissionReport,
     OpenedTask,
-    PermittedCapability,
     Route,
     ServeBusyError,
     ServeDeniedError,
     ServedUse,
     ServeError,
     Settings,
+    TokenAccess,
+    TokenInvalidError,
+    UnknownToolError,
     response_context,
     routes_from_config,
 )
-from atp.construct.stores import KVReplayCache, ObjectProofStore
+from atp.construct.stores import KVReplayCache, ObjectProofStore, TokenStore
 
 __all__ = [
     "AgentTarget",
@@ -70,8 +74,10 @@ __all__ = [
     "HttpRequest",
     "HttpResponse",
     "Item",
+    "IssuedToken",
     "KVReplayCache",
     "KeyValueStore",
+    "LenientAddressError",
     "Link",
     "McpProxy",
     "ObjectProofStore",
@@ -79,7 +85,6 @@ __all__ = [
     "OmissionReport",
     "OpenApiProxy",
     "OpenedTask",
-    "PermittedCapability",
     "Route",
     "Scheduler",
     "SecretStore",
@@ -89,10 +94,11 @@ __all__ = [
     "ServedUse",
     "Settings",
     "Signer",
+    "TokenAccess",
+    "TokenInvalidError",
+    "TokenStore",
+    "UnknownToolError",
     "asgi",
-    "command_path",
-    "path_tool",
     "response_context",
     "routes_from_config",
-    "tool_name",
 ]

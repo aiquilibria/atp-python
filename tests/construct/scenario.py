@@ -12,8 +12,10 @@ onward delegation, to an ATP-compliant knowledge-base Toolbox the Construct link
 (its Task T). Every system verifies what it receives: delegations on receipt (§9.4),
 responses against committed sketches (§8.2).
 
-With ``over_mcp``, the subagent reaches the Construct over MCP — ``tools/list`` with
-its chain, then ``tools/call`` — and the Construct links to the Toolbox over MCP.
+With ``over_mcp``, the Construct attaches the whole knowledge-base Toolbox as the
+server ``/kb`` and links to it over MCP; the subagent reaches it at the MCP endpoint
+``/mcp/kb`` — ``tools/list`` with its chain, then a signed ``tools/call`` of ``search`` —
+under an onward delegation narrowed by a policy on ``.name`` and ``.arguments``.
 """
 
 import json
@@ -47,10 +49,10 @@ from atp.core.signed_requests import (
     RequestVerifier,
     SignedEnvelopes,
     delegate,
-    from_meta,
     http_headers,
     invoke,
-    with_meta,
+    mcp_args,
+    mcp_tools_call_params,
 )
 
 from ._world import Participant, Router, parse_proofs_header
@@ -58,6 +60,7 @@ from ._world import Participant, Router, parse_proofs_header
 CRM_TOKEN = "e2e-crm-token"
 CRM = "/crm/contacts/read"
 KB = "/kb/search"
+KB_SERVER = "/kb"
 KB_TOOL = {
     "name": "search",
     "description": "Search the knowledge base",
@@ -78,10 +81,10 @@ class Outcome:
     kb_requests: list[dict[str, Any]] = field(default_factory=list)
 
 
-async def _rpc_construct(method: str, params: dict[str, Any]) -> dict[str, Any]:
+async def _rpc_construct(method: str, params: dict[str, Any], server: str) -> dict[str, Any]:
     request = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
     async with httpx.AsyncClient() as http:
-        response = await http.post("https://construct.test/", json=request)
+        response = await http.post(f"https://construct.test/mcp{server}", json=request)
     response.raise_for_status()
     body: dict[str, Any] = response.json()
     assert "result" in body, body
@@ -97,29 +100,26 @@ async def _mcp_construct(
     args: dict[str, Any],
     caller: str,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """List the tools the chain permits, then call one; returns the tools and the
-    response context in the ``CallToolResult``'s ``_meta``."""
-
-    def signed(arguments: dict[str, Any]) -> dict[str, Any]:
-        invocation = invoke(
-            holder.key,
-            iss=holder.did,
-            aud=construct_did,
-            cmd=cmd,
-            args=arguments,
-            chain=chain,
-            caller_task_id=caller,
-        )
-        return with_meta({}, SignedEnvelopes.of(invocation, chain))
-
+    """List the tools the chain permits on the server ``cmd``'s endpoint, then call the
+    one listed; returns the tools and the response context in the ``CallToolResult``'s
+    ``_meta``."""
     # A listing carries no invocation: the chain travels in the proofs binding (§7.5).
     proofs = {"atp/proofs": [d.to_base64url() for d in chain]}
-    listed = await _rpc_construct("tools/list", {"_meta": proofs})
+    listed = await _rpc_construct("tools/list", {"_meta": proofs}, cmd)
     tools = listed["tools"]
-    [tool] = [t for t in tools if t["_meta"]["atp/cmd"] == cmd]
-    result = await _rpc_construct(
-        "tools/call", {"name": tool["name"], "arguments": args, "_meta": signed(args)}
+    [tool] = tools
+    # The MCP binding (§7.5): cmd the server's, args {"name", "arguments"}.
+    invocation = invoke(
+        holder.key,
+        iss=holder.did,
+        aud=construct_did,
+        cmd=cmd,
+        args=mcp_args(tool["name"], args),
+        chain=chain,
+        caller_task_id=caller,
     )
+    params = mcp_tools_call_params(tool["name"], args, SignedEnvelopes.of(invocation, chain))
+    result = await _rpc_construct("tools/call", params, cmd)
     assert (
         result["_meta"]["_atp_task_id"]
         == (result["_meta"]["atp/response"]["atp_metadata"]["responder_task_id"])
@@ -187,6 +187,15 @@ async def run_scenario(
     ).register()
     toolbox = await participant("e2e-kb-toolbox", "toolbox", "https://kb.test/challenge").register()
     tasks: dict[str, str] = {}
+    # The knowledge base: over HTTP, the single-tool server /kb/search, its policy on the
+    # body; over MCP, the whole Toolbox /kb, its policy on the MCP binding's args.
+    kb_cmd = KB_SERVER if over_mcp else KB
+    kb_pol: list[Any] = [["like", ".arguments.q", "*"]] if over_mcp else [["like", ".q", "*"]]
+    onward_pol: list[Any] = (
+        [["==", ".name", "search"], ["like", ".arguments.q", "atp*"]]
+        if over_mcp
+        else [["like", ".q", "atp*"]]
+    )
     crm_calls: list[httpx.Request] = []
     listed: list[dict[str, Any]] = []
     kb_requests: list[dict[str, Any]] = []
@@ -208,7 +217,7 @@ async def run_scenario(
         scheduler=scheduler,
         routes=[
             Route(CRM, HttpProxy("https://crm.test/contacts", "GET", secret="crm")),
-            # Over MCP, the route serves the whole Toolbox: /kb/search is its tool "search".
+            # Over MCP, the server /kb is the whole Toolbox: "search" is its tool.
             Route("/kb", Link("https://kb.test/mcp", did=toolbox.did, transport="mcp"))
             if over_mcp
             else Route(KB, Link("https://kb.test/", did=toolbox.did), "Search the knowledge base"),
@@ -241,9 +250,7 @@ async def run_scenario(
         if request.url.path == "/mcp":  # an MCP Toolbox: tools/call, signed in _meta (§7.5)
             params = body["params"]
             verifier = RequestVerifier(ExchangeResolver(toolbox.client), toolbox.did)
-            signed = from_meta(params["_meta"])
-            assert signed is not None
-            await verifier.verify(signed, args=params["arguments"])
+            await verifier.verify_mcp_tools_call(params)  # cmd "/", args {name, arguments}
             t = tasks["T"] = new_task_id()
             query = {"q": params["arguments"]["q"]}
             proof = await toolbox.record(t, query, {"hits": ["ATP spec §8.5"]})
@@ -285,7 +292,7 @@ async def run_scenario(
         s = tasks["S"] = new_task_id()
         if over_mcp:
             tools, answer = await _mcp_construct(
-                subagent, construct.did, chain, KB, {"q": body["q"]}, s
+                subagent, construct.did, chain, KB_SERVER, {"q": body["q"]}, s
             )
             listed.extend(tools)
         else:
@@ -328,8 +335,8 @@ async def run_scenario(
             agent.key,
             iss=agent.did,
             aud=subagent.did,
-            cmd=KB,
-            pol=[["like", ".q", "atp*"]],
+            cmd=kb_cmd,
+            pol=onward_pol,
             exp=kb_grant.exp,
             root_task_id=r,
             issuer_task_id=a,
@@ -362,7 +369,7 @@ async def run_scenario(
         {"q": "EU contacts and what ATP says about delegation", "request_id": str(uuid.uuid4())},
         [
             Grant(CRM, [["==", ".region", "EU"], ["<=", ".limit", 10]], max_depth=1),
-            Grant(KB, [["like", ".q", "*"]], max_depth=2),
+            Grant(kb_cmd, kb_pol, max_depth=2),
         ],
         deadline=datetime.now(UTC) + timedelta(minutes=5),
     )

@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from atp.construct import HttpProxy, Link, McpProxy
+from atp.construct import AgentTarget, HttpProxy, Link, McpProxy, TokenAccess
 from atp.construct.grants import GrantsError, load_grants, parse_grants, skeleton
 
 
@@ -15,7 +15,7 @@ def _one(**entry):
 def test_skeleton_is_valid_and_builds_routes() -> None:
     grants = parse_grants(skeleton())
     routes = grants.routes()
-    assert [r.cmd for r in routes] == ["/crm/contacts/read", "/kb/search"]
+    assert [r.cmd for r in routes] == ["/contacts", "/kb"]
     assert isinstance(routes[0].forward, HttpProxy) and routes[0].forward.secret == "crm"
     assert isinstance(routes[1].forward, Link)
     assert grants.secrets() == ["crm"]
@@ -70,7 +70,7 @@ def test_toml(tmp_path) -> None:
         ({"version": 2, "capabilities": []}, "version"),
         ({"extra": 1}, "unknown member extra"),
         (_one(cmd="/A", proxy={"url": "https://a.example"}), "lowercase command"),
-        (_one(cmd="/", proxy={"url": "https://a.example"}), "every capability"),
+        (_one(cmd="/", proxy={"url": "https://a.example"}), "names every server"),
         (_one(cmd="/a"), "exactly one of proxy, mcp, link"),
         (
             _one(cmd="/a", proxy={"url": "https://a.example"}, link={"url": "x", "did": "y"}),
@@ -120,3 +120,87 @@ def test_load_names_the_file(tmp_path) -> None:
         load_grants(path)
     with pytest.raises(GrantsError, match="missing.json"):
         load_grants(tmp_path / "missing.json")
+
+
+# ---------------------------------------------------------------------------
+# Agents: an ATP agent by its DID, or token access for an agent that is not
+# ATP-compliant (never both)
+# ---------------------------------------------------------------------------
+
+
+def _agents(*agents):
+    return {"capabilities": [], "agents": list(agents)}
+
+
+def test_agent_entries() -> None:
+    grants = parse_grants(
+        _agents(
+            {"did": "did:web:x.example:systems:planner", "url": "https://planner.example/"},
+            {"token": {"label": "Support bot"}},
+            {
+                "token": {"label": "Chat client", "lenient": True},
+                "url": "https://chat.example/run",
+                "transport": "a2a",
+            },
+        )
+    )
+    planner, bot, chat = grants.agents
+    assert planner.did == "did:web:x.example:systems:planner" and planner.token is None
+    assert bot.did is None and bot.token == TokenAccess("Support bot", False)
+    assert chat.token == TokenAccess("Chat client", True) and chat.transport == "a2a"
+    assert grants.lenient_agents() == [chat]
+    assert parse_grants({"capabilities": []}).agents == ()
+
+
+@pytest.mark.parametrize(
+    ("agent", "message"),
+    [
+        ({"did": "did:web:x", "token": {"label": "x"}}, "exactly one of did"),
+        ({}, "exactly one of did"),
+        ({"did": "did:key:z"}, "did:web"),
+        ({"token": "abc"}, "an object"),
+        ({"token": {"label": ""}}, "label"),
+        ({"token": {"label": "x" * 129}}, "label"),
+        ({"token": {"label": "x", "lenient": "yes"}}, "lenient"),
+        ({"token": {"label": "x", "secret": "y"}}, "unknown member secret"),
+        ({"token": {"label": "x"}, "url": "ftp://x"}, "http(s) URL"),
+        ({"token": {"label": "x"}, "transport": "mcp"}, "transport"),
+        ({"token": {"label": "x"}, "name": "x"}, "unknown member name"),
+        ("agent", "an object"),
+    ],
+)
+def test_invalid_agents(agent, message) -> None:
+    with pytest.raises(GrantsError, match=message.replace("(", r"\(").replace(")", r"\)")):
+        parse_grants(_agents(agent))
+
+
+def test_agents_listed_twice_and_not_a_list() -> None:
+    with pytest.raises(GrantsError, match="listed twice"):
+        parse_grants(_agents({"token": {"label": "bot"}}, {"token": {"label": "bot"}}))
+    with pytest.raises(GrantsError, match="listed twice"):
+        parse_grants(_agents({"did": "did:web:a"}, {"did": "did:web:a"}))
+    with pytest.raises(GrantsError, match="'agents' is a list"):
+        parse_grants({"capabilities": [], "agents": {}})
+
+
+def test_an_agent_target_never_has_both_a_did_and_a_token() -> None:
+    with pytest.raises(ValueError, match="never issued a token"):
+        AgentTarget(did="did:web:a", token=TokenAccess("a"))
+    with pytest.raises(ValueError, match="identified by its DID, or given token access"):
+        AgentTarget(url="https://a.example/")
+    with pytest.raises(ValueError, match="label"):
+        TokenAccess(" ")
+
+
+def test_proxy_name_names_the_single_tool() -> None:
+    grants = parse_grants(
+        _one(cmd="/crm/contacts", proxy={"url": "https://a.example", "name": "readContacts"})
+    )
+    [route] = grants.routes()
+    assert route.single_tool == "readContacts"
+    [route] = parse_grants(_one(cmd="/crm/contacts", proxy={"url": "https://a.example"})).routes()
+    assert route.single_tool == "contacts"
+    with pytest.raises(GrantsError, match="operationId"):
+        parse_grants(_one(cmd="/a", proxy={"openapi": "https://a.example/o.json", "name": "x"}))
+    with pytest.raises(GrantsError, match="a tool name"):
+        parse_grants(_one(cmd="/a", proxy={"url": "https://a.example", "name": ""}))
