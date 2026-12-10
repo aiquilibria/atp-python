@@ -34,7 +34,13 @@ from atp.core.proof import (
     build_response_context,
     new_task_id,
 )
-from atp.core.signed_requests import SignedEnvelopes, invoke
+from atp.core.signed_requests import (
+    MCP_COMMAND,
+    SignedEnvelopes,
+    invoke,
+    mcp_args,
+    mcp_tools_call_params,
+)
 from atp.core.storage import ProofStore
 from atp.core.transport import transport_security_error
 from atp.core.ucan import Delegation
@@ -243,6 +249,25 @@ class ATPTaskContext:
             caller_task_id=self.atp_task_id,
         )
         return SignedEnvelopes.of(invocation, chain or [])
+
+    def sign_mcp_tools_call(
+        self,
+        *,
+        aud: str,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+        cmd: str = MCP_COMMAND,
+        chain: list[Delegation] | None = None,
+    ) -> dict[str, Any]:
+        """
+        The ``params`` of an MCP ``tools/call`` this Task makes, signed in the MCP
+        binding (spec §7.5): ``cmd`` is the command of the endpoint called (``/`` for
+        a system that defines none; for a Construct's server endpoint ``/mcp/crm``,
+        ``/crm``), ``args`` are ``{"name": name, "arguments": arguments}``, and
+        ``_meta`` carries the signed request beside the request context (§7.2).
+        """
+        signed = self.sign_request(aud=aud, cmd=cmd, args=mcp_args(name, arguments), chain=chain)
+        return mcp_tools_call_params(name, arguments, signed, self.request_context())
 
     def response_context(self) -> dict[str, Any]:
         """

@@ -28,6 +28,16 @@ with a non-number is false.
 The specification also calls ``!=`` equivalent to ``["not", ["==", …]]``; the two
 readings differ only when the selector cannot be resolved, and this implementation
 follows the validation rule (the statement is false), which fails closed.
+
+**Partial evaluation.** A listing of an MCP server's tools (spec v0.3 §7.5, capability
+listings) knows each tool's name but not the arguments of a future call.
+``evaluate_name(policy, name)`` evaluates a policy against the MCP binding's ``args``
+(``{"name": …, "arguments": …}``) with only ``.name`` known, in three-valued (Kleene)
+logic: a statement whose selector is ``.name`` (``.["name"]``, ``.name?``) is true or
+false for ``name``; a statement on any other selector is unknown (``None``); ``and``
+is false if some statement is false, else unknown if some is unknown; ``or`` is true if
+some statement is true, else unknown if some is unknown (empty: true); ``not`` keeps
+unknown. A tool is listed unless some policy is definitely false for its name.
 """
 
 import re
@@ -352,6 +362,45 @@ def holds(statement: list[Any], args: Any) -> bool:
     raise PolicyError(f"unknown policy operator {op!r}")
 
 
+def _names_only(selector: str) -> bool:
+    """Whether ``selector`` selects exactly ``.name`` of the args."""
+    segments = parse_selector(selector)
+    return len(segments) == 1 and segments[0].kind == "key" and segments[0].key == "name"
+
+
+def holds_for_name(statement: list[Any], name: str) -> bool | None:
+    """
+    Whether a (well-formed) statement holds for the MCP binding's ``args`` with only
+    ``.name`` known: ``True``, ``False``, or ``None`` (unknown); see the module docstring.
+    """
+    op = statement[0]
+    if op in ("and", "or"):
+        values = [holds_for_name(s, name) for s in statement[1]]
+        if op == "and":
+            if False in values:
+                return False
+            return None if None in values else True
+        if not values or True in values:
+            return True
+        return None if None in values else False
+    if op == "not":
+        value = holds_for_name(statement[1], name)
+        return None if value is None else not value
+    if not _names_only(statement[1]):
+        return None  # a statement on anything but .name: the arguments are not known
+    return holds(statement, {"name": name})
+
+
+def evaluate_name(policy: list[Any], name: str) -> bool | None:
+    """
+    A policy (raises if malformed) against the MCP binding's ``args`` with only
+    ``.name`` known: ``False`` when some statement is false for ``name``, else
+    ``None`` when some is unknown, else ``True`` (three-valued ``and``).
+    """
+    validate_policy(policy)
+    return holds_for_name(["and", list(policy)], name)
+
+
 def evaluate(policy: list[Any], args: Any) -> bool:
     """Whether ``args`` satisfy every statement of ``policy`` (raises if malformed)."""
     validate_policy(policy)
@@ -363,8 +412,10 @@ __all__ = [
     "PolicyError",
     "equal",
     "evaluate",
+    "evaluate_name",
     "glob_match",
     "holds",
+    "holds_for_name",
     "parse_selector",
     "resolve",
     "validate_policy",

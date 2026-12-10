@@ -21,9 +21,12 @@ from atp.core.signed_requests import (
     delegate,
     from_http_headers,
     from_jsonrpc_params,
+    from_mcp_tools_call,
     from_meta,
     http_headers,
     invoke,
+    mcp_args,
+    mcp_tools_call_params,
     with_jsonrpc_params,
     with_meta,
 )
@@ -731,3 +734,84 @@ async def test_chain_rooted_in_a_construct_at_another_recognized_exchange():
             SignedEnvelopes.of(inv2, [root]), args={"q": 1}
         )
     assert e.value.step == 2
+
+
+# ---------------------------------------------------------------------------
+# The MCP binding (§7.5): cmd the endpoint's, args {"name", "arguments"}
+# ---------------------------------------------------------------------------
+
+
+def _mcp_call(name, arguments, *, cmd="/", chain=(), iss=SUBAGENT, aud=CONSTRUCT):
+    invocation = invoke(
+        KEYS[iss],
+        iss=iss,
+        aud=aud,
+        cmd=cmd,
+        args=mcp_args(name, arguments),
+        chain=list(chain),
+        caller_task_id=S_TASK,
+        now=NOW,
+    )
+    return mcp_tools_call_params(
+        name, arguments, SignedEnvelopes.of(invocation, chain), {"progressToken": 1}
+    )
+
+
+def test_mcp_binding_builders():
+    assert mcp_args("getContact", None) == {"name": "getContact", "arguments": {}}
+    params = _mcp_call("crm.getContact", {"id": 7})
+    assert params["name"] == "crm.getContact" and params["arguments"] == {"id": 7}
+    assert params["_meta"]["progressToken"] == 1
+    signed, args = from_mcp_tools_call(params)
+    assert signed is not None and args == {"name": "crm.getContact", "arguments": {"id": 7}}
+    signed, args = from_mcp_tools_call({"name": "x"})
+    assert signed is None and args == {"name": "x", "arguments": {}}
+    for bad in (None, {"arguments": {}}, {"name": ""}, {"name": "x", "arguments": [1]}):
+        with pytest.raises(InvalidSignedRequestError):
+            from_mcp_tools_call(bad)
+
+
+async def test_mcp_binding_round_trip_for_a_system_without_commands():
+    """A Toolbox's MCP endpoint: cmd "/", the tool name under the signature."""
+    params = _mcp_call("getContact", {"id": 7}, iss=AGENT, aud=SUBAGENT)
+    verifier = RequestVerifier(_resolver(), SUBAGENT, clock=lambda: NOW + 5)
+    verified = await verifier.verify_mcp_tools_call(params)
+    assert verified.invocation.args == {"name": "getContact", "arguments": {"id": 7}}
+    assert verified.chain == []
+
+    # Another tool name than the one signed: check 5.
+    params = _mcp_call("getContact", {"id": 7}, iss=AGENT, aud=SUBAGENT)
+    with pytest.raises(InvalidSignedRequestError) as e:
+        await verifier.verify_mcp_tools_call({**params, "name": "deleteContact"})
+    assert e.value.check == "args" and e.value.code == -32006
+    # Other arguments: check 5.
+    params = _mcp_call("getContact", {"id": 7}, iss=AGENT, aud=SUBAGENT)
+    with pytest.raises(InvalidSignedRequestError):
+        await verifier.verify_mcp_tools_call({**params, "arguments": {"id": 8}})
+    # Another cmd than the endpoint's: check 5, and the nonce is not spent.
+    params = _mcp_call("getContact", {"id": 7}, cmd="/crm", iss=AGENT, aud=SUBAGENT)
+    with pytest.raises(InvalidSignedRequestError, match="command of the endpoint"):
+        await verifier.verify_mcp_tools_call(params)
+    assert (await verifier.verify_mcp_tools_call(params, cmd="/crm")).invocation.cmd == "/crm"
+    # Unsigned.
+    with pytest.raises(InvalidSignedRequestError, match="unsigned"):
+        await verifier.verify_mcp_tools_call({"name": "getContact", "arguments": {}})
+
+
+async def test_mcp_binding_policies_constrain_name_and_arguments():
+    pol = [["like", ".name", "contacts.*"], ["==", ".arguments.region", "EU"]]
+    root = _root(cmd="/crm", pol=pol)
+    for name, arguments, allowed in (
+        ("contacts.read", {"region": "EU"}, True),
+        ("contacts.read", {"region": "US"}, False),
+        ("deals.list", {"region": "EU"}, False),
+    ):
+        params = _mcp_call(name, arguments, cmd="/crm", chain=[root], iss=AGENT)
+        verifier = _verifier()
+        if allowed:
+            verified = await verifier.verify_mcp_tools_call(params, cmd="/crm")
+            assert verified.chain == [root]
+        else:
+            with pytest.raises(DelegationChainError) as e:
+                await verifier.verify_mcp_tools_call(params, cmd="/crm")
+            assert e.value.step == 6

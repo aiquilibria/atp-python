@@ -71,3 +71,36 @@ async def test_task_signs_a_delegated_call(task):
     )
     verified = await RequestVerifier(resolver, CONSTRUCT).verify(signed, args={"id": 1})
     assert verified.caller_task_id == task.atp_task_id and verified.root_task_id == R
+
+
+async def test_task_signs_an_mcp_tools_call(task):
+    """The MCP binding (§7.5): a Construct server's endpoint /mcp/crm takes cmd /crm."""
+    construct_key = SigningKey(bytes([9]) * 32)
+    root = delegate(
+        construct_key,
+        iss=CONSTRUCT,
+        aud=ME,
+        cmd="/crm",
+        pol=[["==", ".name", "getContact"]],
+        exp=2**40,
+        root_task_id=R,
+    )
+    params = task.sign_mcp_tools_call(
+        aud=CONSTRUCT, name="getContact", arguments={"id": 1}, cmd="/crm", chain=[root]
+    )
+    assert params["name"] == "getContact" and params["arguments"] == {"id": 1}
+    assert params["_meta"]["atp_metadata"]["caller_task_id"] == task.atp_task_id
+    resolver = StaticResolver(
+        {
+            ME: [RegisteredKey("k1", TEST_SIGNING_KEY.public_key)],
+            CONSTRUCT: [RegisteredKey("k1", construct_key.public_key)],
+        },
+        {CONSTRUCT: "construct"},
+    )
+    verified = await RequestVerifier(resolver, CONSTRUCT).verify_mcp_tools_call(params, cmd="/crm")
+    assert verified.invocation.args == {"name": "getContact", "arguments": {"id": 1}}
+    assert verified.chain == [root]
+    # To a system without commands: cmd "/".
+    params = task.sign_mcp_tools_call(aud=CONSTRUCT, name="search")
+    verified = await RequestVerifier(resolver, CONSTRUCT).verify_mcp_tools_call(params)
+    assert verified.invocation.cmd == "/" and verified.chain == []

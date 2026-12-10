@@ -9,8 +9,11 @@ exercise a delegated capability; other requests MAY be.
 ``iss``            DID of the sender
 ``aud``            DID of the receiver (UCAN omits it on the wire when equal to ``sub``)
 ``sub``            the Construct for a delegated capability; the receiver for a Challenge
-``cmd``            ``/atp/challenge``, or the delegated command
-``args``           the request parameters, or ``{"digest": "sha256:…"}`` of a body
+``cmd``            ``/atp/challenge``, or the delegated command; for MCP, the command
+                   of the endpoint called (``/`` unless the system defines its own)
+``args``           the request parameters (for an MCP ``tools/call``, exactly
+                   ``{"name": …, "arguments": …}``: ``mcp_args``), or
+                   ``{"digest": "sha256:…"}`` of a body
 ``prf``            CIDs of the delegation chain, root first; empty for a Challenge
 ``nonce/iat/exp``  replay protection; ``exp`` no more than 300 s after ``iat``
 ``meta.atp``       ``{"caller_task_id": …, "root_task_id": …}``
@@ -379,6 +382,55 @@ def from_meta(meta: Any) -> SignedEnvelopes | None:
     return _get(meta, META_INVOCATION_KEY, META_PROOFS_KEY)
 
 
+# The MCP binding of a signed request (§7.5): for a ``tools/call``, ``cmd`` is the command
+# of the MCP endpoint called (``/`` for a system that defines none; for a Construct, the
+# attached server's command) and ``args`` are ``{"name": …, "arguments": …}``, so that the
+# tool name is under the signature.
+MCP_COMMAND = "/"
+
+
+def mcp_args(name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+    """The ``args`` of a signed MCP ``tools/call``: ``{"name": …, "arguments": …}``."""
+    return {"name": name, "arguments": dict(arguments or {})}
+
+
+def mcp_tools_call_params(
+    name: str,
+    arguments: dict[str, Any] | None,
+    signed: SignedEnvelopes,
+    meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """
+    The ``params`` of a signed MCP ``tools/call``: the tool ``name`` and ``arguments``,
+    and the signed request in ``_meta`` (beside ``meta``, such as the request context
+    of §7.2). Sign the invocation with ``args=mcp_args(name, arguments)``.
+    """
+    return {
+        "name": name,
+        "arguments": dict(arguments or {}),
+        "_meta": with_meta(meta, signed),
+    }
+
+
+def from_mcp_tools_call(params: Any) -> tuple[SignedEnvelopes | None, dict[str, Any]]:
+    """
+    The signed request of an MCP ``tools/call`` (``None`` when unsigned) and the
+    ``args`` its invocation must equal (``mcp_args`` of ``params``; absent
+    ``arguments`` are ``{}``). Raises ``InvalidSignedRequestError`` for malformed
+    ``params``.
+    """
+    if not isinstance(params, dict):
+        raise InvalidSignedRequestError("tools/call params must be an object", check="binding")
+    name, arguments = params.get("name"), params.get("arguments", {})
+    if not isinstance(name, str) or not name:
+        raise InvalidSignedRequestError("tools/call names a tool", check="binding")
+    if arguments is None:
+        arguments = {}
+    if not isinstance(arguments, dict):
+        raise InvalidSignedRequestError("tools/call arguments must be an object", check="binding")
+    return from_meta(params.get("_meta")), mcp_args(name, arguments)
+
+
 # ---------------------------------------------------------------------------
 # Replay cache (§7.5 check 4, §13.4)
 # ---------------------------------------------------------------------------
@@ -613,6 +665,7 @@ class RequestVerifier:
         args: dict[str, Any] | None = None,
         body: bytes | None = None,
         proofs: Iterable[Delegation | bytes | str] = (),
+        cmd: str | None = None,
     ) -> VerifiedRequest:
         """
         Run every receiver check of §7.5 on a signed request, before acting on it.
@@ -624,6 +677,8 @@ class RequestVerifier:
             body: Alternatively, the transport body that ``args`` binds by digest.
             proofs: The delegations presented alongside, when ``signed`` is not a
                 ``SignedEnvelopes``.
+            cmd: The command the transport binding fixes (for MCP, the command of
+                the endpoint called); the invocation's ``cmd`` must equal it (check 5).
 
         Returns:
             The verified invocation and its delegation chain (root first).
@@ -692,6 +747,11 @@ class RequestVerifier:
             raise InvalidSignedRequestError(
                 "args do not match the request as received", check="args"
             )
+        if cmd is not None and invocation.cmd != cmd:
+            raise InvalidSignedRequestError(
+                f"cmd {invocation.cmd} is not {cmd}, the command of the endpoint called",
+                check="args",
+            )
 
         # 6. Authority.
         chain = _decode_chain(proofs)
@@ -727,6 +787,23 @@ class RequestVerifier:
         self.replay_cache.record(invocation.iss, invocation.nonce, exp + self.max_skew, now)
         return VerifiedRequest(invocation, chain)
 
+    async def verify_mcp_tools_call(
+        self, params: Any, *, cmd: str = MCP_COMMAND
+    ) -> VerifiedRequest:
+        """
+        Verify a signed MCP ``tools/call`` (the MCP binding of §7.5): the signed request
+        in ``params._meta``, its ``args`` exactly ``{"name": params.name, "arguments":
+        params.arguments}``, its ``cmd`` the command of the endpoint called (``cmd``,
+        ``/`` for a system that defines none).
+
+        Raises:
+            SignedRequestError: as ``verify``; an unsigned call fails with -32006.
+        """
+        signed, args = from_mcp_tools_call(params)
+        if signed is None:
+            raise InvalidSignedRequestError("unsigned request (§7.5)", check="binding")
+        return await self.verify(signed, args=args, cmd=cmd)
+
     async def verify_delegations(
         self, proofs: Iterable[Delegation | bytes | str], *, at: int | None = None
     ) -> list[Delegation]:
@@ -753,6 +830,7 @@ __all__ = [
     "JSONRPC_PROOFS_PARAM",
     "META_INVOCATION_KEY",
     "META_PROOFS_KEY",
+    "MCP_COMMAND",
     "MAX_CLOCK_SKEW",
     "MAX_REQUEST_LIFETIME",
     "ReplayCache",
@@ -767,9 +845,12 @@ __all__ = [
     "delegate",
     "from_http_headers",
     "from_jsonrpc_params",
+    "from_mcp_tools_call",
     "from_meta",
     "http_headers",
     "invoke",
+    "mcp_args",
+    "mcp_tools_call_params",
     "verify_chain",
     "with_jsonrpc_params",
     "with_meta",
