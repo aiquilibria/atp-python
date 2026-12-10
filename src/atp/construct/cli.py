@@ -668,7 +668,9 @@ def configured_lenient_hosts(config: ConstructConfig) -> tuple[str, ...]:
 def serve_app(construct: Construct, config: ConstructConfig) -> Any:
     """
     An ASGI application serving the Construct; on startup it registers (idempotently,
-    spec §4.5) and checks that the Exchange returns the system the config records.
+    spec §4.5), checks that the Exchange returns the system the config records, and
+    commits the uses whose streams a stopped Construct left open (spec §7.8,
+    ``Construct.recover_streams``).
     """
     inner = asgi(ConstructApp(construct))
 
@@ -686,6 +688,7 @@ def serve_app(construct: Construct, config: ConstructConfig) -> Any:
                             f"the Exchange returned system {registration.system_id}, "
                             f"the config records {config.system_id}"
                         )
+                    await construct.recover_streams()
                 except Exception as e:
                     await send({"type": "lifespan.startup.failed", "message": str(e)})
                     return

@@ -60,9 +60,11 @@ endpoint, and only to a token issued with ``lenient=True``; every signed request
 call without a token, and every other token is refused with -32007 at HTTP 403.
 """
 
+import asyncio
 import json
 import logging
 import uuid
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from typing import Any
 
 from atp.construct.ports import HttpRequest, HttpResponse
@@ -77,6 +79,7 @@ from atp.construct.runtime import (
     ServeError,
     TokenInvalidError,
 )
+from atp.construct.streams import StreamSink, relay
 from atp.core.challenge import CHALLENGE_METHOD, ChallengeHandler, ChallengePolicy
 from atp.core.hashing import canonical_json
 from atp.core.parts import a2a_message_part, http_request_part, mcp_tools_call_part
@@ -146,6 +149,71 @@ LENIENT_REFUSAL = (
 
 def _rpc_result(request_id: Any, result: Any) -> HttpResponse:
     return _json(200, {"jsonrpc": "2.0", "result": result, "id": request_id})
+
+
+INTERNAL_ERROR = -32603
+EVENT_STREAM = "text/event-stream"
+
+
+def accepts_stream(request: HttpRequest) -> bool:
+    """Whether the caller accepts a stream: its ``Accept`` includes ``text/event-stream``."""
+    return EVENT_STREAM in (request.header("accept") or "").lower()
+
+
+def sse(data: Any, event: str | None = None) -> bytes:
+    """One server-sent event carrying ``data`` as JSON."""
+    head = f"event: {event}\n" if event else ""
+    return f"{head}data: {json.dumps(data)}\n\n".encode()
+
+
+Start = Callable[[StreamSink | None], Awaitable[ServedUse]]
+
+
+async def _streamed(
+    start: Start,
+    binding: str,
+    refuse: Callable[[Exception], HttpResponse],
+    message: Callable[[dict[str, Any]], bytes],
+    final: Callable[[ServedUse], bytes],
+    failed: Callable[[BaseException], bytes],
+) -> HttpResponse:
+    """
+    Serve a call as a stream (§7.8): ``start`` serves it with a sink; a refusal
+    before the call is accepted is answered whole (``refuse``); once accepted, the
+    response is ``text/event-stream``: each forwarded ``message``, then the
+    ``final`` message, sent after the use is committed.
+    """
+    sink = StreamSink(binding)
+    task = asyncio.ensure_future(start(sink))
+    started = asyncio.ensure_future(sink.started.wait())
+    try:
+        await asyncio.wait({task, started}, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        started.cancel()
+    if not sink.started.is_set():
+        try:
+            task.result()
+        except (SignedRequestError, ServeError, ValueError) as e:
+            return refuse(e)
+        raise RuntimeError("a served call returned before it was accepted")
+
+    async def events() -> AsyncGenerator[bytes, None]:
+        frames = relay(task, sink)
+        try:
+            async for kind, value in frames:
+                if kind == "message":
+                    yield message(value)
+                elif kind == "final":
+                    yield final(value)
+                else:
+                    logger.error(f"A streamed call failed: {value}")
+                    yield failed(value)
+        finally:
+            # Closed early (the caller went away): the use is interrupted and committed.
+            await frames.aclose()
+
+    headers = {"content-type": EVENT_STREAM, "cache-control": "no-cache"}
+    return HttpResponse(200, b"", headers, stream=events())
 
 
 def _http_status(code: int) -> int:
@@ -246,8 +314,8 @@ class ConstructApp:
         if method == CHALLENGE_METHOD:
             answer = await self.challenges.handle(message)
             return _json(200, answer) if answer is not None else HttpResponse(204)
-        if method == "message/send":
-            return await self._serve_a2a(message)
+        if method in ("message/send", "message/stream"):
+            return await self._serve_a2a(message, stream=method == "message/stream")
         if isinstance(method, str) and method.startswith("tools/"):
             return _rpc_error(
                 message.get("id"),
@@ -277,13 +345,38 @@ class ConstructApp:
                 args = None
             if not isinstance(args, dict):
                 return _json(400, {"error": {"code": INVALID_PARAMS, "message": "a JSON object"}})
-        try:
-            used = await self.construct.serve(
-                signed, received=received, args=args, body=body, content_type=content_type
+
+        def start(sink: StreamSink | None) -> Awaitable[ServedUse]:
+            return self.construct.serve(
+                signed,
+                received=received,
+                args=args,
+                body=body,
+                content_type=content_type,
+                sink=sink,
             )
+
+        def refuse(e: Exception) -> HttpResponse:
+            code = getattr(e, "code", INVALID_PARAMS)
+            return _json(_http_status(code), {"error": {"code": code, "message": str(e)}})
+
+        def answer(used: ServedUse) -> dict[str, Any]:
+            return {"atp_metadata": used.context, "outcome": used.outcome}
+
+        if accepts_stream(request):
+            return await _streamed(
+                start,
+                "http",
+                refuse,
+                lambda m: sse(m, "message"),
+                lambda used: sse(answer(used), "result"),
+                lambda e: sse({"error": {"code": INTERNAL_ERROR, "message": str(e)}}, "error"),
+            )
+        try:
+            used = await start(None)
         except (SignedRequestError, ServeError) as e:
-            return _json(_http_status(e.code), {"error": {"code": e.code, "message": str(e)}})
-        return _json(200, {"atp_metadata": used.context, "outcome": used.outcome})
+            return refuse(e)
+        return _json(200, answer(used))
 
     # -- MCP ---------------------------------------------------------------
 
@@ -313,7 +406,9 @@ class ConstructApp:
             return _rpc_error(request_id, DENIED, LENIENT_REFUSAL, 403)
         if method == "tools/list":
             return await self._list_mcp(route, request_id, params, token, lenient)
-        return await self._serve_mcp(route, request_id, params, token, lenient)
+        return await self._serve_mcp(
+            route, request_id, params, token, lenient, accepts_stream(request)
+        )
 
     async def _serve_mcp(
         self,
@@ -322,6 +417,7 @@ class ConstructApp:
         params: dict[str, Any],
         token: str | None,
         lenient: bool,
+        stream: bool = False,
     ) -> HttpResponse:
         received_params = {k: v for k, v in params.items() if k != "_meta"}
         rest = _without_atp_keys(params.get("_meta"))
@@ -332,28 +428,77 @@ class ConstructApp:
         if not isinstance(params.get("arguments", {}), dict | None):
             return _rpc_error(request_id, INVALID_PARAMS, "arguments must be an object")
         received = mcp_tools_call_part(received_params)
+        progress_token = rest.get("progressToken")
+        start: Start
+        refuse: Callable[[Exception], HttpResponse]
         if token is not None:
-            try:
-                used = await self.construct.serve_token(
-                    token, route, params, received=received, lenient=lenient
+            bearer = token
+
+            def start(sink: StreamSink | None) -> Awaitable[ServedUse]:
+                return self.construct.serve_token(
+                    bearer,
+                    route,
+                    params,
+                    received=received,
+                    lenient=lenient,
+                    sink=sink,
+                    progress_token=progress_token,
                 )
-            except ServeError as e:
-                return _token_refusal(request_id, e)
-            return _rpc_result(request_id, self._tool_result(used))
-        try:
-            signed, args = from_mcp_tools_call(params)
-        except SignedRequestError as e:
-            return _rpc_error(request_id, e.code, str(e))
-        if signed is None:
-            return _rpc_error(
-                request_id,
-                INVALID_SIGNED_REQUEST,
-                "unsigned request (§7.5): sign it, or present a token",
+
+            def refuse(e: Exception) -> HttpResponse:
+                if isinstance(e, ServeError):
+                    return _token_refusal(request_id, e)
+                return _rpc_error(request_id, INVALID_PARAMS, str(e))
+
+        else:
+            try:
+                signed, args = from_mcp_tools_call(params)
+            except SignedRequestError as e:
+                return _rpc_error(request_id, e.code, str(e))
+            if signed is None:
+                return _rpc_error(
+                    request_id,
+                    INVALID_SIGNED_REQUEST,
+                    "unsigned request (§7.5): sign it, or present a token",
+                )
+            envelopes = signed
+
+            def start(sink: StreamSink | None) -> Awaitable[ServedUse]:
+                return self.construct.serve(
+                    envelopes,
+                    received=received,
+                    args=args,
+                    route=route,
+                    sink=sink,
+                    progress_token=progress_token,
+                )
+
+            def refuse(e: Exception) -> HttpResponse:
+                return _rpc_error(request_id, getattr(e, "code", INVALID_PARAMS), str(e))
+
+        if stream:
+            return await _streamed(
+                start,
+                "mcp",
+                refuse,
+                lambda m: sse(m, "message"),
+                lambda used: sse(
+                    {"jsonrpc": "2.0", "id": request_id, "result": self._tool_result(used)},
+                    "message",
+                ),
+                lambda e: sse(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "error": {"code": INTERNAL_ERROR, "message": str(e)},
+                    },
+                    "message",
+                ),
             )
         try:
-            used = await self.construct.serve(signed, received=received, args=args, route=route)
+            used = await start(None)
         except (SignedRequestError, ServeError) as e:
-            return _rpc_error(request_id, e.code, str(e))
+            return refuse(e)
         return _rpc_result(request_id, self._tool_result(used))
 
     @staticmethod
@@ -413,7 +558,7 @@ class ConstructApp:
 
     # -- A2A ---------------------------------------------------------------
 
-    async def _serve_a2a(self, message: dict[str, Any]) -> HttpResponse:
+    async def _serve_a2a(self, message: dict[str, Any], *, stream: bool = False) -> HttpResponse:
         request_id = message.get("id")
         params = message.get("params")
         a2a = params.get("message") if isinstance(params, dict) else None
@@ -441,13 +586,43 @@ class ConstructApp:
             ]
             args = data[0] if data and isinstance(data[0], dict) else {}
         try:
-            used = await self.construct.serve(
-                signed, received=a2a_message_part(received), args=args, body=body
-            )
-        except (SignedRequestError, ServeError) as e:
-            return _rpc_error(request_id, e.code, str(e))
+            part = a2a_message_part(received)
         except ValueError as e:  # a malformed A2A message
             return _rpc_error(request_id, INVALID_PARAMS, str(e))
+
+        def start(sink: StreamSink | None) -> Awaitable[ServedUse]:
+            return self.construct.serve(signed, received=part, args=args, body=body, sink=sink)
+
+        def refuse(e: Exception) -> HttpResponse:
+            return _rpc_error(request_id, getattr(e, "code", INVALID_PARAMS), str(e))
+
+        def event(result: Any) -> bytes:
+            return sse({"jsonrpc": "2.0", "id": request_id, "result": result})
+
+        if stream:
+            return await _streamed(
+                start,
+                "a2a",
+                refuse,
+                event,
+                lambda used: event(self._a2a_reply(used, a2a)),
+                lambda e: sse(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "error": {"code": INTERNAL_ERROR, "message": str(e)},
+                    }
+                ),
+            )
+        try:
+            used = await start(None)
+        except (SignedRequestError, ServeError, ValueError) as e:
+            return refuse(e)
+        return _rpc_result(request_id, self._a2a_reply(used, a2a))
+
+    @staticmethod
+    def _a2a_reply(used: ServedUse, a2a: dict[str, Any]) -> dict[str, Any]:
+        """The A2A reply message: the response as a part, the response context."""
         response = (used.outcome.get("result") or {}).get("response")
         part = (
             {"kind": "data", "data": response}
@@ -465,7 +640,7 @@ class ConstructApp:
         }
         if "contextId" in a2a:
             reply["contextId"] = a2a["contextId"]
-        return _rpc_result(request_id, reply)
+        return reply
 
 
 def asgi(app: ConstructApp) -> Any:
@@ -497,9 +672,46 @@ def asgi(app: ConstructApp) -> Any:
                 "headers": [(k.encode(), v.encode()) for k, v in response.headers.items()],
             }
         )
-        await send({"type": "http.response.body", "body": response.body})
+        if response.stream is None:
+            await send({"type": "http.response.body", "body": response.body})
+            return
+        await _send_stream(response.stream, receive, send)
 
     return application
+
+
+async def _send_stream(stream: AsyncGenerator[bytes, None], receive: Any, send: Any) -> None:
+    """
+    Send a streamed response chunk by chunk. When the client disconnects, the stream
+    is closed: the call is interrupted, and its use committed with what was received.
+    """
+
+    async def disconnected() -> None:
+        while (await receive())["type"] != "http.disconnect":
+            pass
+
+    watch = asyncio.ensure_future(disconnected())
+    try:
+        while True:
+            chunk = asyncio.ensure_future(stream.__anext__())
+            done, _ = await asyncio.wait({chunk, watch}, return_when=asyncio.FIRST_COMPLETED)
+            if chunk not in done:
+                chunk.cancel()
+                await asyncio.gather(chunk, return_exceptions=True)
+                await stream.aclose()
+                return
+            try:
+                data = chunk.result()
+            except StopAsyncIteration:
+                break
+            try:
+                await send({"type": "http.response.body", "body": data, "more_body": True})
+            except OSError:
+                await stream.aclose()
+                return
+        await send({"type": "http.response.body", "body": b""})
+    finally:
+        watch.cancel()
 
 
 __all__ = ["ConstructApp", "asgi"]

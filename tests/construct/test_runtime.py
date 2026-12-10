@@ -240,7 +240,13 @@ async def test_mcp_tools_call_binding(gateway, agent, services, exchange, clock)
     use = result["_meta"]["_atp_task_id"]
     assert result["_meta"]["atp/response"]["atp_metadata"]["responder_task_id"] == use
     assert result["_meta"]["atp/response"]["outcome"]["status"] == "success"
-    assert services.mcp_calls[-1]["params"] == {"name": "create_note", "arguments": arguments}
+    # The caller's progress token goes to the server (§7.8: progress is forwarded only
+    # with one); the ATP members do not.
+    assert services.mcp_calls[-1]["params"] == {
+        "name": "create_note",
+        "arguments": arguments,
+        "_meta": {"progressToken": 1},
+    }
     proof = await gateway.construct.proofs.get(use)
     received = proof.invocation["input"]["parts"][-1]
     assert received["type"] == "mcp/tools-call"

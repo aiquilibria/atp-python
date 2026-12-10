@@ -75,7 +75,8 @@ import logging
 import random
 import time
 import uuid
-from collections.abc import Iterable
+from asyncio import FIRST_COMPLETED
+from collections.abc import AsyncIterator, Iterable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -90,6 +91,8 @@ from atp.construct.forward import (
     HttpProxy,
     Link,
     McpProxy,
+    a2a_exchange,
+    http_exchange,
     last_segment,
 )
 from atp.construct.openapi import OpenApiProxy
@@ -100,8 +103,20 @@ from atp.construct.ports import (
     Scheduler,
     SecretStore,
 )
-from atp.construct.stores import PROOF_PREFIX, KVReplayCache, ObjectProofStore, TokenStore
-from atp.construct.streams import STREAM_INTERRUPTED, StreamInterruptedError
+from atp.construct.stores import (
+    PROOF_PREFIX,
+    KVReplayCache,
+    ObjectProofStore,
+    StreamStore,
+    TokenStore,
+)
+from atp.construct.streams import (
+    STREAM_INTERRUPTED,
+    StreamInterruptedError,
+    StreamSink,
+    UseStream,
+    relay,
+)
 from atp.core.client import ATPClient
 from atp.core.dagcbor import DagCborError
 from atp.core.exceptions import ATPChallengeError, ATPCommitError, ATPError, ATPNotFoundError
@@ -360,6 +375,10 @@ class Settings:
             ``ATP_CONSTRUCT_LENIENT_HOSTS``, comma-separated); empty: none. A request
             that arrives on one of them is served only to a token issued with
             ``lenient=True``; issuing such a token needs at least one.
+        stream_lease_seconds: The longest a stream forwarded to a caller may run
+            (§7.8); then it is interrupted and its use committed. A stream left open
+            longer belongs to a Construct that stopped: ``recover_streams`` commits
+            it. Hosted: below the platform's limit on a streamed response.
     """
 
     challenge_probability: float = 0.0
@@ -371,6 +390,7 @@ class Settings:
     classification: Capability | None = None
     listing_ttl_seconds: float = 300.0
     lenient_hosts: tuple[str, ...] = ()
+    stream_lease_seconds: float = 900.0
 
     def __post_init__(self) -> None:
         hosts = self.lenient_hosts
@@ -499,6 +519,8 @@ class ClosedTask:
     omissions: OmissionReport
     challenged: bool
     commit_pending: bool
+    stream: dict[str, Any] | None = None
+    stream_mismatch: str | None = None
 
 
 def response_context(response: Any) -> dict[str, Any] | None:
@@ -621,6 +643,7 @@ class Construct:
         self.proofs = ObjectProofStore(objects, kv, prefix=proof_prefix, clock=clock)
         self.replay_cache = KVReplayCache(kv)
         self.tokens = TokenStore(kv, clock=clock)
+        self.streams = StreamStore(kv, clock=clock)
         self.url: str | None = None
         self._clock = clock
         self._rng = rng or random.SystemRandom()
@@ -936,18 +959,39 @@ class Construct:
         message.setdefault("messageId", str(uuid.uuid4()))
         return dict(message)
 
-    async def invoke_agent(self, opened: OpenedTask) -> Any:
-        """Send the request to the agent and return its JSON response."""
+    async def invoke_agent(self, opened: OpenedTask, *, stream: UseStream | None = None) -> Any:
+        """
+        Send the request to the agent and return its response (for A2A, the JSON-RPC
+        response). An answer the agent streams is recorded in ``stream`` (§7.8); with
+        a caller to forward it to (``stream.sink``), an A2A agent is sent
+        ``message/stream`` and an HTTP agent is asked for server-sent events.
+        """
         if not opened.agent.url:
             raise ValueError("the agent has no url to invoke")
+        recorder = stream if stream is not None else UseStream(opened.task_id)
+        content, headers = opened.body, dict(opened.headers)
+        streaming = recorder.sink is not None
+        if streaming and opened.agent.transport == "a2a":
+            payload = json.loads(content)
+            payload["method"] = "message/stream"
+            content = json.dumps(payload).encode()
+        if streaming:
+            headers["accept"] = "text/event-stream, application/json"
         timeout = max(1.0, opened.deadline.timestamp() - self._clock())
         async with self.http(opened.agent.url, timeout) as http:
-            response = await http.post(
-                opened.agent.url, content=opened.body, headers=opened.headers
-            )
+            if opened.agent.transport == "a2a":
+                response, body = await a2a_exchange(
+                    recorder, http, opened.agent.url, content, headers
+                )
+            else:
+                response, body = await http_exchange(
+                    recorder, http, "POST", opened.agent.url, content=content, headers=headers
+                )
         if not response.is_success:
             raise ATPError(f"the agent answered {response.status_code}")
-        return response.json()
+        if isinstance(body, str):
+            raise ValueError("the agent's answer is not JSON")
+        return body
 
     async def run_task(
         self,
@@ -959,14 +1003,94 @@ class Construct:
     ) -> ClosedTask:
         """Open ``R``, invoke the agent, and close ``R`` on its result."""
         opened = await self.open_task(agent, request, grants, deadline=deadline)
+        stream = UseStream(opened.task_id)
         try:
-            response = await self.invoke_agent(opened)
+            response = await self.invoke_agent(opened, stream=stream)
         except (httpx.HTTPError, ValueError, ATPError) as e:
-            reason = transport_security_error(e, opened.agent.url) or e
             return await self.close_task(
-                opened.task_id, None, error={"code": "agent_unavailable", "message": str(reason)}
+                opened.task_id, None, error=self._agent_error(e, opened, stream), stream=stream
             )
-        return await self.close_task(opened.task_id, response)
+        return await self.close_task(opened.task_id, response, stream=stream)
+
+    @staticmethod
+    def _agent_error(e: Exception, opened: OpenedTask, stream: UseStream) -> dict[str, str]:
+        reason = transport_security_error(e, opened.agent.url) or e
+        broken = isinstance(e, StreamInterruptedError) or stream.received_any
+        code = STREAM_INTERRUPTED if broken else "agent_unavailable"
+        return {"code": code, "message": str(reason)}
+
+    async def run_task_stream(
+        self,
+        agent: AgentTarget,
+        request: Any,
+        grants: Iterable[Grant],
+        *,
+        deadline: datetime,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """
+        ``run_task`` with the agent's answer streamed to the principal (§7.8): yields
+        ``{"opened": {"task_id", "deadline"}}``, then ``{"message": m}`` for each
+        message of the agent's answer as forwarded (stored first; ``atp/stream`` in
+        the event's ``metadata`` for an A2A agent, at the top level of the event's
+        JSON for an HTTP agent; ``T`` is ``R``), then, once ``R`` is committed, the
+        final ``{"atp_metadata": {…, "stream": {"count", "chain"}}, "outcome": …,
+        "task_id", "agent_task_id", "omitted", "commit_pending", "stream_mismatch"}``
+        (``stream_mismatch``: why the agent's stream does not match its record, or
+        ``null``). Closing the iterator early (the principal went away) interrupts the
+        answer; ``R`` is committed with what was received.
+        """
+        opened = await self.open_task(agent, request, grants, deadline=deadline)
+        task_id = opened.task_id
+        sink = StreamSink("a2a" if agent.transport == "a2a" else "http")
+        lease_until = opened.deadline.timestamp()
+        stream = UseStream(task_id, sink=sink, store=self.streams, lease_until=lease_until)
+        self._begin_stream(task_id, {"kind": "task", "task_id": task_id}, lease_until)
+
+        async def answer() -> ClosedTask:
+            invoked = asyncio.ensure_future(self.invoke_agent(opened, stream=stream))
+            aborted = asyncio.ensure_future(sink.aborted.wait())
+            try:
+                await asyncio.wait({invoked, aborted}, return_when=FIRST_COMPLETED)
+            finally:
+                aborted.cancel()
+            if not invoked.done():
+                invoked.cancel()
+                await asyncio.gather(invoked, return_exceptions=True)
+                error = {"code": STREAM_INTERRUPTED, "message": sink.abort_reason}
+                return await self.close_task(task_id, None, error=error, stream=stream)
+            try:
+                response = invoked.result()
+            except (httpx.HTTPError, ValueError, ATPError) as e:
+                error = self._agent_error(e, opened, stream)
+                return await self.close_task(task_id, None, error=error, stream=stream)
+            return await self.close_task(task_id, response, stream=stream)
+
+        work = asyncio.ensure_future(answer())
+        frames = relay(work, sink)
+        try:
+            yield {"opened": {"task_id": task_id, "deadline": int(lease_until)}}
+            async for kind, value in frames:
+                if kind == "message":
+                    yield {"message": value}
+                elif kind == "final":
+                    yield self._final_line(value)
+                else:
+                    yield {"error": {"code": "construct_error", "message": str(value)}}
+        finally:
+            if not work.done():
+                sink.abort("the principal disconnected")
+            await frames.aclose()
+            await asyncio.wait({work})
+
+    def _final_line(self, closed: "ClosedTask") -> dict[str, Any]:
+        meta: dict[str, Any] = {
+            "responder_system_uri": self.system_uri,
+            "responder_task_id": closed.task_id,
+            "stream": closed.stream,
+        }
+        if closed.commit_pending:
+            meta["commit_pending"] = True
+        return {"atp_metadata": meta, **_closed_summary(closed)}
 
     # -- serve -----------------------------------------------------------
 
@@ -1036,6 +1160,8 @@ class Construct:
         body: bytes | None = None,
         content_type: str | None = None,
         route: Route | None = None,
+        sink: StreamSink | None = None,
+        progress_token: Any = None,
     ) -> ServedUse:
         """
         Serve a signed call under a UCAN delegation chain (§8.5 steps 3–4).
@@ -1049,6 +1175,10 @@ class Construct:
                 binding's ``{"name", "arguments"}`` and the invocation's ``cmd`` must
                 be the server's command (§7.5, MCP binding). ``None`` for the HTTP and
                 A2A bindings, whose invocation's ``cmd`` names the server.
+            sink: A caller that accepts a stream (§7.8): the server's messages are
+                forwarded to it as they arrive, each stored first, and the use is
+                committed before this returns the final response.
+            progress_token: The caller's MCP progress token, passed to the server.
 
         Raises:
             SignedRequestError: a check of §7.5 or §9.4 failed.
@@ -1101,8 +1231,9 @@ class Construct:
             invocation=invocation,
             body=body,
             content_type=content_type,
+            progress_token=progress_token,
         )
-        return await self._use(task_id, previous, served, context, recorded_invocation)
+        return await self._use(task_id, previous, served, context, recorded_invocation, sink)
 
     def _token(self, token: str, *, lenient: bool) -> tuple[str, dict[str, Any]]:
         """
@@ -1141,6 +1272,8 @@ class Construct:
         *,
         received: dict[str, Any],
         lenient: bool = False,
+        sink: StreamSink | None = None,
+        progress_token: Any = None,
     ) -> ServedUse:
         """
         Serve an MCP ``tools/call`` of ``route`` made with a bearer token (§7.5, token
@@ -1185,8 +1318,10 @@ class Construct:
                 "parts": [received],
             },
         }
-        context = ForwardContext(self, route.cmd, tool, arguments, use_id)
-        return await self._use(task_id, previous, route, context, recorded_invocation)
+        context = ForwardContext(
+            self, route.cmd, tool, arguments, use_id, progress_token=progress_token
+        )
+        return await self._use(task_id, previous, route, context, recorded_invocation, sink)
 
     async def _use(
         self,
@@ -1195,20 +1330,36 @@ class Construct:
         route: Route,
         context: ForwardContext,
         recorded_invocation: dict[str, Any],
+        sink: StreamSink | None = None,
     ) -> ServedUse:
-        """Forward a claimed use, record it with ``[R, U_(k-1)]``, and commit it."""
+        """
+        Forward a claimed use, record it with ``[R, U_(k-1)]``, and commit it. With a
+        ``sink``, the use's stream is stored message by message and forwarded (§7.8);
+        the caller going away or the stream lease ending interrupts it, and the use is
+        committed with what was received.
+        """
         use_id = context.use_task_id
-        try:
-            forwarded = await route.forward.forward(context)
-        except (httpx.HTTPError, ATPError, KeyError, ValueError) as e:
-            reason = transport_security_error(e) or e
-            logger.warning(
-                f"Forwarding {context.tool} of {route.cmd} for {use_id} failed: {reason}"
+        lease_until = self._clock() + self.settings.stream_lease_seconds
+        if sink is not None:
+            context.stream = UseStream(
+                use_id, sink=sink, store=self.streams, lease_until=lease_until
             )
-            # A stream that broke off is recorded with every message received (§7.8).
-            broken = isinstance(e, StreamInterruptedError) or context.recorder.received_any
-            code = STREAM_INTERRUPTED if broken else "forward_failed"
-            forwarded = Forwarded(None, "error", {"code": code, "message": str(reason)})
+            self._begin_stream(
+                use_id,
+                {
+                    "kind": "use",
+                    "task_id": task_id,
+                    "previous": previous,
+                    "invocation": recorded_invocation,
+                },
+                lease_until,
+            )
+            sink.started.set()
+            forwarded = await self._until_interrupted(
+                self._forward(route, context), sink, lease_until
+            )
+        else:
+            forwarded = await self._forward(route, context)
         dependencies = [Dependency(system_uri=self.system_uri, task_id=task_id)]
         if previous is not None:
             dependencies.append(Dependency(system_uri=self.system_uri, task_id=previous))
@@ -1229,7 +1380,132 @@ class Construct:
         }
         if not committed:
             meta["commit_pending"] = True
+        if sink is not None:
+            meta["stream"] = context.recorder.meta()
+            self._finish_stream(use_id)
         return ServedUse(use_id, previous, proof.outcome, meta)
+
+    async def _forward(self, route: Route, context: ForwardContext) -> Forwarded:
+        """Forward a call; a failure is the use's error outcome."""
+        try:
+            return await route.forward.forward(context)
+        except (httpx.HTTPError, ATPError, KeyError, ValueError) as e:
+            reason = transport_security_error(e) or e
+            logger.warning(
+                f"Forwarding {context.tool} of {route.cmd} for {context.use_task_id} "
+                f"failed: {reason}"
+            )
+            # A stream that broke off is recorded with every message received (§7.8).
+            broken = isinstance(e, StreamInterruptedError) or context.recorder.received_any
+            code = STREAM_INTERRUPTED if broken else "forward_failed"
+            return Forwarded(None, "error", {"code": code, "message": str(reason)})
+
+    async def _until_interrupted(
+        self, work: Any, sink: StreamSink, lease_until: float
+    ) -> Forwarded:
+        """
+        Run ``work`` (a forward) until it returns, the caller goes away
+        (``sink.aborted``), or the stream's lease ends; then it is cancelled and the
+        stream is interrupted.
+        """
+        task = asyncio.ensure_future(work)
+        aborted = asyncio.ensure_future(sink.aborted.wait())
+        timeout = max(0.0, lease_until - self._clock())
+        try:
+            await asyncio.wait({task, aborted}, timeout=timeout, return_when=FIRST_COMPLETED)
+        finally:
+            aborted.cancel()
+        if task.done():
+            result: Forwarded = task.result()
+            return result
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        reason = (
+            sink.abort_reason
+            if sink.aborted.is_set()
+            else "the stream reached the Construct's time limit"
+        )
+        return Forwarded(None, "error", {"code": STREAM_INTERRUPTED, "message": reason})
+
+    def _begin_stream(self, task_id: str, header: dict[str, Any], lease_until: float) -> None:
+        """Open a stored stream; a recovery is scheduled for when its lease ends."""
+        self.streams.begin(task_id, header, lease_until)
+        if self.scheduler is not None:
+            self.scheduler.schedule(
+                f"stream-{task_id}",
+                datetime.fromtimestamp(lease_until + 1, tz=UTC),
+                {EVENT: "stream", "task_id": task_id},
+            )
+
+    def _finish_stream(self, task_id: str) -> None:
+        try:
+            self.streams.finish(task_id)
+            if self.scheduler is not None:
+                self.scheduler.cancel(f"stream-{task_id}")
+        except Exception as e:  # the stream's Task is committed; recovery finds it so
+            logger.warning(f"Closing the stored stream of {task_id} failed: {e}")
+
+    async def recover_streams(self) -> list[str]:
+        """
+        Commit the Tasks whose streams a Construct that stopped left open (§7.8,
+        broken streams): each whose lease has ended is committed with
+        ``stream_interrupted`` and its stored entries (a use with ``[R, U_(k-1)]``;
+        ``R`` closed with the agent's answer as far as it was received). A stream
+        whose lease has not ended may still be running; with a scheduler its
+        recovery is scheduled. Returns the Tasks committed.
+        """
+        recovered = []
+        now = self._clock()
+        for task_id, lease_until in self.streams.open().items():
+            if lease_until < now:
+                if await self.recover_stream(task_id):
+                    recovered.append(task_id)
+            elif self.scheduler is not None:
+                self.scheduler.schedule(
+                    f"stream-{task_id}",
+                    datetime.fromtimestamp(lease_until + 1, tz=UTC),
+                    {EVENT: "stream", "task_id": task_id},
+                )
+        return recovered
+
+    async def recover_stream(self, task_id: str) -> bool:
+        """Commit one stored stream's Task as interrupted (see ``recover_streams``)."""
+        if task_id not in self.streams.open():
+            return False
+        header = self.streams.header(task_id)
+        if header is None:
+            self.streams.finish(task_id)
+            return False
+        stream = UseStream.restored(task_id, self.streams.entries(task_id))
+        error = {
+            "code": STREAM_INTERRUPTED,
+            "message": "the Construct stopped during the stream",
+        }
+        if header.get("kind") == "task":
+            record = self.task_record(task_id)
+            if record is not None and record["state"] == OPEN:
+                await self.close_task(task_id, None, error=error, stream=stream)
+            self._finish_stream(task_id)
+            return True
+        if not self.is_committed(task_id):
+            if await self.proofs.get(task_id) is not None:
+                await self.retry_commit(task_id)
+            else:
+                dependencies = [Dependency(system_uri=self.system_uri, task_id=header["task_id"])]
+                if header.get("previous") is not None:
+                    dependencies.append(
+                        Dependency(system_uri=self.system_uri, task_id=header["previous"])
+                    )
+                proof = self._build(
+                    task_id,
+                    header["invocation"],
+                    stream.outcome(build_outcome(None, status="error", error=error)),
+                    dependencies,
+                )
+                await self.proofs.save(proof)
+                await self._commit_held(proof)
+        self._finish_stream(task_id)
+        return True
 
     # -- listings ----------------------------------------------------------
 
@@ -1367,6 +1643,7 @@ class Construct:
         response: Any,
         *,
         error: dict[str, str] | None = None,
+        stream: UseStream | None = None,
     ) -> ClosedTask:
         """
         Close ``R`` on the agent's result (§8.5 step 6), or with ``error`` when the
@@ -1376,8 +1653,17 @@ class Construct:
         is committed after its uses with ``[A, U_last]``. For an agent with token
         access there is no agent Task: ``R``'s dependencies are ``[U_last]`` and its
         outcome records the agent's answer as received.
+
+        ``stream`` holds the messages of an answer the agent streamed (§7.8), recorded
+        in ``R``'s ``outcome.stream`` (after a restart, the stored ones); an ATP
+        agent's stream is checked against its committed record, and a mismatch marks
+        its dependency entry ``compromised``, is reported with a signed assessment, and
+        is told to the principal (``ClosedTask.stream_mismatch``).
         """
         closed_at = self._clock()
+        if stream is None and task_id in self.streams.open():
+            stream = UseStream.restored(task_id, self.streams.entries(task_id))
+        mismatch: str | None = None
 
         def change(record: dict[str, Any]) -> dict[str, Any]:
             if record["state"] != OPEN:
@@ -1413,6 +1699,17 @@ class Construct:
                     _set_integrity(agent_dependency, IntegrityAssessment.COMPROMISED)
                 elif not verified:
                     logger.warning(f"Task {task_id}: agent outcome not verified: {message}")
+                checked = (stream or UseStream(task_id)).check_upstream(context, agent.transport)
+                if agent_dependency is not None and not checked.verified:
+                    mismatch = checked.reason
+                    logger.warning(f"Task {task_id}: the agent's stream: {mismatch}")
+                    _set_integrity(agent_dependency, IntegrityAssessment.COMPROMISED)
+                    await self.report_compromised(
+                        agent.did,
+                        agent_dependency.task_id,
+                        task_id,
+                        "a stream that does not match",
+                    )
 
         omissions = await self.check_omissions(task_id, record["uses"])
         if agent_dependency is not None and agent_dependency.task_id in omissions.omitted:
@@ -1434,9 +1731,13 @@ class Construct:
             outcome = build_outcome(response)
         else:
             outcome = build_outcome(response, status="error", error=error)
+        if stream is not None:
+            outcome = stream.outcome(outcome)
         proof = self._build(task_id, record["invocation"], outcome, dependencies)
         await self.proofs.save(proof)
         committed = await self._commit_held(proof)
+        if task_id in self.streams.open():
+            self._finish_stream(task_id)
         return ClosedTask(
             task_id,
             agent_dependency.task_id if agent_dependency is not None else None,
@@ -1445,6 +1746,8 @@ class Construct:
             omissions,
             challenged,
             not committed,
+            stream.meta() if stream is not None else None,
+            mismatch,
         )
 
     async def _caller_commit(self, iss: str, caller_task_id: str) -> Commit | None:
@@ -1575,14 +1878,25 @@ class Construct:
         return report
 
     async def _report_omission(self, iss: str, caller_task_id: str, task_id: str) -> None:
+        await self.report_compromised(iss, caller_task_id, task_id)
+
+    async def report_compromised(
+        self, iss: str, assessed_task_id: str, task_id: str, what: str = "an omission"
+    ) -> None:
+        """
+        Submit a signed assessment, Integrity ``compromised``, of the Task
+        ``assessed_task_id`` of ``iss`` (§9.3), by the Construct's Task ``task_id``:
+        for an omission (§9.5) or a stream that does not match its record (§7.8).
+        """
+        caller_task_id = assessed_task_id
         try:
             system_id, here = self.resolver.locate(iss)
         except ATPError:
             return
         if not here:
             logger.warning(
-                f"Omission by {caller_task_id} of {iss}: the Assessment API of its Exchange "
-                "is not reachable with this Construct's API key; not reported"
+                f"Finding ({what}) on {caller_task_id} of {iss}: the Assessment API of its "
+                "Exchange is not reachable with this Construct's API key; not reported"
             )
             return
         try:
@@ -1595,7 +1909,7 @@ class Construct:
                 assessor_task_id=task_id,
             )
         except ATPError as e:
-            logger.error(f"Reporting the omission by {caller_task_id} failed: {e}")
+            logger.error(f"Reporting {what} by {caller_task_id} failed: {e}")
 
     async def _challenge(self, agent_did: str, dependency: Dependency, task_id: str) -> bool:
         """Challenge the agent's Task (§8.3); a failed check marks it compromised."""
@@ -1787,6 +2101,10 @@ class Construct:
             return {"closed": True, "commit_pending": closed.commit_pending}
         if kind == "commit":
             return {"committed": await self.retry_commit(task_id, event.get("delay"))}
+        if kind == "stream":
+            return {"recovered": await self.recover_stream(task_id)}
+        if kind == "recover_streams":
+            return {"recovered": await self.recover_streams()}
         if kind == "omission":
             record = self.task_record(task_id)
             if record is None:
@@ -1799,11 +2117,7 @@ class Construct:
             )
             return {"omitted": report.omitted, "pending": report.pending}
         if kind in ("run_task", "open_task"):
-            agent = AgentTarget(**event["agent"])
-            grants = [Grant(**g) for g in event.get("grants", [])]
-            deadline = datetime.fromtimestamp(
-                self._clock() + float(event.get("deadline_seconds", 300)), tz=UTC
-            )
+            agent, grants, deadline = self._invocation(event)
             if kind == "open_task":
                 opened = await self.open_task(
                     agent, event.get("request"), grants, deadline=deadline
@@ -1826,6 +2140,25 @@ class Construct:
             return _closed_summary(closed)
         raise ValueError(f"unknown event {kind!r}")
 
+    def _invocation(self, event: dict[str, Any]) -> tuple[AgentTarget, list[Grant], datetime]:
+        agent = AgentTarget(**event["agent"])
+        grants = [Grant(**g) for g in event.get("grants", [])]
+        deadline = datetime.fromtimestamp(
+            self._clock() + float(event.get("deadline_seconds", 300)), tz=UTC
+        )
+        return agent, grants, deadline
+
+    def stream_event(self, event: dict[str, Any]) -> AsyncIterator[dict[str, Any]] | None:
+        """
+        The streamed answer to an event, or ``None`` for an event answered whole:
+        ``run_task`` with ``"stream": true`` is answered by ``run_task_stream``, one
+        JSON object per line (see ``atp.construct.aws``).
+        """
+        if event.get(EVENT) != "run_task" or event.get("stream") is not True:
+            return None
+        agent, grants, deadline = self._invocation(event)
+        return self.run_task_stream(agent, event.get("request"), grants, deadline=deadline)
+
 
 def _closed_summary(closed: ClosedTask) -> dict[str, Any]:
     return {
@@ -1834,6 +2167,7 @@ def _closed_summary(closed: ClosedTask) -> dict[str, Any]:
         "outcome": closed.outcome,
         "omitted": closed.omissions.omitted,
         "commit_pending": closed.commit_pending,
+        "stream_mismatch": closed.stream_mismatch,
     }
 
 

@@ -270,13 +270,13 @@ async def _mcp_exchange(
     raise StreamInterruptedError("the server ended its stream without the result")
 
 
-async def _http_exchange(
-    ctx: ForwardContext, http: httpx.AsyncClient, method: str, url: str, **kwargs: Any
+async def http_exchange(
+    recorder: UseStream, http: httpx.AsyncClient, method: str, url: str, **kwargs: Any
 ) -> tuple[httpx.Response, Any]:
     """
     Send an HTTP request and read the answer: its body, or, for server-sent events,
     each event's data (a JSON object, else ``{"data": <text>}``): every event but the
-    last is recorded as it arrives (``ctx.stream``), and the last is the response.
+    last is recorded as it arrives (``recorder``), and the last is the response.
     """
     async with http.stream(method, url, **kwargs) as response:
         if not response.is_success or not _is_event_stream(response):
@@ -288,7 +288,7 @@ async def _http_exchange(
             if not isinstance(message, dict):
                 message = {"data": data}
             if held is not None:
-                await ctx.recorder.received(held, kind=HTTP)
+                await recorder.received(held, kind=HTTP)
             held = message
     if held is None:
         raise StreamInterruptedError("the server ended its stream without a message")
@@ -410,8 +410,8 @@ class HttpProxy:
                 params = {
                     k: v if isinstance(v, str) else json.dumps(v) for k, v in ctx.args.items()
                 }
-                response, body = await _http_exchange(
-                    ctx, http, method, self.url, params=params, headers=headers
+                response, body = await http_exchange(
+                    ctx.recorder, http, method, self.url, params=params, headers=headers
                 )
             else:
                 digest_bound = ctx.invocation is not None and set(ctx.invocation.args) == {"digest"}
@@ -421,8 +421,8 @@ class HttpProxy:
                 else:
                     content = json.dumps(ctx.args).encode()
                     headers["content-type"] = "application/json"
-                response, body = await _http_exchange(
-                    ctx, http, method, self.url, content=content, headers=headers
+                response, body = await http_exchange(
+                    ctx.recorder, http, method, self.url, content=content, headers=headers
                 )
         if response.is_success:
             return Forwarded(body)
@@ -622,8 +622,8 @@ class Link:
                         ctx.recorder, http, self.url, content, headers
                     )
                 else:
-                    response, body = await _http_exchange(
-                        ctx, http, "POST", self.url, content=content, headers=headers
+                    response, body = await http_exchange(
+                        ctx.recorder, http, "POST", self.url, content=content, headers=headers
                     )
         if not response.is_success:
             return Forwarded(body, "error", _upstream_error(response))
@@ -639,6 +639,15 @@ class Link:
             verified, message = False, "the response names another system"
             for evaluation in dependency.evaluations:
                 evaluation.evaluation_result = IntegrityAssessment.COMPROMISED.value
+        checked = ctx.recorder.check_upstream(context, self.transport)
+        if dependency is not None and verified and not checked.verified:
+            # The stream does not match the Toolbox's record (§7.8): an integrity finding.
+            verified, message = False, f"stream: {checked.reason}"
+            for evaluation in dependency.evaluations:
+                evaluation.evaluation_result = IntegrityAssessment.COMPROMISED.value
+            await construct.report_compromised(
+                self.did, dependency.task_id, ctx.use_task_id, "a stream that does not match"
+            )
         deps = [dependency] if dependency is not None else []
         if not verified:
             # Not incorporated: an unverified result is not returned (§8.2).
@@ -655,6 +664,9 @@ __all__ = [
     "Forwarded",
     "Forwarder",
     "HttpProxy",
+    "a2a_exchange",
+    "a2a_final",
+    "http_exchange",
     "Link",
     "LINK_TRANSPORTS",
     "McpProxy",

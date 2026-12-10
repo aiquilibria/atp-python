@@ -8,6 +8,7 @@ import base64
 import hashlib
 import json
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 
@@ -169,6 +170,38 @@ def test_dynamodb_conditional_writes_and_expiry(aws_env):
     clock.now += 60  # past the TTL, before DynamoDB deletes the item
     assert kv.get("nonce:x") is None
     assert kv.put("nonce:x", {"exp": 2}, expect=None, expires_at=clock.now + 30) == 1
+
+
+@pytest.mark.parametrize("backend", ["dynamodb", "sqlite"])
+def test_stream_store_keeps_each_message_durably(aws_env, backend, tmp_path):
+    """Record before forward (spec v0.3 §7.8) in DynamoDB (GetItem/PutItem only) and SQLite."""
+    from atp.construct.local import SQLiteKeyValueStore
+    from atp.construct.stores import STREAM_PIECE, StreamStore
+
+    clock = Clock()
+    if backend == "dynamodb":
+        kv: Any = aws.DynamoKeyValueStore(
+            TABLE, client=aws_env["dynamodb"], clock=clock, prefix="c1#"
+        )
+    else:
+        kv = SQLiteKeyValueStore(tmp_path / "kv.db", clock=clock)
+    store = StreamStore(kv, clock=clock)
+    lease = clock.now + 900
+    store.begin("u1", {"kind": "use", "task_id": "r", "previous": None}, lease)
+    store.begin("u2", {"kind": "task", "task_id": "u2"}, lease + 10)
+    assert store.open() == {"u1": lease, "u2": lease + 10}
+    large = {"message": {"data": "x" * (2 * STREAM_PIECE + 5)}, "seq": 2}
+    store.append("u1", 0, {"message": {"n": 1}, "seq": 1}, lease)
+    store.append("u1", 1, large, lease)  # over DynamoDB's item size: split in pieces
+    store.append("u1", 2, {"message": {"m": 1}, "reply": {"error": {"code": -32601}}}, lease)
+    with pytest.raises(ConditionFailedError):  # create-only
+        store.append("u1", 0, {"message": {"n": 0}}, lease)
+    assert store.entries("u1")[1] == large
+    assert len(store.entries("u1")) == 3
+    assert store.header("u1")["kind"] == "use"
+    store.finish("u1")
+    assert store.open() == {"u2": lease + 10}
+    assert store.entries("u3") == []
 
 
 def test_s3_object_lock_store(aws_env):

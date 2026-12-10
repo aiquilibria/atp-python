@@ -21,6 +21,17 @@ Task the token is bound to, the permitted ``[{cmd, pol}]``, the principal's labe
 agent, whether the token is valid on the lenient address, and its expiry (also the
 item's ``expires_at``). The token itself is returned once, when it is issued, and never
 stored or recorded.
+
+``StreamStore`` keeps each message of a stream the Construct forwards before it is
+forwarded (spec v0.3 §7.8, record before forward), in the ``KeyValueStore``:
+``stream:<task>`` holds what is needed to commit the Task without its caller (the Task
+``R``, the previous use, the recorded invocation) and its lease, ``stream:<task>:<n>``
+the ``n``-th entry of ``outcome.stream`` (split over ``stream:<task>:<n>.<k>`` when
+large), and ``streams`` the Tasks whose streams are open. Only create-only and
+conditional writes and single-item reads are used (the hosted runtime's role has
+``GetItem`` and ``PutItem`` only). A stream still open when its lease ends belongs to
+a Construct that stopped: it is committed as interrupted from the stored entries
+(``Construct.recover_streams``).
 """
 
 import hashlib
@@ -237,8 +248,94 @@ class TokenStore:
         return digest, item.value
 
 
+STREAM_PREFIX = "stream:"
+STREAM_REGISTRY = "streams"
+STREAM_PIECE = 100_000  # characters of an entry's JSON per item (DynamoDB: 400 KB)
+STREAM_RETAIN_SECONDS = 86400  # stream items outlive their lease by a day
+
+
+class StreamStore:
+    """Streams being forwarded, message by message, in a ``KeyValueStore``."""
+
+    def __init__(
+        self, kv: KeyValueStore, *, clock: Callable[[], float] = time.time, attempts: int = 64
+    ):
+        self.kv = kv
+        self._clock = clock
+        self.attempts = attempts
+
+    def _update_registry(self, change: Callable[[dict[str, Any]], dict[str, Any]]) -> None:
+        for _ in range(self.attempts):
+            item = self.kv.get(STREAM_REGISTRY)
+            current = dict(item.value.get("open", {})) if item is not None else {}
+            try:
+                self.kv.put(
+                    STREAM_REGISTRY,
+                    {"open": change(current)},
+                    expect=item.version if item is not None else None,
+                )
+                return
+            except ConditionFailedError:
+                continue
+        raise ATPStorageError("the register of open streams stayed contended")
+
+    def begin(self, task_id: str, header: dict[str, Any], lease_until: float) -> None:
+        """Open the stream of ``task_id``, committable alone until ``lease_until``."""
+        expires = lease_until + STREAM_RETAIN_SECONDS
+        self.kv.put(
+            STREAM_PREFIX + task_id,
+            {**header, "lease_until": lease_until},
+            expect=None,
+            expires_at=expires,
+        )
+        self._update_registry(lambda current: {**current, task_id: lease_until})
+
+    def header(self, task_id: str) -> dict[str, Any] | None:
+        item = self.kv.get(STREAM_PREFIX + task_id)
+        return item.value if item is not None else None
+
+    def append(self, task_id: str, index: int, entry: dict[str, Any], lease_until: float) -> None:
+        """Store the ``index``-th entry (from 0) durably; create-only."""
+        data = json.dumps(entry, separators=(",", ":"))
+        pieces = [data[i : i + STREAM_PIECE] for i in range(0, len(data), STREAM_PIECE)] or [""]
+        expires = lease_until + STREAM_RETAIN_SECONDS
+        key = f"{STREAM_PREFIX}{task_id}:{index}"
+        for k, piece in enumerate(pieces[1:], start=1):
+            self.kv.put(f"{key}.{k}", {"data": piece}, expect=None, expires_at=expires)
+        self.kv.put(
+            key, {"data": pieces[0], "pieces": len(pieces)}, expect=None, expires_at=expires
+        )
+
+    def entries(self, task_id: str) -> list[dict[str, Any]]:
+        """The stored entries, in order."""
+        found: list[dict[str, Any]] = []
+        while True:
+            key = f"{STREAM_PREFIX}{task_id}:{len(found)}"
+            item = self.kv.get(key)
+            if item is None:
+                return found
+            data = str(item.value.get("data", ""))
+            for k in range(1, int(item.value.get("pieces", 1))):
+                piece = self.kv.get(f"{key}.{k}")
+                if piece is None:
+                    raise ATPStorageError(f"a piece of {key} is missing")
+                data += str(piece.value.get("data", ""))
+            found.append(json.loads(data))
+
+    def finish(self, task_id: str) -> None:
+        """The stream's Task is committed: it is no longer open."""
+        self._update_registry(lambda current: {k: v for k, v in current.items() if k != task_id})
+
+    def open(self) -> dict[str, float]:
+        """The open streams: ``{task_id: lease_until}``."""
+        item = self.kv.get(STREAM_REGISTRY)
+        return {str(k): float(v) for k, v in (item.value.get("open", {}) if item else {}).items()}
+
+
 __all__ = [
     "PROOF_PREFIX",
+    "STREAM_PREFIX",
+    "StreamStore",
     "KVReplayCache",
     "ObjectProofStore",
     "TOKEN_PREFIX",

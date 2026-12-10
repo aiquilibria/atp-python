@@ -63,6 +63,7 @@ from atp.core.signed_requests import (
     challenge_invocation,
     with_jsonrpc_params,
 )
+from atp.core.streams import verify_stream
 from atp.core.transport import is_loopback, pq_ssl_context, transport_security_error
 from atp.core.verification import check_proof_hashes, compare_with_sketch, verify_outcome
 
@@ -864,6 +865,37 @@ class ATPClient:
             ],
         )
         return verified, message, dependency
+
+    async def verify_stream(
+        self,
+        received: list[Any],
+        final: dict[str, Any],
+        binding: str,
+    ) -> tuple[bool, str, Dependency | None]:
+        """
+        Verify a streamed response (spec §7.8) before relying on it: the intermediate
+        messages ``received`` (as they arrived, with their ``atp/stream``) against the
+        final message ``final`` (its response context in any binding of §7.5) —
+        ``seq`` without a gap, the running hash, the messages equal to the
+        ``seq``-bearing entries of ``outcome.stream`` — and the outcome against the
+        commit (``verify_response_context``). ``binding`` is ``mcp``, ``a2a``, or
+        ``http``.
+
+        Returns:
+            ``(verified, message, dependency)`` as ``verify_response_context``; a
+            stream that does not check marks the dependency Integrity
+            ``compromised``.
+        """
+        context = response_context_of(final) or {}
+        check = verify_stream(received, context, binding)
+        verified, message, dependency = await self.verify_response_context(context)
+        if check.verified:
+            return verified, message, dependency
+        if dependency is not None:
+            for evaluation in dependency.evaluations:
+                if evaluation.evaluation_type == AssessmentDimension.INTEGRITY.value:
+                    evaluation.evaluation_result = IntegrityAssessment.COMPROMISED.value
+        return False, f"stream: {check.reason}", dependency
 
     def target_did(self, system_id: str) -> str:
         """The DID of a system registered at this client's Exchange (spec §4.6)."""

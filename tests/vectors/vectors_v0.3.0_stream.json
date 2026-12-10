@@ -1,0 +1,224 @@
+{
+  "spec": "https://agenttrustprotocol.org/spec/v0.3",
+  "spec_version": "0.3.0",
+  "status": "draft",
+  "description": "ATP v0.3.0 (draft) running hash of streamed responses (\u00a77.8): h_0 = SHA256(UTF8('atp-stream|' + T)), d_n = SHA256(JCS(message_n)), h_n = SHA256(h_(n-1) || d_n) over the raw 32-byte digests, chain = hex(h_n). message_n is the message as forwarded without its atp/stream member (an object created to hold it stays, empty).",
+  "carried_in": {
+    "mcp": "params._meta['atp/stream']",
+    "a2a": "metadata['atp/stream']",
+    "http": "the event's JSON object, member 'atp/stream'"
+  },
+  "cases": [
+    {
+      "name": "no intermediate messages",
+      "binding": "mcp",
+      "task_id": "0f8fad5b-d9cb-469f-a165-70867728950e",
+      "h_0": "849b9c1aa2acd4a92d1dba9f5793bec73379b3feffc53a3e893e66a13dc884d3",
+      "steps": [],
+      "final": {
+        "count": 0,
+        "chain": "849b9c1aa2acd4a92d1dba9f5793bec73379b3feffc53a3e893e66a13dc884d3"
+      }
+    },
+    {
+      "name": "MCP notifications (a log message without _meta, a progress notification with one)",
+      "binding": "mcp",
+      "task_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+      "h_0": "20a981bb956a2ce2c9eb98f13cb94b25644483fad2e96a3018ead423900caed9",
+      "steps": [
+        {
+          "message_n": {
+            "jsonrpc": "2.0",
+            "method": "notifications/message",
+            "params": {
+              "level": "info",
+              "data": "line 1",
+              "_meta": {}
+            }
+          },
+          "canonical": "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"_meta\":{},\"data\":\"line 1\",\"level\":\"info\"}}",
+          "digest": "6f98b40141b05fecd0b714166f3da98e4058d066c029eb79fc7b7d47f366a96b",
+          "chain": "7643e8d6f8b1f1766425ccf1f4490322cd2c14ea62fc8efe0e942c703ab4d6d5",
+          "forwarded": {
+            "jsonrpc": "2.0",
+            "method": "notifications/message",
+            "params": {
+              "level": "info",
+              "data": "line 1",
+              "_meta": {
+                "atp/stream": {
+                  "seq": 1,
+                  "chain": "7643e8d6f8b1f1766425ccf1f4490322cd2c14ea62fc8efe0e942c703ab4d6d5"
+                }
+              }
+            }
+          }
+        },
+        {
+          "message_n": {
+            "jsonrpc": "2.0",
+            "method": "notifications/progress",
+            "params": {
+              "progressToken": 7,
+              "progress": 50,
+              "_meta": {
+                "x": 1
+              }
+            }
+          },
+          "canonical": "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"_meta\":{\"x\":1},\"progress\":50,\"progressToken\":7}}",
+          "digest": "81f1f5ea6bd711f2dd1072795d833568896e7590c4ea13cf0903dda81fb25dd8",
+          "chain": "b184e358bae6a366d10852a3d28d5460d186286a2e8e290900bb373687328aaa",
+          "forwarded": {
+            "jsonrpc": "2.0",
+            "method": "notifications/progress",
+            "params": {
+              "progressToken": 7,
+              "progress": 50,
+              "_meta": {
+                "x": 1,
+                "atp/stream": {
+                  "seq": 2,
+                  "chain": "b184e358bae6a366d10852a3d28d5460d186286a2e8e290900bb373687328aaa"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "final": {
+        "count": 2,
+        "chain": "b184e358bae6a366d10852a3d28d5460d186286a2e8e290900bb373687328aaa"
+      }
+    },
+    {
+      "name": "A2A status-update events",
+      "binding": "a2a",
+      "task_id": "3b241101-e2bb-4255-8caf-4136c566a962",
+      "h_0": "1dfd3ec840d9b17caa1dfc5f7f7cbc9332fd5dbfa7712bf7557f2d543fa38c94",
+      "steps": [
+        {
+          "message_n": {
+            "kind": "status-update",
+            "taskId": "t-1",
+            "contextId": "c-1",
+            "status": {
+              "state": "working"
+            },
+            "final": false,
+            "metadata": {}
+          },
+          "canonical": "{\"contextId\":\"c-1\",\"final\":false,\"kind\":\"status-update\",\"metadata\":{},\"status\":{\"state\":\"working\"},\"taskId\":\"t-1\"}",
+          "digest": "e5609baa3c8e205aa1a8d72de0971429be734e3c197427f58da476882f6e22c7",
+          "chain": "f2a628e59b391c82dabad3ec698abc4d8f3fd87f73724078cb2dac46c0ca1c34",
+          "forwarded": {
+            "kind": "status-update",
+            "taskId": "t-1",
+            "contextId": "c-1",
+            "status": {
+              "state": "working"
+            },
+            "final": false,
+            "metadata": {
+              "atp/stream": {
+                "seq": 1,
+                "chain": "f2a628e59b391c82dabad3ec698abc4d8f3fd87f73724078cb2dac46c0ca1c34"
+              }
+            }
+          }
+        },
+        {
+          "message_n": {
+            "kind": "artifact-update",
+            "taskId": "t-1",
+            "contextId": "c-1",
+            "artifact": {
+              "artifactId": "a-1",
+              "parts": [
+                {
+                  "kind": "text",
+                  "text": "hi"
+                }
+              ]
+            },
+            "metadata": {
+              "step": 2
+            }
+          },
+          "canonical": "{\"artifact\":{\"artifactId\":\"a-1\",\"parts\":[{\"kind\":\"text\",\"text\":\"hi\"}]},\"contextId\":\"c-1\",\"kind\":\"artifact-update\",\"metadata\":{\"step\":2},\"taskId\":\"t-1\"}",
+          "digest": "e5508a22570bafea997a96966607363115aa0d105bdd5aafc0109b57f77891b3",
+          "chain": "004d3e9f26116295ce1844e9c3fc005abd0a53363655aed943279746dba79082",
+          "forwarded": {
+            "kind": "artifact-update",
+            "taskId": "t-1",
+            "contextId": "c-1",
+            "artifact": {
+              "artifactId": "a-1",
+              "parts": [
+                {
+                  "kind": "text",
+                  "text": "hi"
+                }
+              ]
+            },
+            "metadata": {
+              "step": 2,
+              "atp/stream": {
+                "seq": 2,
+                "chain": "004d3e9f26116295ce1844e9c3fc005abd0a53363655aed943279746dba79082"
+              }
+            }
+          }
+        }
+      ],
+      "final": {
+        "count": 2,
+        "chain": "004d3e9f26116295ce1844e9c3fc005abd0a53363655aed943279746dba79082"
+      }
+    },
+    {
+      "name": "HTTP server-sent events (JSON data, and text data as {data})",
+      "binding": "http",
+      "task_id": "16fd2706-8baf-433b-82eb-8c7fada847da",
+      "h_0": "63bfe78ec57f68491898cfe05b0a4a7f96985e7c2da9a394b2c7bc29d67ac5e8",
+      "steps": [
+        {
+          "message_n": {
+            "line": 1,
+            "text": "starting"
+          },
+          "canonical": "{\"line\":1,\"text\":\"starting\"}",
+          "digest": "ccf334d2ac2fb4ad06e68a152c244e7f5d4af665975714180e1a649159cd4a12",
+          "chain": "bc912ddbcf8fdb9c09b595e9f0c182bc382665f10f89b0a23b9aa1d70c92d9d4",
+          "forwarded": {
+            "line": 1,
+            "text": "starting",
+            "atp/stream": {
+              "seq": 1,
+              "chain": "bc912ddbcf8fdb9c09b595e9f0c182bc382665f10f89b0a23b9aa1d70c92d9d4"
+            }
+          }
+        },
+        {
+          "message_n": {
+            "data": "plain text"
+          },
+          "canonical": "{\"data\":\"plain text\"}",
+          "digest": "41a3fb802b39822824f83def1190047f4402e936e51d5fc22ed3d4238a18b8ed",
+          "chain": "845436bc8f28027704202c78dc7b2da95104f4138ebba6f9fc4cb026aaa93b70",
+          "forwarded": {
+            "data": "plain text",
+            "atp/stream": {
+              "seq": 2,
+              "chain": "845436bc8f28027704202c78dc7b2da95104f4138ebba6f9fc4cb026aaa93b70"
+            }
+          }
+        }
+      ],
+      "final": {
+        "count": 2,
+        "chain": "845436bc8f28027704202c78dc7b2da95104f4138ebba6f9fc4cb026aaa93b70"
+      }
+    }
+  ]
+}

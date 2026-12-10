@@ -26,6 +26,7 @@ Exchange, agents, services); a backend's blocking calls are short, and a
 serverless platform runs one request per instance.
 """
 
+from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
@@ -124,11 +125,17 @@ class HttpRequest:
 
 @dataclass(frozen=True)
 class HttpResponse:
-    """The runtime's answer to one inbound call."""
+    """
+    The runtime's answer to one inbound call: ``body``, or, for a streamed response
+    (``text/event-stream``, spec v0.3 §7.8), the chunks of ``stream`` as they come.
+    A platform that stops reading (the client went away) closes ``stream``
+    (``aclose``): the stream is then interrupted and its Task committed.
+    """
 
     status: int
     body: bytes = b""
     headers: dict[str, str] = field(default_factory=lambda: {"content-type": "application/json"})
+    stream: AsyncGenerator[bytes, None] | None = None
 
 
 __all__ = [

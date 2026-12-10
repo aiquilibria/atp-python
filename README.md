@@ -308,6 +308,57 @@ public commits where it serves them, and otherwise only logged), draws the chall
 Scheduled events (`handle_event`) close Tasks whose agent never returns and retry pending
 commits; the events `run_task`, `open_task`, and `close_task` invoke an agent.
 
+**Streams** (§7.8). When a server answers a call with a stream (MCP Streamable HTTP
+`text/event-stream`, A2A `message/stream`, HTTP server-sent events), the Construct records
+every message in order in the use's `outcome.stream` — `{"message": m}`, plus `"seq": n`
+when it was forwarded, or `"reply": e` for a request the server sent back (sampling,
+elicitation, roots), which is answered with JSON-RPC `-32601` (method not supported),
+POSTed to the server as MCP clients send responses, and never forwarded. A server that
+does not accept that reply would wait forever, so the call ends there. A stateless MCP
+server (the official SDK's `stateless_http`) has no channel for such requests and never
+sends them.
+
+A caller that accepts a stream gets one: an MCP `tools/call` whose `Accept` includes
+`text/event-stream`, A2A `message/stream`, or an HTTP call with `Accept:
+text/event-stream`. Each message is written to the store before it is forwarded, and
+carries `atp/stream` = `{"seq": n, "chain": h_n}` (MCP: `params._meta`; A2A: the event's
+`metadata`; HTTP: the event's JSON object), with `h_0 = SHA-256("atp-stream|" + U_k)`,
+`h_n = SHA-256(h_(n-1) || SHA-256(JCS(message_n)))` over raw digests, hex. A message
+from a server of another binding is carried as data (an MCP `notifications/message`, an
+A2A `status-update`). MCP progress notifications are forwarded only when the call
+carried a progress token (passed to the server); log messages always. The final message
+is sent only after the use is committed and its response context carries
+`atp_metadata.stream` = `{"count", "chain"}`. Wire format:
+
+| Binding | Intermediate event | Final event |
+|---|---|---|
+| MCP | `event: message` / `data: <JSON-RPC notification>` | `event: message` / `data: {"jsonrpc", "id", "result": CallToolResult}` (`_meta["atp/response"]`) |
+| A2A | `data: {"jsonrpc", "id", "result": <event>}` | `data: {"jsonrpc", "id", "result": <reply message>}` (`metadata["atp/response"]`) |
+| HTTP | `event: message` / `data: <JSON object>` | `event: result` / `data: {"atp_metadata", "outcome"}` |
+
+A receiver keeps intermediate messages uncommitted until the final one passes
+`ATPClient.verify_stream(received, final, binding)` (`seq` without a gap, the running
+hash, the messages equal to the `seq`-bearing entries of `outcome.stream`, the outcome
+equal to the commit); `atp.core.streams.StreamReceiver` collects a stream as it arrives.
+A stream that breaks off — the server stops, the caller disconnects, the Construct stops,
+or `Settings.stream_lease_seconds` (900) passes — is committed with
+`outcome.error.code` `"stream_interrupted"` and everything received; a stopped
+Construct's open streams are committed from the store when their lease ends
+(`Construct.recover_streams`, run at `serve` startup and by a scheduled event). A stream
+from an ATP system (a linked Toolbox, an ATP agent) is checked against its committed
+record; a mismatch marks its dependency Integrity `compromised` and files a signed
+assessment. Clients that do not accept a stream get one complete response, as before.
+
+`Construct.run_task_stream(...)` streams the agent's answer to the principal (an A2A agent
+is sent `message/stream`; an HTTP agent is asked for server-sent events): one object per
+item, `{"opened": {"task_id", "deadline"}}`, then `{"message": <event with atp/stream,
+T = R>}` for each message, then `{"atp_metadata": {"responder_system_uri",
+"responder_task_id": R, "stream": {"count", "chain"}[, "commit_pending"]}, "outcome",
+"task_id", "agent_task_id", "omitted", "commit_pending", "stream_mismatch"}` once `R` is
+committed (`stream_mismatch` says why the agent's stream does not match its record, or
+is `null`). The event `run_task` with `"stream": true` answers with it
+(`Construct.stream_event`).
+
 **Known limits.** The Construct does not perform an MCP `initialize` handshake or keep a
 session with upstream MCP servers, so a stateful upstream that requires a session fails.
 Its listing request to a Toolbox linked over MCP is unsigned, so a Toolbox that requires
