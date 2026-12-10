@@ -32,7 +32,12 @@ aws = [
 lambda = [
     "boto3==1.44.18",
 ]
+# examples/shell_mcp_server.py: the official MCP Python SDK.
+examples = [
+    "mcp==2.3.0",
+]
 dev = [
+    "mcp==2.3.0",
     "boto3==1.44.18",
     "moto[dynamodb,s3]==5.2.6",
     "ruff==0.17.3",

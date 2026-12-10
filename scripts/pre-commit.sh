@@ -59,9 +59,9 @@ if ! command -v "${UV_CMD[0]}" >/dev/null 2>&1; then
 else
     # The serve extra too: mypy checks atp.construct.cli's optional uvicorn import.
     RUN=("${UV_CMD[@]}" run --extra dev --extra serve)
-    check "ruff check" "${RUN[@]}" ruff check src tests scripts deploy ||
+    check "ruff check" "${RUN[@]}" ruff check src tests scripts deploy examples ||
         PYTHON_SUCCESS=false
-    check "ruff format --check" "${RUN[@]}" ruff format --check src tests scripts deploy ||
+    check "ruff format --check" "${RUN[@]}" ruff format --check src tests scripts deploy examples ||
         PYTHON_SUCCESS=false
     check "mypy" "${RUN[@]}" mypy src || PYTHON_SUCCESS=false
     check "pytest" "${RUN[@]}" pytest -q -x || PYTHON_SUCCESS=false

@@ -359,6 +359,42 @@ committed (`stream_mismatch` says why the agent's stream does not match its reco
 is `null`). The event `run_task` with `"stream": true` answers with it
 (`Construct.stream_event`).
 
+**Shell recipe** (short term; a connector is the roadmap design).
+`examples/shell_mcp_server.py` is a small shell MCP server on the official MCP Python SDK
+(`pip install 'atp-python[examples]' uvicorn`; in `mcp` 2.x `FastMCP` is named
+`MCPServer`, and stateless Streamable HTTP is `streamable_http_app(stateless_http=True)`).
+It requires a bearer secret, runs commands in one fixed folder with a minimal environment
+(`PATH`, `HOME` = the folder, `LANG`), and has the tools `run` (a short command with a
+timeout; each output line is sent as it comes as a log message and a progress
+notification), and `start`, `read_output`, `stop` for jobs longer than a stream may last
+(870 seconds on a hosted Construct). To attach it:
+
+1. Create a restricted user with no sudo and no access to your files, and a dedicated
+   folder it owns: `sudo useradd --system --create-home --home-dir /srv/shell-work shellmcp`.
+2. Run the server as that user, on 127.0.0.1 only, with a long random secret:
+   `sudo -u shellmcp env SHELL_MCP_SECRET=$(openssl rand -hex 32) SHELL_MCP_DIR=/srv/shell-work
+   SHELL_MCP_ALLOWED_HOSTS=shell.example.com python examples/shell_mcp_server.py`.
+3. Publish it through a tunnel whose public edge supports X25519MLKEM768. Cloudflare
+   Tunnel does: Cloudflare documents hybrid post-quantum key agreement (X25519MLKEM768)
+   for TLS 1.3 from clients to its edge and on the `cloudflared` connection to the edge
+   (<https://developers.cloudflare.com/ssl/post-quantum-cryptography/pqc-cloudflare-products/>);
+   it has no documented setting that refuses visitors without it. The Construct offers
+   X25519MLKEM768 first, so the hop from the Construct is post-quantum. ngrok's edge
+   negotiated X25519MLKEM768 in our test (2026-12-11), but ngrok does not document it; we
+   could not verify other providers. Example: `cloudflared tunnel --url
+   http://127.0.0.1:8765` with a named tunnel routed to `shell.example.com`.
+4. Attach it as a whole-server `mcp` route with the secret:
+   `{"cmd": "/sh", "mcp": {"url": "https://shell.example.com/mcp", "secret": "shell"}}`,
+   with the secret `shell` holding the bearer secret (`ATP_SECRET_SHELL` locally; the
+   Construct's credential `shell` when hosted). Grant agents `/sh`, or one tool:
+   `[["==", ".name", "run"]]`.
+
+Caveats: the public address is protected only by the secret (anyone who has it can run
+commands as that user); there is one shell for every Task (files, jobs, and state carry
+over between Tasks, and nothing is cleaned up when a Task closes); the tunnel provider
+terminates TLS and sees the commands and their output; and the shell server keeps no
+record of its own: the Construct's use records are the only record.
+
 **Known limits.** The Construct does not perform an MCP `initialize` handshake or keep a
 session with upstream MCP servers, so a stateful upstream that requires a session fails.
 Its listing request to a Toolbox linked over MCP is unsigned, so a Toolbox that requires
@@ -576,8 +612,8 @@ context raises `TransportSecurityError`; allow the group in the policy, or pass
 ```bash
 # Tests, lint, format, and types
 uv run --extra dev pytest
-uv run --extra dev ruff check src tests scripts deploy
-uv run --extra dev ruff format --check src tests scripts deploy
+uv run --extra dev ruff check src tests scripts deploy examples
+uv run --extra dev ruff format --check src tests scripts deploy examples
 uv run --extra dev --extra serve mypy src
 
 # cfn-lint of the CloudFormation templates: synthesizes the two hosted templates and

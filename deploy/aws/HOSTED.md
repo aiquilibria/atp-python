@@ -724,6 +724,23 @@ answer as received. Refusals: an unknown, expired, or invalidated token is HTTP 
 (`WWW-Authenticate: Bearer error="invalid_token"`), a call outside the permitted
 `cmd`/`pol` HTTP 403, both JSON-RPC `-32007`.
 
+## Attaching a shell
+
+A hosted Construct can attach a shell running on the member's machine: the shell MCP
+server of `examples/shell_mcp_server.py` (README, "Shell recipe"), as a restricted user
+in a dedicated folder with a minimal environment and a bearer secret, published through
+a tunnel whose public edge supports X25519MLKEM768 (Cloudflare Tunnel documents it;
+ngrok negotiated it in a test but does not document it). Attach it as a whole-server
+route, `{"cmd": "/sh", "mcp": {"url": "https://shell.example.com/mcp", "secret":
+"shell"}}`, with the bearer secret as the Construct's credential `shell`
+(`/atp/<UserId>/<ConstructId>/shell`). Each `run` streams its output to callers that
+accept a stream; a job longer than 870 seconds uses `start`, `read_output`, and `stop`.
+
+Caveats: the public address is protected only by the secret; one shell serves every
+Task (state carries over, nothing is cleaned up when a Task closes); the tunnel provider
+terminates TLS and sees commands and output; the shell keeps no record of its own (the
+Construct's uses are the record).
+
 ## Known limits
 
 - The Construct does not perform an MCP `initialize` handshake or keep a session with
