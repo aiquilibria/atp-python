@@ -651,7 +651,10 @@ v4):
   (`stream-<task>`) and at each cold start.
 - **Disconnects.** Lambda does not tell a function that API Gateway's client went away;
   the use runs to its end (or its lease) and is committed. With `atp-construct serve`
-  a disconnect interrupts the stream at once.
+  a disconnect interrupts the stream at once. *To optimize later:* stop the upstream call when
+  the caller has gone (for example by detecting failed writes to the response stream),
+  committing the use as `stream_interrupted`, so a hosted Construct does not run work
+  nobody will receive.
 
 ## Invoking an agent
 
