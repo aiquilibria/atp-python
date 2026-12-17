@@ -36,8 +36,10 @@ runs the receiver checks of §7.5 and then requires that
   key; see ``HOSTED.md`` for what the Exchange guarantees about that ``url``;
 - the Proof's ``storage.expires_at`` is within the archive's retention.
 
-The bytes are stored unchanged under ``proofs/<system_id>/<task_id>``. The same bytes
-again are answered ``200``; other bytes for a stored ``task_id``, ``409``.
+The bytes are stored unchanged under ``proofs/<system_id>/<task_id>``, where the
+object store keeps them from deletion and change until the Proof's ``expires_at``.
+The same bytes again are answered ``200``; other bytes for a stored ``task_id``, or
+a Proof that has already expired, ``409``.
 
 **Challenges.** The Challenge names its target in the signed invocation (``aud`` and
 ``sub``, §10), so one address serves every system: a local Construct and its agents
@@ -266,7 +268,9 @@ class SystemProofs(ProofStore):
     ``expires_at`` and SHA-256, kept ``tombstone_seconds`` past the expiry. The
     record alone says whether a Proof exists and whether it has expired; the object
     store is read only for a recorded Proof that has not (it need not tell a missing
-    object from a refused read).
+    object from a refused read). The object store keeps each object, unchanged and
+    undeleted, until the Proof's ``expires_at`` (``ObjectStore``: on AWS, S3 Object
+    Lock, as for a hosted Construct's Proofs).
     """
 
     def __init__(
@@ -309,8 +313,11 @@ class SystemProofs(ProofStore):
 
         Raises:
             ProofConflictError: other bytes are stored for the Task, or its Proof
-                has expired.
+                has expired (an object is locked until ``expires_at``, a date the
+                store accepts only while it lies ahead).
         """
+        if expires_at <= self._clock():
+            raise ProofConflictError(f"the Proof of {task_id} has expired")
         digest = hashlib.sha256(data).hexdigest()
         record = self._record(task_id)
         if record is not None:

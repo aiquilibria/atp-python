@@ -11,6 +11,7 @@ from typing import Any
 
 import httpx
 import pytest
+from botocore.exceptions import ClientError
 
 boto3 = pytest.importorskip("boto3")
 moto = pytest.importorskip("moto")
@@ -89,7 +90,16 @@ def stores(monkeypatch):
             BillingMode="PAY_PER_REQUEST",
         )
         s3 = boto3.client("s3", region_name=REGION)
-        s3.create_bucket(Bucket=BUCKET)  # no Object Lock, no versioning
+        # As the organization template creates it: Object Lock (hence versioned),
+        # with a COMPLIANCE default retention of the deployment's retention.
+        s3.create_bucket(Bucket=BUCKET, ObjectLockEnabledForBucket=True)
+        s3.put_object_lock_configuration(
+            Bucket=BUCKET,
+            ObjectLockConfiguration={
+                "ObjectLockEnabled": "Enabled",
+                "Rule": {"DefaultRetention": {"Mode": "COMPLIANCE", "Days": RETENTION_DAYS}},
+            },
+        )
         yield {"dynamodb": dynamodb, "s3": s3}
 
 
@@ -159,7 +169,7 @@ def make_service(stores: dict[str, Any], clock: Clock, **kwargs: Any) -> Archive
     return ArchiveService(
         ArchiveSettings(url=URL, retention_seconds=RETENTION_DAYS * 86400),
         PublicExchange(EXCHANGE),
-        S3ObjectStore(BUCKET, client=stores["s3"], mode=None, kms_key_id=KMS_KEY),
+        S3ObjectStore(BUCKET, client=stores["s3"], kms_key_id=KMS_KEY),
         DynamoKeyValueStore(TABLE, client=stores["dynamodb"], clock=clock, prefix="archive#"),
         clock=clock,
         **kwargs,
@@ -275,7 +285,11 @@ async def test_upload_by_the_sdk_client_stores_the_exact_bytes(archive, construc
     assert stored["ServerSideEncryption"] == "aws:kms"
     assert stored["SSEKMSKeyId"] == KMS_KEY
     assert stored["ContentType"] == "application/json"
-    assert "ObjectLockMode" not in stored
+    # Locked as a hosted Construct's Proof is: COMPLIANCE, until the Proof expires.
+    assert stored["ObjectLockMode"] == "COMPLIANCE"
+    expires = datetime.fromisoformat(json.loads(proof)["storage"]["expires_at"])
+    kept = (stored["ObjectLockRetainUntilDate"] - expires).total_seconds()
+    assert 0 <= kept < 1  # in whole seconds, never before the Proof expires
     # Its record: the expiry of the Proof and its digest, kept past the expiry.
     item = archive.item(f"proof:{construct.system_id}:{task_id}")
     record = json.loads(item["value"]["S"])
@@ -326,7 +340,7 @@ async def test_an_upload_interrupted_before_its_record_is_completed_by_a_retry(a
     task_id = new_task_id()
     proof = proof_bytes(construct, task_id)
     key = f"proofs/{construct.system_id}/{task_id}"
-    archive.service.objects.put(key, proof, retain_until=datetime.now(UTC))
+    archive.service.objects.put(key, proof, retain_until=datetime.now(UTC) + timedelta(days=1))
     other = proof_bytes(construct, task_id, text="something else")
     assert (await archive.put(construct, task_id, other))[0] == 409
     assert archive.item(f"proof:{construct.system_id}:{task_id}") is None
@@ -556,7 +570,7 @@ async def test_oversize_proof_is_refused_with_413(stores, router, clock, exchang
     service = ArchiveService(
         ArchiveSettings(url=URL, max_proof_bytes=2048),
         PublicExchange(EXCHANGE),
-        S3ObjectStore(BUCKET, client=stores["s3"], mode=None),
+        S3ObjectStore(BUCKET, client=stores["s3"]),
         DynamoKeyValueStore(TABLE, client=stores["dynamodb"], prefix="archive#"),
         clock=clock,
     )
@@ -587,6 +601,92 @@ async def test_an_expired_proof_is_not_replaced(archive, construct):
     archive.clock.advance(TTL + 60)
     status, answer = await archive.put(construct, task_id, proof)
     assert status == 409 and "expired" in answer["error"]["message"]
+
+
+async def test_a_proof_already_expired_is_refused(archive, construct):
+    """Nothing is stored for it: a retention date lies ahead."""
+    task_id = new_task_id()
+    proof = proof_bytes(construct, task_id)
+    archive.clock.advance(TTL + 60)
+    status, answer = await archive.put(construct, task_id, proof)
+    assert status == 409 and "expired" in answer["error"]["message"]
+    assert archive.item(f"proof:{construct.system_id}:{task_id}") is None
+    assert "Versions" not in archive.stores["s3"].list_object_versions(Bucket=BUCKET)
+
+
+# Retention: the protection of a hosted Construct's Proofs (S3 Object Lock)
+# ---------------------------------------------------------------------------
+
+
+def _denied(call: Any, **kwargs: Any) -> None:
+    with pytest.raises(ClientError) as e:
+        call(**kwargs)
+    assert e.value.response["Error"]["Code"] == "AccessDenied"
+
+
+async def test_a_stored_proof_is_not_deleted_before_its_retention_date(archive, construct):
+    task_id = new_task_id()
+    proof = proof_bytes(construct, task_id)
+    assert (await archive.put(construct, task_id, proof))[0] == 201
+    s3, key = archive.stores["s3"], f"proofs/{construct.system_id}/{task_id}"
+    version = archive.object(construct.system_id, task_id)["VersionId"]
+    # Not the version, whoever asks and with whatever they pass: COMPLIANCE.
+    _denied(s3.delete_object, Bucket=BUCKET, Key=key, VersionId=version)
+    _denied(
+        s3.delete_object, Bucket=BUCKET, Key=key, VersionId=version, BypassGovernanceRetention=True
+    )
+    assert s3.get_object(Bucket=BUCKET, Key=key, VersionId=version)["Body"].read() == proof
+    # A delete without a version (which the archive's role cannot make) only lays a
+    # delete marker over it: the stored version stays, locked.
+    s3.delete_object(Bucket=BUCKET, Key=key)
+    assert s3.get_object(Bucket=BUCKET, Key=key, VersionId=version)["Body"].read() == proof
+    _denied(s3.delete_object, Bucket=BUCKET, Key=key, VersionId=version)
+
+
+async def test_a_stored_proof_is_not_overwritten_before_its_retention_date(
+    archive, construct, challenger
+):
+    task_id = new_task_id()
+    proof = proof_bytes(construct, task_id)
+    other = proof_bytes(construct, task_id, text="something else")
+    assert (await archive.put(construct, task_id, proof))[0] == 201
+    s3, key = archive.stores["s3"], f"proofs/{construct.system_id}/{task_id}"
+    version = archive.object(construct.system_id, task_id)["VersionId"]
+    # Through the archive: the same bytes are stored already, other bytes conflict.
+    status, answer = await archive.put(construct, task_id, proof)
+    assert status == 200 and answer["created"] is False
+    status, answer = await archive.put(construct, task_id, other)
+    assert status == 409 and answer["error"]["code"] == "conflict"
+    # Through the object store, as the archive's role would: written once.
+    with pytest.raises(ConditionFailedError):
+        archive.service.objects.put(key, other, retain_until=datetime.now(UTC) + timedelta(days=1))
+    # One version, the one uploaded, and a Challenge is answered with its bytes.
+    versions = s3.list_object_versions(Bucket=BUCKET, Prefix=key)["Versions"]
+    assert [v["VersionId"] for v in versions] == [version]
+    answer = await archive.service.handle(
+        HttpRequest(
+            "POST", "/archive", {}, challenge(challenger, construct.did, task_id, archive.clock)
+        )
+    )
+    assert answer.body == b'{"jsonrpc":"2.0","result":' + proof + b',"id":7}'
+    # A put without If-None-Match (refused by the bucket policy, which no test double
+    # applies) could only add a version: the uploaded one is kept, locked.
+    s3.put_object(Bucket=BUCKET, Key=key, Body=other)
+    assert s3.get_object(Bucket=BUCKET, Key=key, VersionId=version)["Body"].read() == proof
+    _denied(s3.delete_object, Bucket=BUCKET, Key=key, VersionId=version)
+
+
+async def test_a_proof_without_an_expiry_is_kept_for_the_whole_retention(archive, construct):
+    task_id = new_task_id()
+    record = make_proof(construct, task_id).model_dump(mode="json")
+    del record["storage"]["expires_at"]
+    proof = json.dumps(record).encode()
+    status, _ = await archive.put(construct, task_id, proof)
+    assert status == 201
+    stored = archive.object(construct.system_id, task_id)
+    assert stored["ObjectLockMode"] == "COMPLIANCE"
+    kept = stored["ObjectLockRetainUntilDate"].timestamp() - archive.clock()
+    assert abs(kept - RETENTION_DAYS * 86400) < 1
 
 
 async def test_paths_methods_and_hosts(archive, construct):
@@ -845,14 +945,18 @@ async def test_did_document(archive):
 # ---------------------------------------------------------------------------
 
 
-def test_object_store_without_object_lock_writes_once(stores):
-    objects = S3ObjectStore(BUCKET, client=stores["s3"], mode=None)
-    objects.put("proofs/a/b", b"one", retain_until=datetime.now(UTC) + timedelta(days=1))
+def test_the_function_locks_what_it_stores(stores):
+    """The object store the function builds: written once, COMPLIANCE, with the key."""
+    objects = archive_aws.service_from_env(ENV, clients=stores).objects
+    assert isinstance(objects, S3ObjectStore) and objects.mode == "COMPLIANCE"
+    until = (datetime.now(UTC) + timedelta(days=1)).replace(microsecond=0)
+    objects.put("proofs/a/b", b"one", retain_until=until)
     with pytest.raises(ConditionFailedError):
-        objects.put("proofs/a/b", b"two", retain_until=datetime.now(UTC) + timedelta(days=1))
+        objects.put("proofs/a/b", b"two", retain_until=until)
     assert objects.get("proofs/a/b") == b"one"
     head = stores["s3"].head_object(Bucket=BUCKET, Key="proofs/a/b")
-    assert "ObjectLockMode" not in head and "ObjectLockRetainUntilDate" not in head
+    assert head["ObjectLockMode"] == "COMPLIANCE" and head["ObjectLockRetainUntilDate"] == until
+    assert head["SSEKMSKeyId"] == KMS_KEY
 
 
 ENV = {

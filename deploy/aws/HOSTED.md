@@ -103,10 +103,13 @@ certificate; logical id `LenientDomain`, condition `LenientOn`); a rule refuses
 `LenientAccess` `true` without `LenientCertificateArn`.
 
 Always, with no parameter to turn it on, the [Proof archive of local
-Constructs](#proof-archive-for-local-constructs): its bucket (`Archive`: not versioned,
-no Object Lock, SSE-KMS with `ArchiveKey` and a bucket key, all public access blocked,
-lifecycle expiration of `proofs/` after `ProofRetentionDays`, retained on deletion) and
-bucket policy (`ArchivePolicy`: TLS only; every `PutObject` must carry `If-None-Match`),
+Constructs](#proof-archive-for-local-constructs): its bucket (`Archive`: Object Lock
+`COMPLIANCE` with a default retention of `ProofRetentionDays` and versioned, as
+`Proofs` is; SSE-KMS with `ArchiveKey` and a bucket key, all public access blocked,
+lifecycle expiration of `proofs/` after `ProofRetentionDays`, of noncurrent versions a
+day later, and of delete markers and unfinished uploads, retained on deletion) and
+bucket policy (`ArchivePolicy`: TLS only; every `PutObject` must carry `If-None-Match`;
+no retention date in `GOVERNANCE` mode),
 its KMS key and alias (`ArchiveKey`, symmetric, rotated yearly, retained on deletion;
 `ArchiveKeyAlias` `alias/atp/<OrganizationSlug>/archive`), its function `atp-archive`
 (`ArchiveFunction`: `ImageUri` with the entry point `python -m atp.construct.archive_aws`,
@@ -316,7 +319,8 @@ its configuration) and passes it to every stack.
 
 - **Organization**: `ProofRetentionDays` (default `31`, 2–3650 days) sets Object
   Lock's default retention in `COMPLIANCE` mode and the lifecycle expiration of
-  `proofs/`.
+  `proofs/`, for the bucket of hosted Constructs' Proofs and for the Proof archive's
+  alike; the archive also refuses a Proof whose `expires_at` lies beyond it.
 - **Construct**: `ProofTtlSeconds` (default `2592000`, at least `86400`) is the
   registered `proof_ttl_seconds`; each Proof is written with that retention date.
 - **The rule**: `ProofTtlSeconds ≤ (ProofRetentionDays − 1) × 86400`, so that
@@ -556,6 +560,21 @@ deployer must make:
   `ArchiveRole`; before v5 the organization template needed none);
 - the organization stack takes `ImageUri`: pass the release's `image_uri`, as for a
   Construct stack.
+
+**An organization deployed from a development build of contract v5.** Before its
+release, contract v5 created `Archive` without Object Lock (not versioned). S3 turns
+Object Lock on only when a bucket is created, and CloudFormation would replace the
+bucket to do it, which [Upgrading](#upgrading-to-release-n1) refuses for `Archive`. No
+organization was deployed from such a build, so the contract stays `5` and there is no
+migration in the templates. Had one been, its `Archive` bucket would be given the same
+protection in place, before the stack update: enable versioning on the bucket
+(`PutBucketVersioning`), then Object Lock with the default retention
+(`PutObjectLockConfiguration`: `COMPLIANCE`, `ProofRetentionDays`; S3 allows this on an
+existing versioned bucket), then set a `COMPLIANCE` retention date on each object
+already stored (`PutObjectRetention` with the `expires_at` of its record
+`archive#proof:<system-id>:<task-id>`: the default retention applies to new objects
+only), and then update the stack, only if its change set shows no replacement of
+`Archive`. A stack created from the released v5 templates needs none of this.
 
 A Construct whose id is `archive` cannot be updated to v5 (the Exchange has never
 accepted that id). The archive's role is under `/atp-construct-runtime/archive/`, so the
@@ -981,16 +1000,48 @@ verification method (the archive holds no key and signs nothing) and two service
 
 | What | Where |
 |---|---|
-| A Proof | `s3://<ArchiveBucketName>/proofs/<system-id>/<task-id>`, the uploaded bytes, written once (`If-None-Match: *`; the bucket policy denies any `PutObject` without it), SSE-KMS with `ArchiveKey` |
+| A Proof | `s3://<ArchiveBucketName>/proofs/<system-id>/<task-id>`, the uploaded bytes, written once (`If-None-Match: *`; the bucket policy denies any `PutObject` without it) with a `COMPLIANCE` retention date equal to its `expires_at`, SSE-KMS with `ArchiveKey` |
 | Its record | `archive#proof:<system-id>:<task-id>` in the shared table: its `expires_at` and SHA-256; removed 90 days after the Proof expires |
 | A nonce | `archive#nonce:<iss>:<nonce>` in the shared table, until the request expires |
 
-The bucket's lifecycle removes a Proof `ProofRetentionDays` after it was written, the
-retention of hosted Constructs' Proofs; a local Construct registers a
-`proof_ttl_seconds` within it (the Exchange's `run-config` gives the value). The bucket
-has no Object Lock: nothing but the lifecycle deletes (no role has `s3:DeleteObject`
-through these templates), but the account's administrators are not prevented from
-deleting, as they are for hosted Constructs' Proofs.
+**Archived Proofs are protected as hosted Constructs' Proofs are.** The bucket is
+created with S3 Object Lock, and therefore versioned, as `Proofs` is. The archive writes
+each Proof with a retention date in `COMPLIANCE` mode, its `storage.expires_at` (sent in
+whole seconds, rounded up); a Proof without one is kept for `ProofRetentionDays`, which
+is also the bucket's default retention for an object written without a date. Until that
+date no principal, the account's root user and the archive's own role included, can
+delete the stored version, overwrite it, or shorten or lift its retention; the mode of
+a retention date cannot be changed, and Object Lock cannot be turned off for the
+bucket. `ProofRetentionDays` drives all of it, as for `Proofs`: the default retention,
+the latest `expires_at` the archive accepts (a later one is answered `422`), and the
+lifecycle.
+
+Three things keep the write-once behavior the same in a versioned bucket:
+
+- A second `PutObject` for a stored key fails its `If-None-Match: *` (`412`) while the
+  stored version is the current one, so no second version is written: the archive
+  answers `200` for the same bytes and `409` for other bytes, as before, and a Challenge
+  returns the bytes first uploaded.
+- A delete without a version id does not remove a locked version: it lays a delete
+  marker over it. No role of these templates may delete (the archive's has neither
+  `s3:DeleteObject` nor `s3:DeleteObjectVersion`), so only an administrator of the
+  account can do that; the Proof's bytes stay in the bucket until their retention date,
+  but the archive reads the current version, so it cannot answer a Challenge for that
+  Proof until the administrator removes the marker.
+- A Proof whose `expires_at` has already passed is refused (`409`): a retention date
+  lies ahead.
+
+The lifecycle removes what the lock has released, never earlier: `ProofRetentionDays`
+after a Proof was written its version becomes noncurrent behind a delete marker, a day
+later that version is removed (its retention date, at most `ProofRetentionDays` after
+the upload, has passed by then; S3 does not remove a version still locked), and a delete
+marker with no version left behind it is removed too, as is an upload never completed
+(1 day). A local Construct registers a `proof_ttl_seconds` within the retention (the
+Exchange's `run-config` gives the value).
+
+What the lock costs is what it costs for `Proofs`: a stored Proof cannot be withdrawn
+before its date by anyone, the bucket cannot be emptied or deleted before the last date
+has passed, and `ProofRetentionDays` is never changed on a provisioned organization.
 
 **One key for the archive, not one per member.** The design asks that archived Proofs be
 encrypted "with the user's key". The member's key in the user stack is an ML-DSA key
@@ -1010,8 +1061,12 @@ The archive's role (`ArchiveRole`, under `/atp-construct-runtime/archive/`, a se
 that is no member's id, so the guardrail policy reserves it to the deploying roles and
 no member's key admits it) may:
 
-- `s3:GetObject`, `s3:PutObject` on `proofs/*` of the archive bucket, and no
-  `s3:ListBucket` or `s3:DeleteObject`;
+- `s3:GetObject`, `s3:PutObject`, `s3:PutObjectRetention` on `proofs/*` of the archive
+  bucket (S3 asks `s3:PutObjectRetention` of a put that carries a retention date; in
+  `COMPLIANCE` mode, the only one the bucket policy admits, it can move a date later
+  and never earlier), and no `s3:ListBucket`, `s3:DeleteObject`,
+  `s3:DeleteObjectVersion`, `s3:BypassGovernanceRetention`, `s3:PutObjectLegalHold`, or
+  any action on the bucket's lock, lifecycle, versioning, or policy;
 - `kms:Decrypt`, `kms:GenerateDataKey` on `ArchiveKey`, through S3 only;
 - `dynamodb:GetItem`, `PutItem` on the shared table, only for keys `archive#…`
   (`dynamodb:LeadingKeys`; no Construct is named `archive`);

@@ -5,15 +5,19 @@ template).
 
 =========================  ==========================================================
 Proofs                     the archive bucket, ``proofs/<system_id>/<task_id>``:
-                           written once (``If-None-Match: *``), encrypted with the
-                           archive's KMS key (SSE-KMS), removed by the bucket's
-                           lifecycle; no Object Lock
+                           written once (``If-None-Match: *``) with a retention
+                           date, the Proof's ``expires_at``, under Object Lock in
+                           ``COMPLIANCE`` mode, as a hosted Construct's Proofs are;
+                           encrypted with the archive's KMS key (SSE-KMS); removed
+                           by the bucket's lifecycle after that date
 Records and nonces         the organization's table, under the keys ``archive#…``
 =========================  ==========================================================
 
-The function's role may get and put objects of that bucket, use that KMS key through
-S3, and get and put its own items of the table: nothing else. It holds no signing
-key and no Exchange API key (``PublicExchange``).
+The function's role may get objects of that bucket and put them with a retention
+date, use that KMS key through S3, and get and put its own items of the table:
+nothing else. It cannot delete a Proof or a version of one, and no one can before
+the retention date. It holds no signing key and no Exchange API key
+(``PublicExchange``).
 
 The container image is the Construct's; this module is the archive function's entry
 point (``python -m atp.construct.archive_aws``), a client of the Lambda Runtime API
@@ -45,6 +49,7 @@ logger = logging.getLogger(__name__)
 
 TABLE_PREFIX = "archive#"
 DAY_SECONDS = 86400
+OBJECT_LOCK_MODE = "COMPLIANCE"  # as the hosted Constructs' Proofs (S3ObjectStore)
 
 
 def service_from_env(
@@ -60,11 +65,13 @@ def service_from_env(
     ``ATP_ARCHIVE_DID``                  its DID (default: the did:web DID of the url)
     ``ATP_TABLE``, ``ATP_TABLE_PREFIX``  the table and the prefix of the archive's
                                          keys (default ``archive#``)
-    ``ATP_BUCKET``                       the archive bucket
+    ``ATP_BUCKET``                       the archive bucket, created with Object
+                                         Lock
     ``ATP_ARCHIVE_KMS_KEY_ID``           the KMS key of its objects (unset: the
                                          bucket's default encryption)
     ``ATP_ARCHIVE_RETENTION_DAYS``       days the bucket keeps a Proof (its
-                                         lifecycle; default 31)
+                                         lifecycle and the longest retention date
+                                         it accepts; default 31)
     ``ATP_ARCHIVE_MAX_PROOF_BYTES``      the largest Proof stored (default 4 MiB)
     ``ATP_ARCHIVE_RECOGNIZED_EXCHANGES`` comma-separated base URIs of further
                                          Exchanges whose systems may challenge
@@ -99,7 +106,7 @@ def service_from_env(
         S3ObjectStore(
             env["ATP_BUCKET"],
             client=client("s3"),
-            mode=None,
+            mode=OBJECT_LOCK_MODE,
             kms_key_id=env.get("ATP_ARCHIVE_KMS_KEY_ID") or None,
         ),
         DynamoKeyValueStore(

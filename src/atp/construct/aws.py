@@ -155,9 +155,9 @@ class S3ObjectStore:
     reading as absent: the runtime asks only for Proofs its index holds
     (``ObjectProofStore``). ``NoSuchKey`` (granted ``ListBucket``) reads as absent.
 
-    ``mode=None`` is a bucket without Object Lock (the Proof archive's, whose
-    lifecycle alone removes objects): objects are still written once, with no
-    retention date. ``kms_key_id`` encrypts each object with that KMS key (SSE-KMS).
+    ``mode=None`` is a bucket without Object Lock: objects are still written once,
+    with no retention date. ``kms_key_id`` encrypts each object with that KMS key
+    (SSE-KMS), as the Proof archive's bucket is.
     """
 
     def __init__(
@@ -177,6 +177,9 @@ class S3ObjectStore:
 
     def put(self, key: str, data: bytes, *, retain_until: datetime) -> None:
         until = retain_until if retain_until.tzinfo else retain_until.replace(tzinfo=UTC)
+        if until.microsecond:
+            # The date is sent in whole seconds: the next one, never an earlier date.
+            until = until.replace(microsecond=0) + timedelta(seconds=1)
         extra: dict[str, Any] = {}
         if self.mode is not None:
             extra.update(ObjectLockMode=self.mode, ObjectLockRetainUntilDate=until)

@@ -456,9 +456,17 @@ def test_archive_is_always_part_of_the_organization(org: dict[str, Any]) -> None
 
 def test_archive_bucket(org: dict[str, Any]) -> None:
     bucket = _of(org, "AWS::S3::Bucket")["Archive"]
-    # Not versioned, no Object Lock: written once, removed by the lifecycle.
-    assert "VersioningConfiguration" not in bucket
-    assert "ObjectLockEnabled" not in bucket and "ObjectLockConfiguration" not in bucket
+    # Protected exactly as the bucket of hosted Constructs' Proofs: Object Lock,
+    # versioned, a COMPLIANCE default retention of ProofRetentionDays.
+    shared = _of(org, "AWS::S3::Bucket")["Proofs"]
+    for name in ("ObjectLockEnabled", "VersioningConfiguration", "ObjectLockConfiguration"):
+        assert bucket[name] == shared[name], name
+    assert bucket["ObjectLockEnabled"] is True
+    assert bucket["VersioningConfiguration"] == {"Status": "Enabled"}
+    assert bucket["ObjectLockConfiguration"] == {
+        "ObjectLockEnabled": "Enabled",
+        "Rule": {"DefaultRetention": {"Mode": "COMPLIANCE", "Days": {"Ref": "ProofRetentionDays"}}},
+    }
     assert all(bucket["PublicAccessBlockConfiguration"].values())
     assert len(bucket["PublicAccessBlockConfiguration"]) == 4
     assert bucket["OwnershipControls"] == {"Rules": [{"ObjectOwnership": "BucketOwnerEnforced"}]}
@@ -471,10 +479,28 @@ def test_archive_bucket(org: dict[str, Any]) -> None:
         },
         "BucketKeyEnabled": True,
     }
-    # The lifecycle is the deployment's retention, as for hosted Constructs.
-    (rule,) = bucket["LifecycleConfiguration"]["Rules"]
-    assert rule["Status"] == "Enabled" and rule["Prefix"] == "proofs/"
-    assert rule["ExpirationInDays"] == {"Ref": "ProofRetentionDays"}
+    # The lifecycle is the deployment's retention, as for hosted Constructs: the
+    # current version after ProofRetentionDays (no earlier than any retention date
+    # the archive writes), its noncurrent version a day later, and what is left of
+    # both: delete markers and unfinished uploads.
+    rule, markers = bucket["LifecycleConfiguration"]["Rules"]
+    assert rule == {
+        "Id": "ExpireProofs",
+        "Status": "Enabled",
+        "Prefix": "proofs/",
+        "ExpirationInDays": {"Ref": "ProofRetentionDays"},
+        "NoncurrentVersionExpiration": {"NoncurrentDays": 1},
+        "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 1},
+    }
+    (shared_rule,) = shared["LifecycleConfiguration"]["Rules"]
+    for name in ("Prefix", "ExpirationInDays", "NoncurrentVersionExpiration"):
+        assert rule[name] == shared_rule[name], name
+    assert markers == {
+        "Id": "RemoveDeleteMarkers",
+        "Status": "Enabled",
+        "Prefix": "proofs/",
+        "ExpiredObjectDeleteMarker": True,
+    }
     assert org["Resources"]["Archive"]["DeletionPolicy"] == "Retain"
     assert org["Resources"]["Archive"]["UpdateReplacePolicy"] == "Retain"
 
@@ -483,7 +509,7 @@ def test_archive_bucket_policy_is_tls_only_and_write_once(org: dict[str, Any]) -
     policy = _of(org, "AWS::S3::BucketPolicy")["ArchivePolicy"]
     assert policy["Bucket"] == {"Ref": "Archive"}
     statements = {s["Sid"]: s for s in policy["PolicyDocument"]["Statement"]}
-    assert set(statements) == {"TlsOnly", "WriteOnce"}
+    assert set(statements) == {"TlsOnly", "WriteOnce", "ComplianceOnly"}
     assert all(s["Effect"] == "Deny" for s in statements.values())  # it grants nothing
     tls = statements["TlsOnly"]
     assert tls["Action"] == "s3:*" and tls["Principal"] == {"AWS": "*"}
@@ -493,6 +519,12 @@ def test_archive_bucket_policy_is_tls_only_and_write_once(org: dict[str, Any]) -
     once = statements["WriteOnce"]
     assert once["Action"] == "s3:PutObject" and once["Principal"] == {"AWS": "*"}
     assert once["Condition"] == {"Null": {"s3:if-none-match": "true"}}
+    # No retention date in the mode that can be bypassed or shortened.
+    mode = statements["ComplianceOnly"]
+    assert mode["Action"] == ["s3:PutObject", "s3:PutObjectRetention"]
+    assert mode["Principal"] == {"AWS": "*"}
+    assert mode["Resource"] == {"Fn::Join": ["", [arn, "/*"]]}
+    assert mode["Condition"] == {"StringEquals": {"s3:object-lock-mode": "GOVERNANCE"}}
 
 
 def test_archive_key_is_used_by_the_archive_alone(org: dict[str, Any]) -> None:
@@ -548,6 +580,7 @@ def test_archive_role_is_least_privilege(org: dict[str, Any]) -> None:
         "dynamodb:PutItem",
         "s3:GetObject",
         "s3:PutObject",
+        "s3:PutObjectRetention",  # asked of a put with a retention date
         "kms:Decrypt",
         "kms:GenerateDataKey",
     }
@@ -556,7 +589,7 @@ def test_archive_role_is_least_privilege(org: dict[str, Any]) -> None:
     assert dynamo["Condition"] == {
         "ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["archive#*"]}
     }
-    for action in ("s3:GetObject", "s3:PutObject"):
+    for action in ("s3:GetObject", "s3:PutObject", "s3:PutObjectRetention"):
         assert by_action[action]["Resource"] == {
             "Fn::Join": ["", [{"Fn::GetAtt": ["Archive", "Arn"]}, "/proofs/*"]]
         }
@@ -565,10 +598,24 @@ def test_archive_role_is_least_privilege(org: dict[str, Any]) -> None:
         assert by_action[action]["Condition"] == {
             "StringEquals": {"kms:ViaService": {"Fn::Sub": "s3.${AWS::Region}.amazonaws.com"}}
         }
-    # Neither the hosted Constructs' bucket, nor a signature, a parameter, or a delete.
+    # Neither the hosted Constructs' bucket, nor a signature, a parameter, or a delete;
+    # and nothing that ends a retention early: no delete of an object or a version,
+    # no bypass, no legal hold, no change to the bucket's lock, lifecycle, or policy.
     text = json.dumps(_policy(org, "ArchiveRole"))
     assert '"Proofs"' not in text
-    for absent in ("kms:Sign", "ssm:", "s3:Delete", "s3:ListBucket", "dynamodb:Query", "iam:"):
+    for absent in (
+        "kms:Sign",
+        "ssm:",
+        "s3:Delete",
+        "s3:BypassGovernanceRetention",
+        "s3:PutObjectLegalHold",
+        "s3:PutBucket",
+        "s3:PutLifecycleConfiguration",
+        "s3:GetObjectVersion",
+        "s3:ListBucket",
+        "dynamodb:Query",
+        "iam:",
+    ):
         assert absent not in text, absent
 
 
