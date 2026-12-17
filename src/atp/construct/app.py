@@ -81,7 +81,7 @@ from atp.construct.runtime import (
 )
 from atp.construct.streams import StreamSink, relay
 from atp.core.challenge import CHALLENGE_METHOD, ChallengeHandler, ChallengePolicy
-from atp.core.hashing import canonical_json
+from atp.core.hashing import canonical_json, parse_json
 from atp.core.parts import a2a_message_part, http_request_part, mcp_tools_call_part
 from atp.core.proof import RESPONSE_META_KEY
 from atp.core.signed_requests import (
@@ -311,7 +311,7 @@ class ConstructApp:
         if signed is not None:
             return await self._serve_http(request, signed)
         try:
-            message = json.loads(request.body)
+            message = parse_json(request.body)
         except (ValueError, UnicodeDecodeError):
             return _rpc_error(None, PARSE_ERROR, "Parse error")
         if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
@@ -349,7 +349,7 @@ class ConstructApp:
             body = request.body
         else:
             try:
-                args = json.loads(request.body) if request.body else {}
+                args = parse_json(request.body) if request.body else {}
             except (ValueError, UnicodeDecodeError):
                 args = None
             if not isinstance(args, dict):
@@ -395,7 +395,7 @@ class ConstructApp:
     async def _server(self, route: Route, request: HttpRequest, lenient: bool) -> HttpResponse:
         """One attached server's MCP endpoint."""
         try:
-            message = json.loads(request.body)
+            message = parse_json(request.body)
         except (ValueError, UnicodeDecodeError):
             return _rpc_error(None, PARSE_ERROR, "Parse error")
         if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":

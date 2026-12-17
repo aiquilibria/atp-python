@@ -1,12 +1,1777 @@
 {
   "spec_version": "0.3.0",
   "status": "draft",
-  "description": "ATP v0.3.0 (draft) Exchange vectors: ML-DSA-65 countersignature and GET /exchange/keys (§11.4), system commit signature (§11.6), registration key_proof (§4.5), did:web and DID documents, key changes and key history (§4.6), signed assessments (§9.3). Keys and signatures are base64url without padding. Seeds are the FIPS 204 key generation seed; signatures are deterministic ML-DSA with an empty context.",
+  "description": "ATP v0.3.0 (draft) Exchange vectors: ML-DSA-65 countersignature and GET /exchange/keys (§11.4), system commit signature (§11.6), registration key_proof (§4.5), did:web and DID documents, key changes and key history (§4.6), signed assessments (§9.3), proof_hash with classification_hash and the integrity check (§5.5, §9.2). Every proof_hash that a signature here covers is that of a v0.3 Proof Sketch. Keys and signatures are base64url without padding. Seeds are the FIPS 204 key generation seed; signatures are deterministic ML-DSA with an empty context.",
   "system": {
     "exchange_base_url": "https://exchange.example.com",
     "system_id": "a1b2b3",
     "system_uri": "https://exchange.example.com/systems/a1b2b3",
     "did": "did:web:exchange.example.com:systems:a1b2b3"
+  },
+  "canonical_json": {
+    "description": "Canonical JSON takes I-JSON (RFC 7493) input (§5.3). accepted: text is a JSON text and canonical its RFC 8785 form. refused: an implementation refuses the text and hashes or signs nothing derived from it; reason is duplicate_member, lone_surrogate, or integer_range (a number written without fraction or exponent whose magnitude exceeds 2^53 - 1).",
+    "accepted": [
+      {
+        "name": "the largest integer",
+        "text": "{\"n\":9007199254740991,\"m\":-9007199254740991}",
+        "canonical": "{\"m\":-9007199254740991,\"n\":9007199254740991}"
+      },
+      {
+        "name": "a number beyond 2^53 written with an exponent",
+        "text": "{\"n\":1e16}",
+        "canonical": "{\"n\":10000000000000000}"
+      },
+      {
+        "name": "a number beyond 2^53 written with a fraction",
+        "text": "{\"n\":9007199254740992.0}",
+        "canonical": "{\"n\":9007199254740992}"
+      },
+      {
+        "name": "a surrogate pair, escaped",
+        "text": "{\"s\":\"\\ud83d\\ude00\"}",
+        "canonical": "{\"s\":\"😀\"}"
+      },
+      {
+        "name": "the same member name in different objects",
+        "text": "{\"a\":{\"x\":1},\"b\":{\"x\":2}}",
+        "canonical": "{\"a\":{\"x\":1},\"b\":{\"x\":2}}"
+      }
+    ],
+    "refused": [
+      {
+        "name": "duplicate member name",
+        "reason": "duplicate_member",
+        "text": "{\"a\":1,\"a\":2}"
+      },
+      {
+        "name": "duplicate member name in a nested object",
+        "reason": "duplicate_member",
+        "text": "{\"p\":[{\"k\":\"v\",\"k\":\"v\"}]}"
+      },
+      {
+        "name": "duplicate member name, one spelled with an escape",
+        "reason": "duplicate_member",
+        "text": "{\"a\":1,\"\\u0061\":2}"
+      },
+      {
+        "name": "unpaired high surrogate",
+        "reason": "lone_surrogate",
+        "text": "{\"s\":\"\\ud800\"}"
+      },
+      {
+        "name": "unpaired low surrogate",
+        "reason": "lone_surrogate",
+        "text": "{\"s\":\"x\\udc00y\"}"
+      },
+      {
+        "name": "surrogates in the wrong order",
+        "reason": "lone_surrogate",
+        "text": "{\"s\":\"\\ude00\\ud83d\"}"
+      },
+      {
+        "name": "unpaired surrogate in a member name",
+        "reason": "lone_surrogate",
+        "text": "{\"\\ud800\":1}"
+      },
+      {
+        "name": "integer above 2^53 - 1",
+        "reason": "integer_range",
+        "text": "{\"n\":9007199254740992}"
+      },
+      {
+        "name": "integer below -(2^53 - 1)",
+        "reason": "integer_range",
+        "text": "{\"n\":-9007199254740992}"
+      },
+      {
+        "name": "a large integer in an array",
+        "reason": "integer_range",
+        "text": "[1,[123456789012345678901234567890]]"
+      }
+    ]
+  },
+  "proof_hash": {
+    "description": "proof_hash (§5.5). A v0.3 Proof Sketch (spec_version beginning \"0.3.\") carries cryptography.classification_hash = \"sha256:\" + hex(SHA-256(RFC 8785 canonical JSON of atp_metadata.classification)), and proof_hash = hex(SHA-256(UTF-8(system_uri|task_id|invocation_hash|outcome_hash|dependencies_hash|timestamp|classification_hash))). A v0.2.1 Proof Sketch (spec_version beginning \"0.2.\") carries no classification_hash and its message ends at timestamp. Any other spec_version selects no formula. In each case message is the UTF-8 text hashed and classification_canonical the text hashed into classification_hash.",
+    "selection": {
+      "description": "The formula a sketch's atp_metadata.spec_version selects; null: none, the commit is rejected and the sketch fails verification.",
+      "cases": [
+        {
+          "spec_version": "0.3.0",
+          "formula": "v0.3"
+        },
+        {
+          "spec_version": "0.3.1",
+          "formula": "v0.3"
+        },
+        {
+          "spec_version": "0.3.10",
+          "formula": "v0.3"
+        },
+        {
+          "spec_version": "0.2.1",
+          "formula": "v0.2.1"
+        },
+        {
+          "spec_version": "0.2.0",
+          "formula": "v0.2.1"
+        },
+        {
+          "spec_version": "0.30.0",
+          "formula": null
+        },
+        {
+          "spec_version": "0.3",
+          "formula": null
+        },
+        {
+          "spec_version": "0.4.0",
+          "formula": null
+        },
+        {
+          "spec_version": "1.0.0",
+          "formula": null
+        },
+        {
+          "spec_version": "v0.3.0",
+          "formula": null
+        },
+        {
+          "spec_version": " 0.3.0",
+          "formula": null
+        },
+        {
+          "spec_version": "",
+          "formula": null
+        },
+        {
+          "spec_version": null,
+          "formula": null
+        },
+        {
+          "spec_version": 0.3,
+          "formula": null
+        }
+      ]
+    },
+    "cases": [
+      {
+        "name": "the Proof Sketch of the §5.1 example",
+        "formula": "v0.3",
+        "proof": {
+          "atp_metadata": {
+            "spec_version": "0.3.0",
+            "spec_uri": "https://agenttrustprotocol.org/spec/v0.3",
+            "system_uri": "https://exchange.example.com/systems/a1b2b3",
+            "system_type": "agent",
+            "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+            "classification": {
+              "description": "Free-form task description",
+              "ontology": {
+                "ontology_version": "0.2.1",
+                "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                "occupation": "29-1141.00",
+                "work_activities": [
+                  "4.A.4.a.5"
+                ],
+                "capabilities": [
+                  "document-question-answering"
+                ]
+              }
+            }
+          },
+          "dependencies": [],
+          "cryptography": {
+            "algorithm": "SHA-256",
+            "invocation_hash": "sha256:40493fe6739aee8019fcd0c22c87b5811255e4ac5e09fb895119c4de495226a8",
+            "outcome_hash": "sha256:25a63e52a98f6fdaa6187da559a0a3a55d845d0322ca183ad6ad5e006c4ed646",
+            "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            "classification_hash": "sha256:5840dbaedf393b4bf7c1aae78a0650f714f2bd78aa5410efdb34e27ce29f5901"
+          },
+          "timestamp": "2026-12-07T10:30:00.123Z"
+        },
+        "classification_canonical": "{\"description\":\"Free-form task description\",\"ontology\":{\"capabilities\":[\"document-question-answering\"],\"occupation\":\"29-1141.00\",\"ontology_uri\":\"https://agenttrustprotocol.org/ontology/v0.2.1\",\"ontology_version\":\"0.2.1\",\"work_activities\":[\"4.A.4.a.5\"]}}",
+        "classification_hash": "sha256:5840dbaedf393b4bf7c1aae78a0650f714f2bd78aa5410efdb34e27ce29f5901",
+        "message": "https://exchange.example.com/systems/a1b2b3|1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a|sha256:40493fe6739aee8019fcd0c22c87b5811255e4ac5e09fb895119c4de495226a8|sha256:25a63e52a98f6fdaa6187da559a0a3a55d845d0322ca183ad6ad5e006c4ed646|sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945|2026-12-07T10:30:00.123Z|sha256:5840dbaedf393b4bf7c1aae78a0650f714f2bd78aa5410efdb34e27ce29f5901",
+        "proof_hash": "382703ab33b2e6857b7a5f96b25a2e0cdea074dd6116792f2ca3507e0c4a8a3f"
+      },
+      {
+        "name": "unclassified, without a description",
+        "formula": "v0.3",
+        "proof": {
+          "atp_metadata": {
+            "spec_version": "0.3.0",
+            "spec_uri": "https://agenttrustprotocol.org/spec/v0.3",
+            "system_uri": "https://exchange.example.com/systems/a1b2b3",
+            "system_type": "agent",
+            "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+            "classification": {
+              "ontology": {
+                "ontology_version": "0.2.1",
+                "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                "capabilities": [
+                  "unclassified"
+                ]
+              }
+            }
+          },
+          "dependencies": [],
+          "cryptography": {
+            "algorithm": "SHA-256",
+            "invocation_hash": "sha256:40493fe6739aee8019fcd0c22c87b5811255e4ac5e09fb895119c4de495226a8",
+            "outcome_hash": "sha256:25a63e52a98f6fdaa6187da559a0a3a55d845d0322ca183ad6ad5e006c4ed646",
+            "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            "classification_hash": "sha256:ec7f8073a808b73282df06f671bea15169c705e4356b30d31efd0eaf0b6c53cb"
+          },
+          "timestamp": "2026-12-07T10:30:00.123Z"
+        },
+        "classification_canonical": "{\"ontology\":{\"capabilities\":[\"unclassified\"],\"ontology_uri\":\"https://agenttrustprotocol.org/ontology/v0.2.1\",\"ontology_version\":\"0.2.1\"}}",
+        "classification_hash": "sha256:ec7f8073a808b73282df06f671bea15169c705e4356b30d31efd0eaf0b6c53cb",
+        "message": "https://exchange.example.com/systems/a1b2b3|1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a|sha256:40493fe6739aee8019fcd0c22c87b5811255e4ac5e09fb895119c4de495226a8|sha256:25a63e52a98f6fdaa6187da559a0a3a55d845d0322ca183ad6ad5e006c4ed646|sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945|2026-12-07T10:30:00.123Z|sha256:ec7f8073a808b73282df06f671bea15169c705e4356b30d31efd0eaf0b6c53cb",
+        "proof_hash": "20372ef55673ca4fb17251033e76ce83ec6964071a7300f8cca96818528a2b8c"
+      },
+      {
+        "name": "members in another order, non-ASCII and escaped characters, a dependency, a timestamp without fractional seconds, spec_version 0.3.1",
+        "formula": "v0.3",
+        "proof": {
+          "atp_metadata": {
+            "spec_version": "0.3.1",
+            "spec_uri": "https://agenttrustprotocol.org/spec/v0.3",
+            "system_uri": "https://exchange.example.com/systems/a1b2b3",
+            "system_type": "agent",
+            "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+            "classification": {
+              "ontology": {
+                "capabilities": [
+                  "translation",
+                  "summarization"
+                ],
+                "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                "work_activities": [
+                  "4.A.4.a.5",
+                  "4.A.1.b.2.I03.D03"
+                ],
+                "occupation": "27-3091.00"
+              },
+              "description": "Résumé d’un compte rendu — 検査結果 <1 & >0 \"cité\"\n"
+            }
+          },
+          "dependencies": [
+            {
+              "system_uri": "https://exchange.example.com/systems/lab_analyzer",
+              "task_id": "0b6d2e91-4c8f-4c1a-9e57-3f2a8d1b7c44",
+              "evaluations": [
+                {
+                  "evaluation_type": "integrity",
+                  "evaluation_result": "verified",
+                  "evaluated_at": "2026-12-07T10:29:58.5Z"
+                }
+              ]
+            }
+          ],
+          "cryptography": {
+            "algorithm": "SHA-256",
+            "invocation_hash": "sha256:40493fe6739aee8019fcd0c22c87b5811255e4ac5e09fb895119c4de495226a8",
+            "outcome_hash": "sha256:25a63e52a98f6fdaa6187da559a0a3a55d845d0322ca183ad6ad5e006c4ed646",
+            "dependencies_hash": "sha256:a7fec11e2d4a6b0128bfe7a663d65c0fe3c7e07a470b5223e8db231c4bd952cb",
+            "classification_hash": "sha256:ddbd68ac04dcc932a163e7225f63b899a45f9acc14b35b1ab3de895fc38c066f"
+          },
+          "timestamp": "2026-12-07T10:30:00Z"
+        },
+        "classification_canonical": "{\"description\":\"Résumé d’un compte rendu — 検査結果 <1 & >0 \\\"cité\\\"\\n\",\"ontology\":{\"capabilities\":[\"translation\",\"summarization\"],\"occupation\":\"27-3091.00\",\"ontology_uri\":\"https://agenttrustprotocol.org/ontology/v0.2.1\",\"work_activities\":[\"4.A.4.a.5\",\"4.A.1.b.2.I03.D03\"]}}",
+        "classification_hash": "sha256:ddbd68ac04dcc932a163e7225f63b899a45f9acc14b35b1ab3de895fc38c066f",
+        "message": "https://exchange.example.com/systems/a1b2b3|1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a|sha256:40493fe6739aee8019fcd0c22c87b5811255e4ac5e09fb895119c4de495226a8|sha256:25a63e52a98f6fdaa6187da559a0a3a55d845d0322ca183ad6ad5e006c4ed646|sha256:a7fec11e2d4a6b0128bfe7a663d65c0fe3c7e07a470b5223e8db231c4bd952cb|2026-12-07T10:30:00Z|sha256:ddbd68ac04dcc932a163e7225f63b899a45f9acc14b35b1ab3de895fc38c066f",
+        "proof_hash": "0f5ae8a01ae3088758bad731e4ea1068a8bc5556e3281b7f45348fb6bf6fafcf"
+      },
+      {
+        "name": "null and empty members are hashed as recorded",
+        "formula": "v0.3",
+        "proof": {
+          "atp_metadata": {
+            "spec_version": "0.3.0",
+            "spec_uri": "https://agenttrustprotocol.org/spec/v0.3",
+            "system_uri": "https://exchange.example.com/systems/a1b2b3",
+            "system_type": "agent",
+            "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+            "classification": {
+              "description": null,
+              "ontology": {
+                "ontology_version": "0.2.1",
+                "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                "occupation": null,
+                "work_activities": [],
+                "capabilities": [
+                  "unclassified"
+                ]
+              }
+            }
+          },
+          "dependencies": [],
+          "cryptography": {
+            "algorithm": "SHA-256",
+            "invocation_hash": "sha256:40493fe6739aee8019fcd0c22c87b5811255e4ac5e09fb895119c4de495226a8",
+            "outcome_hash": "sha256:25a63e52a98f6fdaa6187da559a0a3a55d845d0322ca183ad6ad5e006c4ed646",
+            "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            "classification_hash": "sha256:624f2e9dcb55a4b51c38d3206eadd19eb9b2ea29a5830b5fe2f5678b369579f6"
+          },
+          "timestamp": "2026-12-07T10:30:00.123Z"
+        },
+        "classification_canonical": "{\"description\":null,\"ontology\":{\"capabilities\":[\"unclassified\"],\"occupation\":null,\"ontology_uri\":\"https://agenttrustprotocol.org/ontology/v0.2.1\",\"ontology_version\":\"0.2.1\",\"work_activities\":[]}}",
+        "classification_hash": "sha256:624f2e9dcb55a4b51c38d3206eadd19eb9b2ea29a5830b5fe2f5678b369579f6",
+        "message": "https://exchange.example.com/systems/a1b2b3|1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a|sha256:40493fe6739aee8019fcd0c22c87b5811255e4ac5e09fb895119c4de495226a8|sha256:25a63e52a98f6fdaa6187da559a0a3a55d845d0322ca183ad6ad5e006c4ed646|sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945|2026-12-07T10:30:00.123Z|sha256:624f2e9dcb55a4b51c38d3206eadd19eb9b2ea29a5830b5fe2f5678b369579f6",
+        "proof_hash": "0d00a00b8e6ca5a69248227ec0e1a2168f609da6a4285fbfb535ed76547e82c5"
+      },
+      {
+        "name": "a v0.2.1 Proof Sketch: the v0.2.1 formula, no classification_hash",
+        "formula": "v0.2.1",
+        "proof": {
+          "atp_metadata": {
+            "spec_version": "0.2.1",
+            "spec_uri": "https://agenttrustprotocol.org/spec/v0.2",
+            "system_uri": "https://exchange.example.com/systems/a1b2b3",
+            "system_type": "agent",
+            "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+            "classification": {
+              "description": "Free-form task description",
+              "ontology": {
+                "ontology_version": "0.2.1",
+                "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                "occupation": "29-1141.00",
+                "work_activities": [
+                  "4.A.4.a.5"
+                ],
+                "capabilities": [
+                  "document-question-answering"
+                ]
+              }
+            }
+          },
+          "dependencies": [],
+          "cryptography": {
+            "algorithm": "SHA-256",
+            "invocation_hash": "sha256:40493fe6739aee8019fcd0c22c87b5811255e4ac5e09fb895119c4de495226a8",
+            "outcome_hash": "sha256:25a63e52a98f6fdaa6187da559a0a3a55d845d0322ca183ad6ad5e006c4ed646",
+            "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+          },
+          "timestamp": "2026-12-07T10:30:00.123Z"
+        },
+        "message": "https://exchange.example.com/systems/a1b2b3|1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a|sha256:40493fe6739aee8019fcd0c22c87b5811255e4ac5e09fb895119c4de495226a8|sha256:25a63e52a98f6fdaa6187da559a0a3a55d845d0322ca183ad6ad5e006c4ed646|sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945|2026-12-07T10:30:00.123Z",
+        "proof_hash": "cf18919a1475746c65bbbb921781553c29bc88261930f44b575c8f0c6472b12b"
+      },
+      {
+        "name": "a v0.2.0 Proof Sketch: the v0.2.1 formula",
+        "formula": "v0.2.1",
+        "proof": {
+          "atp_metadata": {
+            "spec_version": "0.2.0",
+            "spec_uri": "https://agenttrustprotocol.org/spec/v0.2",
+            "system_uri": "https://exchange.example.com/systems/a1b2b3",
+            "system_type": "agent",
+            "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+            "classification": {
+              "description": "Free-form task description",
+              "ontology": {
+                "ontology_version": "0.2.1",
+                "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                "occupation": "29-1141.00",
+                "work_activities": [
+                  "4.A.4.a.5"
+                ],
+                "capabilities": [
+                  "document-question-answering"
+                ]
+              }
+            }
+          },
+          "dependencies": [],
+          "cryptography": {
+            "algorithm": "SHA-256",
+            "invocation_hash": "sha256:40493fe6739aee8019fcd0c22c87b5811255e4ac5e09fb895119c4de495226a8",
+            "outcome_hash": "sha256:25a63e52a98f6fdaa6187da559a0a3a55d845d0322ca183ad6ad5e006c4ed646",
+            "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+          },
+          "timestamp": "2026-12-07T10:30:00.123Z"
+        },
+        "message": "https://exchange.example.com/systems/a1b2b3|1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a|sha256:40493fe6739aee8019fcd0c22c87b5811255e4ac5e09fb895119c4de495226a8|sha256:25a63e52a98f6fdaa6187da559a0a3a55d845d0322ca183ad6ad5e006c4ed646|sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945|2026-12-07T10:30:00.123Z",
+        "proof_hash": "cf18919a1475746c65bbbb921781553c29bc88261930f44b575c8f0c6472b12b"
+      }
+    ],
+    "negative": {
+      "description": "Commit requests an Exchange rejects (§11.5), each given by its proof and proof_hash; a verifier that reads such a sketch back with the signatures of the first case fails it the same way. reason: classification_hash_mismatch (the hash recomputed from proof.atp_metadata.classification differs), proof_hash_mismatch (proof_hash recomputed with the formula selected differs, so no signature over the given proof_hash covers this sketch), classification_hash_missing, classification_hash_not_allowed (a v0.2.1 sketch carries one), classification_member (a member outside §6.1), hash_format, spec_version (no formula selected). An implementation may report the first failing check; the cases are built so that the named one fails.",
+      "cases": [
+        {
+          "name": "classification changed, classification_hash kept",
+          "reason": "classification_hash_mismatch",
+          "proof": {
+            "atp_metadata": {
+              "spec_version": "0.3.0",
+              "spec_uri": "https://agenttrustprotocol.org/spec/v0.3",
+              "system_uri": "https://exchange.example.com/systems/a1b2b3",
+              "system_type": "agent",
+              "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+              "classification": {
+                "description": "Free-form task description",
+                "ontology": {
+                  "ontology_version": "0.2.1",
+                  "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                  "occupation": "15-1252.00",
+                  "work_activities": [
+                    "4.A.4.a.5"
+                  ],
+                  "capabilities": [
+                    "text-generation"
+                  ]
+                }
+              }
+            },
+            "dependencies": [],
+            "cryptography": {
+              "algorithm": "SHA-256",
+              "invocation_hash": "sha256:40493fe6739aee8019fcd0c22c87b5811255e4ac5e09fb895119c4de495226a8",
+              "outcome_hash": "sha256:25a63e52a98f6fdaa6187da559a0a3a55d845d0322ca183ad6ad5e006c4ed646",
+              "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "classification_hash": "sha256:5840dbaedf393b4bf7c1aae78a0650f714f2bd78aa5410efdb34e27ce29f5901"
+            },
+            "timestamp": "2026-12-07T10:30:00.123Z"
+          },
+          "proof_hash": "382703ab33b2e6857b7a5f96b25a2e0cdea074dd6116792f2ca3507e0c4a8a3f",
+          "expect": "rejected"
+        },
+        {
+          "name": "classification and classification_hash changed, proof_hash kept",
+          "reason": "proof_hash_mismatch",
+          "proof": {
+            "atp_metadata": {
+              "spec_version": "0.3.0",
+              "spec_uri": "https://agenttrustprotocol.org/spec/v0.3",
+              "system_uri": "https://exchange.example.com/systems/a1b2b3",
+              "system_type": "agent",
+              "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+              "classification": {
+                "description": "Free-form task description",
+                "ontology": {
+                  "ontology_version": "0.2.1",
+                  "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                  "occupation": "15-1252.00",
+                  "work_activities": [
+                    "4.A.4.a.5"
+                  ],
+                  "capabilities": [
+                    "text-generation"
+                  ]
+                }
+              }
+            },
+            "dependencies": [],
+            "cryptography": {
+              "algorithm": "SHA-256",
+              "invocation_hash": "sha256:40493fe6739aee8019fcd0c22c87b5811255e4ac5e09fb895119c4de495226a8",
+              "outcome_hash": "sha256:25a63e52a98f6fdaa6187da559a0a3a55d845d0322ca183ad6ad5e006c4ed646",
+              "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "classification_hash": "sha256:666d14280a794d1d32bd07e80aba43692bf2e9a1883f35d5cc91df8f2d4a4186"
+            },
+            "timestamp": "2026-12-07T10:30:00.123Z"
+          },
+          "proof_hash": "382703ab33b2e6857b7a5f96b25a2e0cdea074dd6116792f2ca3507e0c4a8a3f",
+          "expect": "rejected"
+        },
+        {
+          "name": "v0.3 commit relabeled 0.2.1 with another classification, classification_hash removed",
+          "reason": "proof_hash_mismatch",
+          "proof": {
+            "atp_metadata": {
+              "spec_version": "0.2.1",
+              "spec_uri": "https://agenttrustprotocol.org/spec/v0.3",
+              "system_uri": "https://exchange.example.com/systems/a1b2b3",
+              "system_type": "agent",
+              "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+              "classification": {
+                "description": "Free-form task description",
+                "ontology": {
+                  "ontology_version": "0.2.1",
+                  "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                  "occupation": "15-1252.00",
+                  "work_activities": [
+                    "4.A.4.a.5"
+                  ],
+                  "capabilities": [
+                    "text-generation"
+                  ]
+                }
+              }
+            },
+            "dependencies": [],
+            "cryptography": {
+              "algorithm": "SHA-256",
+              "invocation_hash": "sha256:40493fe6739aee8019fcd0c22c87b5811255e4ac5e09fb895119c4de495226a8",
+              "outcome_hash": "sha256:25a63e52a98f6fdaa6187da559a0a3a55d845d0322ca183ad6ad5e006c4ed646",
+              "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            },
+            "timestamp": "2026-12-07T10:30:00.123Z"
+          },
+          "proof_hash": "382703ab33b2e6857b7a5f96b25a2e0cdea074dd6116792f2ca3507e0c4a8a3f",
+          "expect": "rejected"
+        },
+        {
+          "name": "v0.3 commit relabeled 0.2.1, classification_hash kept",
+          "reason": "classification_hash_not_allowed",
+          "proof": {
+            "atp_metadata": {
+              "spec_version": "0.2.1",
+              "spec_uri": "https://agenttrustprotocol.org/spec/v0.3",
+              "system_uri": "https://exchange.example.com/systems/a1b2b3",
+              "system_type": "agent",
+              "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+              "classification": {
+                "description": "Free-form task description",
+                "ontology": {
+                  "ontology_version": "0.2.1",
+                  "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                  "occupation": "29-1141.00",
+                  "work_activities": [
+                    "4.A.4.a.5"
+                  ],
+                  "capabilities": [
+                    "document-question-answering"
+                  ]
+                }
+              }
+            },
+            "dependencies": [],
+            "cryptography": {
+              "algorithm": "SHA-256",
+              "invocation_hash": "sha256:40493fe6739aee8019fcd0c22c87b5811255e4ac5e09fb895119c4de495226a8",
+              "outcome_hash": "sha256:25a63e52a98f6fdaa6187da559a0a3a55d845d0322ca183ad6ad5e006c4ed646",
+              "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "classification_hash": "sha256:5840dbaedf393b4bf7c1aae78a0650f714f2bd78aa5410efdb34e27ce29f5901"
+            },
+            "timestamp": "2026-12-07T10:30:00.123Z"
+          },
+          "proof_hash": "382703ab33b2e6857b7a5f96b25a2e0cdea074dd6116792f2ca3507e0c4a8a3f",
+          "expect": "rejected"
+        },
+        {
+          "name": "v0.2.1 sketch given a classification_hash, proof_hash by the v0.2.1 formula",
+          "reason": "classification_hash_not_allowed",
+          "proof": {
+            "atp_metadata": {
+              "spec_version": "0.2.1",
+              "spec_uri": "https://agenttrustprotocol.org/spec/v0.2",
+              "system_uri": "https://exchange.example.com/systems/a1b2b3",
+              "system_type": "agent",
+              "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+              "classification": {
+                "description": "Free-form task description",
+                "ontology": {
+                  "ontology_version": "0.2.1",
+                  "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                  "occupation": "29-1141.00",
+                  "work_activities": [
+                    "4.A.4.a.5"
+                  ],
+                  "capabilities": [
+                    "document-question-answering"
+                  ]
+                }
+              }
+            },
+            "dependencies": [],
+            "cryptography": {
+              "algorithm": "SHA-256",
+              "invocation_hash": "sha256:40493fe6739aee8019fcd0c22c87b5811255e4ac5e09fb895119c4de495226a8",
+              "outcome_hash": "sha256:25a63e52a98f6fdaa6187da559a0a3a55d845d0322ca183ad6ad5e006c4ed646",
+              "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "classification_hash": "sha256:5840dbaedf393b4bf7c1aae78a0650f714f2bd78aa5410efdb34e27ce29f5901"
+            },
+            "timestamp": "2026-12-07T10:30:00.123Z"
+          },
+          "proof_hash": "cf18919a1475746c65bbbb921781553c29bc88261930f44b575c8f0c6472b12b",
+          "expect": "rejected"
+        },
+        {
+          "name": "v0.2.1 commit relabeled 0.3.0 with a classification_hash, proof_hash kept",
+          "reason": "proof_hash_mismatch",
+          "proof": {
+            "atp_metadata": {
+              "spec_version": "0.3.0",
+              "spec_uri": "https://agenttrustprotocol.org/spec/v0.3",
+              "system_uri": "https://exchange.example.com/systems/a1b2b3",
+              "system_type": "agent",
+              "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+              "classification": {
+                "description": "Free-form task description",
+                "ontology": {
+                  "ontology_version": "0.2.1",
+                  "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                  "occupation": "29-1141.00",
+                  "work_activities": [
+                    "4.A.4.a.5"
+                  ],
+                  "capabilities": [
+                    "document-question-answering"
+                  ]
+                }
+              }
+            },
+            "dependencies": [],
+            "cryptography": {
+              "algorithm": "SHA-256",
+              "invocation_hash": "sha256:40493fe6739aee8019fcd0c22c87b5811255e4ac5e09fb895119c4de495226a8",
+              "outcome_hash": "sha256:25a63e52a98f6fdaa6187da559a0a3a55d845d0322ca183ad6ad5e006c4ed646",
+              "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "classification_hash": "sha256:5840dbaedf393b4bf7c1aae78a0650f714f2bd78aa5410efdb34e27ce29f5901"
+            },
+            "timestamp": "2026-12-07T10:30:00.123Z"
+          },
+          "proof_hash": "cf18919a1475746c65bbbb921781553c29bc88261930f44b575c8f0c6472b12b",
+          "expect": "rejected"
+        },
+        {
+          "name": "v0.3 sketch without classification_hash, proof_hash by the v0.2.1 formula",
+          "reason": "classification_hash_missing",
+          "proof": {
+            "atp_metadata": {
+              "spec_version": "0.3.0",
+              "spec_uri": "https://agenttrustprotocol.org/spec/v0.3",
+              "system_uri": "https://exchange.example.com/systems/a1b2b3",
+              "system_type": "agent",
+              "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+              "classification": {
+                "description": "Free-form task description",
+                "ontology": {
+                  "ontology_version": "0.2.1",
+                  "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                  "occupation": "29-1141.00",
+                  "work_activities": [
+                    "4.A.4.a.5"
+                  ],
+                  "capabilities": [
+                    "document-question-answering"
+                  ]
+                }
+              }
+            },
+            "dependencies": [],
+            "cryptography": {
+              "algorithm": "SHA-256",
+              "invocation_hash": "sha256:40493fe6739aee8019fcd0c22c87b5811255e4ac5e09fb895119c4de495226a8",
+              "outcome_hash": "sha256:25a63e52a98f6fdaa6187da559a0a3a55d845d0322ca183ad6ad5e006c4ed646",
+              "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            },
+            "timestamp": "2026-12-07T10:30:00.123Z"
+          },
+          "proof_hash": "cf18919a1475746c65bbbb921781553c29bc88261930f44b575c8f0c6472b12b",
+          "expect": "rejected"
+        },
+        {
+          "name": "v0.3 sketch with the proof_hash of the v0.2.1 formula",
+          "reason": "proof_hash_mismatch",
+          "proof": {
+            "atp_metadata": {
+              "spec_version": "0.3.0",
+              "spec_uri": "https://agenttrustprotocol.org/spec/v0.3",
+              "system_uri": "https://exchange.example.com/systems/a1b2b3",
+              "system_type": "agent",
+              "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+              "classification": {
+                "description": "Free-form task description",
+                "ontology": {
+                  "ontology_version": "0.2.1",
+                  "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                  "occupation": "29-1141.00",
+                  "work_activities": [
+                    "4.A.4.a.5"
+                  ],
+                  "capabilities": [
+                    "document-question-answering"
+                  ]
+                }
+              }
+            },
+            "dependencies": [],
+            "cryptography": {
+              "algorithm": "SHA-256",
+              "invocation_hash": "sha256:40493fe6739aee8019fcd0c22c87b5811255e4ac5e09fb895119c4de495226a8",
+              "outcome_hash": "sha256:25a63e52a98f6fdaa6187da559a0a3a55d845d0322ca183ad6ad5e006c4ed646",
+              "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "classification_hash": "sha256:5840dbaedf393b4bf7c1aae78a0650f714f2bd78aa5410efdb34e27ce29f5901"
+            },
+            "timestamp": "2026-12-07T10:30:00.123Z"
+          },
+          "proof_hash": "cf18919a1475746c65bbbb921781553c29bc88261930f44b575c8f0c6472b12b",
+          "expect": "rejected"
+        },
+        {
+          "name": "classification_hash in uppercase",
+          "reason": "hash_format",
+          "proof": {
+            "atp_metadata": {
+              "spec_version": "0.3.0",
+              "spec_uri": "https://agenttrustprotocol.org/spec/v0.3",
+              "system_uri": "https://exchange.example.com/systems/a1b2b3",
+              "system_type": "agent",
+              "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+              "classification": {
+                "description": "Free-form task description",
+                "ontology": {
+                  "ontology_version": "0.2.1",
+                  "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                  "occupation": "29-1141.00",
+                  "work_activities": [
+                    "4.A.4.a.5"
+                  ],
+                  "capabilities": [
+                    "document-question-answering"
+                  ]
+                }
+              }
+            },
+            "dependencies": [],
+            "cryptography": {
+              "algorithm": "SHA-256",
+              "invocation_hash": "sha256:40493fe6739aee8019fcd0c22c87b5811255e4ac5e09fb895119c4de495226a8",
+              "outcome_hash": "sha256:25a63e52a98f6fdaa6187da559a0a3a55d845d0322ca183ad6ad5e006c4ed646",
+              "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "classification_hash": "sha256:5840DBAEDF393B4BF7C1AAE78A0650F714F2BD78AA5410EFDB34E27CE29F5901"
+            },
+            "timestamp": "2026-12-07T10:30:00.123Z"
+          },
+          "proof_hash": "382703ab33b2e6857b7a5f96b25a2e0cdea074dd6116792f2ca3507e0c4a8a3f",
+          "expect": "rejected"
+        },
+        {
+          "name": "classification_hash without the sha256: prefix",
+          "reason": "hash_format",
+          "proof": {
+            "atp_metadata": {
+              "spec_version": "0.3.0",
+              "spec_uri": "https://agenttrustprotocol.org/spec/v0.3",
+              "system_uri": "https://exchange.example.com/systems/a1b2b3",
+              "system_type": "agent",
+              "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+              "classification": {
+                "description": "Free-form task description",
+                "ontology": {
+                  "ontology_version": "0.2.1",
+                  "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                  "occupation": "29-1141.00",
+                  "work_activities": [
+                    "4.A.4.a.5"
+                  ],
+                  "capabilities": [
+                    "document-question-answering"
+                  ]
+                }
+              }
+            },
+            "dependencies": [],
+            "cryptography": {
+              "algorithm": "SHA-256",
+              "invocation_hash": "sha256:40493fe6739aee8019fcd0c22c87b5811255e4ac5e09fb895119c4de495226a8",
+              "outcome_hash": "sha256:25a63e52a98f6fdaa6187da559a0a3a55d845d0322ca183ad6ad5e006c4ed646",
+              "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "classification_hash": "5840dbaedf393b4bf7c1aae78a0650f714f2bd78aa5410efdb34e27ce29f5901"
+            },
+            "timestamp": "2026-12-07T10:30:00.123Z"
+          },
+          "proof_hash": "382703ab33b2e6857b7a5f96b25a2e0cdea074dd6116792f2ca3507e0c4a8a3f",
+          "expect": "rejected"
+        },
+        {
+          "name": "classification with a member outside §6.1, hashes consistent",
+          "reason": "classification_member",
+          "proof": {
+            "atp_metadata": {
+              "spec_version": "0.3.0",
+              "spec_uri": "https://agenttrustprotocol.org/spec/v0.3",
+              "system_uri": "https://exchange.example.com/systems/a1b2b3",
+              "system_type": "agent",
+              "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+              "classification": {
+                "description": "Free-form task description",
+                "ontology": {
+                  "ontology_version": "0.2.1",
+                  "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                  "occupation": "29-1141.00",
+                  "work_activities": [
+                    "4.A.4.a.5"
+                  ],
+                  "capabilities": [
+                    "document-question-answering"
+                  ]
+                },
+                "confidence": 0.9
+              }
+            },
+            "dependencies": [],
+            "cryptography": {
+              "algorithm": "SHA-256",
+              "invocation_hash": "sha256:40493fe6739aee8019fcd0c22c87b5811255e4ac5e09fb895119c4de495226a8",
+              "outcome_hash": "sha256:25a63e52a98f6fdaa6187da559a0a3a55d845d0322ca183ad6ad5e006c4ed646",
+              "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "classification_hash": "sha256:2272e7ff5e2eb0bc5785f51f2a763b330fee3f20062cecfd33933b9328ad38b3"
+            },
+            "timestamp": "2026-12-07T10:30:00.123Z"
+          },
+          "proof_hash": "9112a62e3fa4bd3109b5c916a20c8606a39cf5c09a2ee9366368d616c20ab882",
+          "expect": "rejected"
+        },
+        {
+          "name": "ontology with a member outside §6.1, hashes consistent",
+          "reason": "classification_member",
+          "proof": {
+            "atp_metadata": {
+              "spec_version": "0.3.0",
+              "spec_uri": "https://agenttrustprotocol.org/spec/v0.3",
+              "system_uri": "https://exchange.example.com/systems/a1b2b3",
+              "system_type": "agent",
+              "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+              "classification": {
+                "description": "Free-form task description",
+                "ontology": {
+                  "ontology_version": "0.2.1",
+                  "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                  "occupation": "29-1141.00",
+                  "work_activities": [
+                    "4.A.4.a.5"
+                  ],
+                  "capabilities": [
+                    "document-question-answering"
+                  ],
+                  "industry": "62"
+                }
+              }
+            },
+            "dependencies": [],
+            "cryptography": {
+              "algorithm": "SHA-256",
+              "invocation_hash": "sha256:40493fe6739aee8019fcd0c22c87b5811255e4ac5e09fb895119c4de495226a8",
+              "outcome_hash": "sha256:25a63e52a98f6fdaa6187da559a0a3a55d845d0322ca183ad6ad5e006c4ed646",
+              "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "classification_hash": "sha256:7374a3f7d59ae2630d0630589122e5ac5a18907bb1cef986537a74f270beb4cc"
+            },
+            "timestamp": "2026-12-07T10:30:00.123Z"
+          },
+          "proof_hash": "630b3cefe223d9613cb69d50516f75b5cf5725a101ef43ba0b2792f0a5c959c5",
+          "expect": "rejected"
+        },
+        {
+          "name": "spec_version '0.30.0' selects no formula",
+          "reason": "spec_version",
+          "proof": {
+            "atp_metadata": {
+              "spec_version": "0.30.0",
+              "spec_uri": "https://agenttrustprotocol.org/spec/v0.3",
+              "system_uri": "https://exchange.example.com/systems/a1b2b3",
+              "system_type": "agent",
+              "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+              "classification": {
+                "description": "Free-form task description",
+                "ontology": {
+                  "ontology_version": "0.2.1",
+                  "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                  "occupation": "29-1141.00",
+                  "work_activities": [
+                    "4.A.4.a.5"
+                  ],
+                  "capabilities": [
+                    "document-question-answering"
+                  ]
+                }
+              }
+            },
+            "dependencies": [],
+            "cryptography": {
+              "algorithm": "SHA-256",
+              "invocation_hash": "sha256:40493fe6739aee8019fcd0c22c87b5811255e4ac5e09fb895119c4de495226a8",
+              "outcome_hash": "sha256:25a63e52a98f6fdaa6187da559a0a3a55d845d0322ca183ad6ad5e006c4ed646",
+              "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "classification_hash": "sha256:5840dbaedf393b4bf7c1aae78a0650f714f2bd78aa5410efdb34e27ce29f5901"
+            },
+            "timestamp": "2026-12-07T10:30:00.123Z"
+          },
+          "proof_hash": "382703ab33b2e6857b7a5f96b25a2e0cdea074dd6116792f2ca3507e0c4a8a3f",
+          "expect": "rejected"
+        },
+        {
+          "name": "spec_version '0.4.0' selects no formula",
+          "reason": "spec_version",
+          "proof": {
+            "atp_metadata": {
+              "spec_version": "0.4.0",
+              "spec_uri": "https://agenttrustprotocol.org/spec/v0.3",
+              "system_uri": "https://exchange.example.com/systems/a1b2b3",
+              "system_type": "agent",
+              "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+              "classification": {
+                "description": "Free-form task description",
+                "ontology": {
+                  "ontology_version": "0.2.1",
+                  "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                  "occupation": "29-1141.00",
+                  "work_activities": [
+                    "4.A.4.a.5"
+                  ],
+                  "capabilities": [
+                    "document-question-answering"
+                  ]
+                }
+              }
+            },
+            "dependencies": [],
+            "cryptography": {
+              "algorithm": "SHA-256",
+              "invocation_hash": "sha256:40493fe6739aee8019fcd0c22c87b5811255e4ac5e09fb895119c4de495226a8",
+              "outcome_hash": "sha256:25a63e52a98f6fdaa6187da559a0a3a55d845d0322ca183ad6ad5e006c4ed646",
+              "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "classification_hash": "sha256:5840dbaedf393b4bf7c1aae78a0650f714f2bd78aa5410efdb34e27ce29f5901"
+            },
+            "timestamp": "2026-12-07T10:30:00.123Z"
+          },
+          "proof_hash": "382703ab33b2e6857b7a5f96b25a2e0cdea074dd6116792f2ca3507e0c4a8a3f",
+          "expect": "rejected"
+        },
+        {
+          "name": "spec_version '0.3' selects no formula",
+          "reason": "spec_version",
+          "proof": {
+            "atp_metadata": {
+              "spec_version": "0.3",
+              "spec_uri": "https://agenttrustprotocol.org/spec/v0.3",
+              "system_uri": "https://exchange.example.com/systems/a1b2b3",
+              "system_type": "agent",
+              "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+              "classification": {
+                "description": "Free-form task description",
+                "ontology": {
+                  "ontology_version": "0.2.1",
+                  "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                  "occupation": "29-1141.00",
+                  "work_activities": [
+                    "4.A.4.a.5"
+                  ],
+                  "capabilities": [
+                    "document-question-answering"
+                  ]
+                }
+              }
+            },
+            "dependencies": [],
+            "cryptography": {
+              "algorithm": "SHA-256",
+              "invocation_hash": "sha256:40493fe6739aee8019fcd0c22c87b5811255e4ac5e09fb895119c4de495226a8",
+              "outcome_hash": "sha256:25a63e52a98f6fdaa6187da559a0a3a55d845d0322ca183ad6ad5e006c4ed646",
+              "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "classification_hash": "sha256:5840dbaedf393b4bf7c1aae78a0650f714f2bd78aa5410efdb34e27ce29f5901"
+            },
+            "timestamp": "2026-12-07T10:30:00.123Z"
+          },
+          "proof_hash": "382703ab33b2e6857b7a5f96b25a2e0cdea074dd6116792f2ca3507e0c4a8a3f",
+          "expect": "rejected"
+        },
+        {
+          "name": "spec_version '' selects no formula",
+          "reason": "spec_version",
+          "proof": {
+            "atp_metadata": {
+              "spec_version": "",
+              "spec_uri": "https://agenttrustprotocol.org/spec/v0.3",
+              "system_uri": "https://exchange.example.com/systems/a1b2b3",
+              "system_type": "agent",
+              "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+              "classification": {
+                "description": "Free-form task description",
+                "ontology": {
+                  "ontology_version": "0.2.1",
+                  "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                  "occupation": "29-1141.00",
+                  "work_activities": [
+                    "4.A.4.a.5"
+                  ],
+                  "capabilities": [
+                    "document-question-answering"
+                  ]
+                }
+              }
+            },
+            "dependencies": [],
+            "cryptography": {
+              "algorithm": "SHA-256",
+              "invocation_hash": "sha256:40493fe6739aee8019fcd0c22c87b5811255e4ac5e09fb895119c4de495226a8",
+              "outcome_hash": "sha256:25a63e52a98f6fdaa6187da559a0a3a55d845d0322ca183ad6ad5e006c4ed646",
+              "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "classification_hash": "sha256:5840dbaedf393b4bf7c1aae78a0650f714f2bd78aa5410efdb34e27ce29f5901"
+            },
+            "timestamp": "2026-12-07T10:30:00.123Z"
+          },
+          "proof_hash": "382703ab33b2e6857b7a5f96b25a2e0cdea074dd6116792f2ca3507e0c4a8a3f",
+          "expect": "rejected"
+        },
+        {
+          "name": "spec_version absent",
+          "reason": "spec_version",
+          "proof": {
+            "atp_metadata": {
+              "spec_uri": "https://agenttrustprotocol.org/spec/v0.3",
+              "system_uri": "https://exchange.example.com/systems/a1b2b3",
+              "system_type": "agent",
+              "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+              "classification": {
+                "description": "Free-form task description",
+                "ontology": {
+                  "ontology_version": "0.2.1",
+                  "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                  "occupation": "29-1141.00",
+                  "work_activities": [
+                    "4.A.4.a.5"
+                  ],
+                  "capabilities": [
+                    "document-question-answering"
+                  ]
+                }
+              }
+            },
+            "dependencies": [],
+            "cryptography": {
+              "algorithm": "SHA-256",
+              "invocation_hash": "sha256:40493fe6739aee8019fcd0c22c87b5811255e4ac5e09fb895119c4de495226a8",
+              "outcome_hash": "sha256:25a63e52a98f6fdaa6187da559a0a3a55d845d0322ca183ad6ad5e006c4ed646",
+              "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "classification_hash": "sha256:5840dbaedf393b4bf7c1aae78a0650f714f2bd78aa5410efdb34e27ce29f5901"
+            },
+            "timestamp": "2026-12-07T10:30:00.123Z"
+          },
+          "proof_hash": "382703ab33b2e6857b7a5f96b25a2e0cdea074dd6116792f2ca3507e0c4a8a3f",
+          "expect": "rejected"
+        }
+      ]
+    },
+    "integrity": {
+      "description": "The check of §9.2: the full Proof a Challenge returns against the committed Proof Sketch. verified: every step passes; compromised: a step fails.",
+      "cases": [
+        {
+          "name": "the Proof as recorded",
+          "expect": "verified",
+          "sketch": {
+            "atp_metadata": {
+              "spec_version": "0.3.0",
+              "spec_uri": "https://agenttrustprotocol.org/spec/v0.3",
+              "system_uri": "https://exchange.example.com/systems/a1b2b3",
+              "system_type": "agent",
+              "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+              "classification": {
+                "description": "Free-form task description",
+                "ontology": {
+                  "ontology_version": "0.2.1",
+                  "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                  "occupation": "29-1141.00",
+                  "work_activities": [
+                    "4.A.4.a.5"
+                  ],
+                  "capabilities": [
+                    "document-question-answering"
+                  ]
+                }
+              }
+            },
+            "dependencies": [],
+            "cryptography": {
+              "algorithm": "SHA-256",
+              "invocation_hash": "sha256:f3fd59626b9b14e5f2cd9ed30800e267e4efbfcbd770142c402a1799029d691e",
+              "outcome_hash": "sha256:44d9d9b832a25e1c2341a600f50cac0bbe6b585af146a34dbefd253832dfb53d",
+              "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "classification_hash": "sha256:5840dbaedf393b4bf7c1aae78a0650f714f2bd78aa5410efdb34e27ce29f5901"
+            },
+            "timestamp": "2026-12-07T10:30:00.123Z"
+          },
+          "proof": {
+            "atp_metadata": {
+              "spec_version": "0.3.0",
+              "spec_uri": "https://agenttrustprotocol.org/spec/v0.3",
+              "system_uri": "https://exchange.example.com/systems/a1b2b3",
+              "system_type": "agent",
+              "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+              "classification": {
+                "description": "Free-form task description",
+                "ontology": {
+                  "ontology_version": "0.2.1",
+                  "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                  "occupation": "29-1141.00",
+                  "work_activities": [
+                    "4.A.4.a.5"
+                  ],
+                  "capabilities": [
+                    "document-question-answering"
+                  ]
+                }
+              }
+            },
+            "invocation": {
+              "method": "query",
+              "trigger": {
+                "source": "user_api",
+                "authenticated": true
+              },
+              "input": {
+                "query": "Summarize the attached report."
+              }
+            },
+            "outcome": {
+              "result": {
+                "response": "The report finds three open issues.",
+                "actions": []
+              },
+              "status": "success",
+              "error": null
+            },
+            "dependencies": [],
+            "cryptography": {
+              "algorithm": "SHA-256",
+              "invocation_hash": "sha256:f3fd59626b9b14e5f2cd9ed30800e267e4efbfcbd770142c402a1799029d691e",
+              "outcome_hash": "sha256:44d9d9b832a25e1c2341a600f50cac0bbe6b585af146a34dbefd253832dfb53d",
+              "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "classification_hash": "sha256:5840dbaedf393b4bf7c1aae78a0650f714f2bd78aa5410efdb34e27ce29f5901"
+            },
+            "timestamp": "2026-12-07T10:30:00.123Z",
+            "storage": {
+              "created_at": "2026-12-07T10:30:05.9Z",
+              "ttl_days": 90,
+              "expires_at": "2027-03-07T10:30:05.9Z"
+            }
+          }
+        },
+        {
+          "name": "classification changed in the Proof, its classification_hash kept",
+          "expect": "compromised",
+          "sketch": {
+            "atp_metadata": {
+              "spec_version": "0.3.0",
+              "spec_uri": "https://agenttrustprotocol.org/spec/v0.3",
+              "system_uri": "https://exchange.example.com/systems/a1b2b3",
+              "system_type": "agent",
+              "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+              "classification": {
+                "description": "Free-form task description",
+                "ontology": {
+                  "ontology_version": "0.2.1",
+                  "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                  "occupation": "29-1141.00",
+                  "work_activities": [
+                    "4.A.4.a.5"
+                  ],
+                  "capabilities": [
+                    "document-question-answering"
+                  ]
+                }
+              }
+            },
+            "dependencies": [],
+            "cryptography": {
+              "algorithm": "SHA-256",
+              "invocation_hash": "sha256:f3fd59626b9b14e5f2cd9ed30800e267e4efbfcbd770142c402a1799029d691e",
+              "outcome_hash": "sha256:44d9d9b832a25e1c2341a600f50cac0bbe6b585af146a34dbefd253832dfb53d",
+              "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "classification_hash": "sha256:5840dbaedf393b4bf7c1aae78a0650f714f2bd78aa5410efdb34e27ce29f5901"
+            },
+            "timestamp": "2026-12-07T10:30:00.123Z"
+          },
+          "proof": {
+            "atp_metadata": {
+              "spec_version": "0.3.0",
+              "spec_uri": "https://agenttrustprotocol.org/spec/v0.3",
+              "system_uri": "https://exchange.example.com/systems/a1b2b3",
+              "system_type": "agent",
+              "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+              "classification": {
+                "description": "Free-form task description",
+                "ontology": {
+                  "ontology_version": "0.2.1",
+                  "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                  "occupation": "15-1252.00",
+                  "work_activities": [
+                    "4.A.4.a.5"
+                  ],
+                  "capabilities": [
+                    "text-generation"
+                  ]
+                }
+              }
+            },
+            "invocation": {
+              "method": "query",
+              "trigger": {
+                "source": "user_api",
+                "authenticated": true
+              },
+              "input": {
+                "query": "Summarize the attached report."
+              }
+            },
+            "outcome": {
+              "result": {
+                "response": "The report finds three open issues.",
+                "actions": []
+              },
+              "status": "success",
+              "error": null
+            },
+            "dependencies": [],
+            "cryptography": {
+              "algorithm": "SHA-256",
+              "invocation_hash": "sha256:f3fd59626b9b14e5f2cd9ed30800e267e4efbfcbd770142c402a1799029d691e",
+              "outcome_hash": "sha256:44d9d9b832a25e1c2341a600f50cac0bbe6b585af146a34dbefd253832dfb53d",
+              "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "classification_hash": "sha256:5840dbaedf393b4bf7c1aae78a0650f714f2bd78aa5410efdb34e27ce29f5901"
+            },
+            "timestamp": "2026-12-07T10:30:00.123Z",
+            "storage": {
+              "created_at": "2026-12-07T10:30:05.9Z",
+              "ttl_days": 90,
+              "expires_at": "2027-03-07T10:30:05.9Z"
+            }
+          }
+        },
+        {
+          "name": "classification and classification_hash changed in the Proof",
+          "expect": "compromised",
+          "sketch": {
+            "atp_metadata": {
+              "spec_version": "0.3.0",
+              "spec_uri": "https://agenttrustprotocol.org/spec/v0.3",
+              "system_uri": "https://exchange.example.com/systems/a1b2b3",
+              "system_type": "agent",
+              "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+              "classification": {
+                "description": "Free-form task description",
+                "ontology": {
+                  "ontology_version": "0.2.1",
+                  "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                  "occupation": "29-1141.00",
+                  "work_activities": [
+                    "4.A.4.a.5"
+                  ],
+                  "capabilities": [
+                    "document-question-answering"
+                  ]
+                }
+              }
+            },
+            "dependencies": [],
+            "cryptography": {
+              "algorithm": "SHA-256",
+              "invocation_hash": "sha256:f3fd59626b9b14e5f2cd9ed30800e267e4efbfcbd770142c402a1799029d691e",
+              "outcome_hash": "sha256:44d9d9b832a25e1c2341a600f50cac0bbe6b585af146a34dbefd253832dfb53d",
+              "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "classification_hash": "sha256:5840dbaedf393b4bf7c1aae78a0650f714f2bd78aa5410efdb34e27ce29f5901"
+            },
+            "timestamp": "2026-12-07T10:30:00.123Z"
+          },
+          "proof": {
+            "atp_metadata": {
+              "spec_version": "0.3.0",
+              "spec_uri": "https://agenttrustprotocol.org/spec/v0.3",
+              "system_uri": "https://exchange.example.com/systems/a1b2b3",
+              "system_type": "agent",
+              "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+              "classification": {
+                "description": "Free-form task description",
+                "ontology": {
+                  "ontology_version": "0.2.1",
+                  "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                  "occupation": "15-1252.00",
+                  "work_activities": [
+                    "4.A.4.a.5"
+                  ],
+                  "capabilities": [
+                    "text-generation"
+                  ]
+                }
+              }
+            },
+            "invocation": {
+              "method": "query",
+              "trigger": {
+                "source": "user_api",
+                "authenticated": true
+              },
+              "input": {
+                "query": "Summarize the attached report."
+              }
+            },
+            "outcome": {
+              "result": {
+                "response": "The report finds three open issues.",
+                "actions": []
+              },
+              "status": "success",
+              "error": null
+            },
+            "dependencies": [],
+            "cryptography": {
+              "algorithm": "SHA-256",
+              "invocation_hash": "sha256:f3fd59626b9b14e5f2cd9ed30800e267e4efbfcbd770142c402a1799029d691e",
+              "outcome_hash": "sha256:44d9d9b832a25e1c2341a600f50cac0bbe6b585af146a34dbefd253832dfb53d",
+              "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "classification_hash": "sha256:666d14280a794d1d32bd07e80aba43692bf2e9a1883f35d5cc91df8f2d4a4186"
+            },
+            "timestamp": "2026-12-07T10:30:00.123Z",
+            "storage": {
+              "created_at": "2026-12-07T10:30:05.9Z",
+              "ttl_days": 90,
+              "expires_at": "2027-03-07T10:30:05.9Z"
+            }
+          }
+        },
+        {
+          "name": "the Proof carries no classification_hash",
+          "expect": "compromised",
+          "sketch": {
+            "atp_metadata": {
+              "spec_version": "0.3.0",
+              "spec_uri": "https://agenttrustprotocol.org/spec/v0.3",
+              "system_uri": "https://exchange.example.com/systems/a1b2b3",
+              "system_type": "agent",
+              "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+              "classification": {
+                "description": "Free-form task description",
+                "ontology": {
+                  "ontology_version": "0.2.1",
+                  "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                  "occupation": "29-1141.00",
+                  "work_activities": [
+                    "4.A.4.a.5"
+                  ],
+                  "capabilities": [
+                    "document-question-answering"
+                  ]
+                }
+              }
+            },
+            "dependencies": [],
+            "cryptography": {
+              "algorithm": "SHA-256",
+              "invocation_hash": "sha256:f3fd59626b9b14e5f2cd9ed30800e267e4efbfcbd770142c402a1799029d691e",
+              "outcome_hash": "sha256:44d9d9b832a25e1c2341a600f50cac0bbe6b585af146a34dbefd253832dfb53d",
+              "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "classification_hash": "sha256:5840dbaedf393b4bf7c1aae78a0650f714f2bd78aa5410efdb34e27ce29f5901"
+            },
+            "timestamp": "2026-12-07T10:30:00.123Z"
+          },
+          "proof": {
+            "atp_metadata": {
+              "spec_version": "0.3.0",
+              "spec_uri": "https://agenttrustprotocol.org/spec/v0.3",
+              "system_uri": "https://exchange.example.com/systems/a1b2b3",
+              "system_type": "agent",
+              "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+              "classification": {
+                "description": "Free-form task description",
+                "ontology": {
+                  "ontology_version": "0.2.1",
+                  "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                  "occupation": "29-1141.00",
+                  "work_activities": [
+                    "4.A.4.a.5"
+                  ],
+                  "capabilities": [
+                    "document-question-answering"
+                  ]
+                }
+              }
+            },
+            "invocation": {
+              "method": "query",
+              "trigger": {
+                "source": "user_api",
+                "authenticated": true
+              },
+              "input": {
+                "query": "Summarize the attached report."
+              }
+            },
+            "outcome": {
+              "result": {
+                "response": "The report finds three open issues.",
+                "actions": []
+              },
+              "status": "success",
+              "error": null
+            },
+            "dependencies": [],
+            "cryptography": {
+              "algorithm": "SHA-256",
+              "invocation_hash": "sha256:f3fd59626b9b14e5f2cd9ed30800e267e4efbfcbd770142c402a1799029d691e",
+              "outcome_hash": "sha256:44d9d9b832a25e1c2341a600f50cac0bbe6b585af146a34dbefd253832dfb53d",
+              "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            },
+            "timestamp": "2026-12-07T10:30:00.123Z",
+            "storage": {
+              "created_at": "2026-12-07T10:30:05.9Z",
+              "ttl_days": 90,
+              "expires_at": "2027-03-07T10:30:05.9Z"
+            }
+          }
+        },
+        {
+          "name": "the sketch is served with another classification (step 9)",
+          "expect": "compromised",
+          "sketch": {
+            "atp_metadata": {
+              "spec_version": "0.3.0",
+              "spec_uri": "https://agenttrustprotocol.org/spec/v0.3",
+              "system_uri": "https://exchange.example.com/systems/a1b2b3",
+              "system_type": "agent",
+              "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+              "classification": {
+                "description": "Free-form task description",
+                "ontology": {
+                  "ontology_version": "0.2.1",
+                  "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                  "occupation": "15-1252.00",
+                  "work_activities": [
+                    "4.A.4.a.5"
+                  ],
+                  "capabilities": [
+                    "text-generation"
+                  ]
+                }
+              }
+            },
+            "dependencies": [],
+            "cryptography": {
+              "algorithm": "SHA-256",
+              "invocation_hash": "sha256:f3fd59626b9b14e5f2cd9ed30800e267e4efbfcbd770142c402a1799029d691e",
+              "outcome_hash": "sha256:44d9d9b832a25e1c2341a600f50cac0bbe6b585af146a34dbefd253832dfb53d",
+              "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "classification_hash": "sha256:5840dbaedf393b4bf7c1aae78a0650f714f2bd78aa5410efdb34e27ce29f5901"
+            },
+            "timestamp": "2026-12-07T10:30:00.123Z"
+          },
+          "proof": {
+            "atp_metadata": {
+              "spec_version": "0.3.0",
+              "spec_uri": "https://agenttrustprotocol.org/spec/v0.3",
+              "system_uri": "https://exchange.example.com/systems/a1b2b3",
+              "system_type": "agent",
+              "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+              "classification": {
+                "description": "Free-form task description",
+                "ontology": {
+                  "ontology_version": "0.2.1",
+                  "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                  "occupation": "29-1141.00",
+                  "work_activities": [
+                    "4.A.4.a.5"
+                  ],
+                  "capabilities": [
+                    "document-question-answering"
+                  ]
+                }
+              }
+            },
+            "invocation": {
+              "method": "query",
+              "trigger": {
+                "source": "user_api",
+                "authenticated": true
+              },
+              "input": {
+                "query": "Summarize the attached report."
+              }
+            },
+            "outcome": {
+              "result": {
+                "response": "The report finds three open issues.",
+                "actions": []
+              },
+              "status": "success",
+              "error": null
+            },
+            "dependencies": [],
+            "cryptography": {
+              "algorithm": "SHA-256",
+              "invocation_hash": "sha256:f3fd59626b9b14e5f2cd9ed30800e267e4efbfcbd770142c402a1799029d691e",
+              "outcome_hash": "sha256:44d9d9b832a25e1c2341a600f50cac0bbe6b585af146a34dbefd253832dfb53d",
+              "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "classification_hash": "sha256:5840dbaedf393b4bf7c1aae78a0650f714f2bd78aa5410efdb34e27ce29f5901"
+            },
+            "timestamp": "2026-12-07T10:30:00.123Z",
+            "storage": {
+              "created_at": "2026-12-07T10:30:05.9Z",
+              "ttl_days": 90,
+              "expires_at": "2027-03-07T10:30:05.9Z"
+            }
+          }
+        },
+        {
+          "name": "the sketch is served without classification_hash",
+          "expect": "compromised",
+          "sketch": {
+            "atp_metadata": {
+              "spec_version": "0.3.0",
+              "spec_uri": "https://agenttrustprotocol.org/spec/v0.3",
+              "system_uri": "https://exchange.example.com/systems/a1b2b3",
+              "system_type": "agent",
+              "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+              "classification": {
+                "description": "Free-form task description",
+                "ontology": {
+                  "ontology_version": "0.2.1",
+                  "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                  "occupation": "29-1141.00",
+                  "work_activities": [
+                    "4.A.4.a.5"
+                  ],
+                  "capabilities": [
+                    "document-question-answering"
+                  ]
+                }
+              }
+            },
+            "dependencies": [],
+            "cryptography": {
+              "algorithm": "SHA-256",
+              "invocation_hash": "sha256:f3fd59626b9b14e5f2cd9ed30800e267e4efbfcbd770142c402a1799029d691e",
+              "outcome_hash": "sha256:44d9d9b832a25e1c2341a600f50cac0bbe6b585af146a34dbefd253832dfb53d",
+              "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            },
+            "timestamp": "2026-12-07T10:30:00.123Z"
+          },
+          "proof": {
+            "atp_metadata": {
+              "spec_version": "0.3.0",
+              "spec_uri": "https://agenttrustprotocol.org/spec/v0.3",
+              "system_uri": "https://exchange.example.com/systems/a1b2b3",
+              "system_type": "agent",
+              "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+              "classification": {
+                "description": "Free-form task description",
+                "ontology": {
+                  "ontology_version": "0.2.1",
+                  "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                  "occupation": "29-1141.00",
+                  "work_activities": [
+                    "4.A.4.a.5"
+                  ],
+                  "capabilities": [
+                    "document-question-answering"
+                  ]
+                }
+              }
+            },
+            "invocation": {
+              "method": "query",
+              "trigger": {
+                "source": "user_api",
+                "authenticated": true
+              },
+              "input": {
+                "query": "Summarize the attached report."
+              }
+            },
+            "outcome": {
+              "result": {
+                "response": "The report finds three open issues.",
+                "actions": []
+              },
+              "status": "success",
+              "error": null
+            },
+            "dependencies": [],
+            "cryptography": {
+              "algorithm": "SHA-256",
+              "invocation_hash": "sha256:f3fd59626b9b14e5f2cd9ed30800e267e4efbfcbd770142c402a1799029d691e",
+              "outcome_hash": "sha256:44d9d9b832a25e1c2341a600f50cac0bbe6b585af146a34dbefd253832dfb53d",
+              "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "classification_hash": "sha256:5840dbaedf393b4bf7c1aae78a0650f714f2bd78aa5410efdb34e27ce29f5901"
+            },
+            "timestamp": "2026-12-07T10:30:00.123Z",
+            "storage": {
+              "created_at": "2026-12-07T10:30:05.9Z",
+              "ttl_days": 90,
+              "expires_at": "2027-03-07T10:30:05.9Z"
+            }
+          }
+        },
+        {
+          "name": "a v0.2.1 Proof and sketch: steps 7–9 are skipped",
+          "expect": "verified",
+          "sketch": {
+            "atp_metadata": {
+              "spec_version": "0.2.1",
+              "spec_uri": "https://agenttrustprotocol.org/spec/v0.2",
+              "system_uri": "https://exchange.example.com/systems/a1b2b3",
+              "system_type": "agent",
+              "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+              "classification": {
+                "description": "Free-form task description",
+                "ontology": {
+                  "ontology_version": "0.2.1",
+                  "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                  "occupation": "29-1141.00",
+                  "work_activities": [
+                    "4.A.4.a.5"
+                  ],
+                  "capabilities": [
+                    "document-question-answering"
+                  ]
+                }
+              }
+            },
+            "dependencies": [],
+            "cryptography": {
+              "algorithm": "SHA-256",
+              "invocation_hash": "sha256:f3fd59626b9b14e5f2cd9ed30800e267e4efbfcbd770142c402a1799029d691e",
+              "outcome_hash": "sha256:44d9d9b832a25e1c2341a600f50cac0bbe6b585af146a34dbefd253832dfb53d",
+              "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            },
+            "timestamp": "2026-12-07T10:30:00.123Z"
+          },
+          "proof": {
+            "atp_metadata": {
+              "spec_version": "0.2.1",
+              "spec_uri": "https://agenttrustprotocol.org/spec/v0.2",
+              "system_uri": "https://exchange.example.com/systems/a1b2b3",
+              "system_type": "agent",
+              "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+              "classification": {
+                "description": "Free-form task description",
+                "ontology": {
+                  "ontology_version": "0.2.1",
+                  "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                  "occupation": "29-1141.00",
+                  "work_activities": [
+                    "4.A.4.a.5"
+                  ],
+                  "capabilities": [
+                    "document-question-answering"
+                  ]
+                }
+              }
+            },
+            "invocation": {
+              "method": "query",
+              "trigger": {
+                "source": "user_api",
+                "authenticated": true
+              },
+              "input": {
+                "query": "Summarize the attached report."
+              }
+            },
+            "outcome": {
+              "result": {
+                "response": "The report finds three open issues.",
+                "actions": []
+              },
+              "status": "success",
+              "error": null
+            },
+            "dependencies": [],
+            "cryptography": {
+              "algorithm": "SHA-256",
+              "invocation_hash": "sha256:f3fd59626b9b14e5f2cd9ed30800e267e4efbfcbd770142c402a1799029d691e",
+              "outcome_hash": "sha256:44d9d9b832a25e1c2341a600f50cac0bbe6b585af146a34dbefd253832dfb53d",
+              "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            },
+            "timestamp": "2026-12-07T10:30:00.123Z",
+            "storage": {
+              "created_at": "2026-12-07T10:30:05.9Z",
+              "ttl_days": 90,
+              "expires_at": "2027-03-07T10:30:05.9Z"
+            }
+          }
+        },
+        {
+          "name": "a v0.2.1 Proof and sketch with different classifications: not bound in v0.2.1",
+          "expect": "verified",
+          "sketch": {
+            "atp_metadata": {
+              "spec_version": "0.2.1",
+              "spec_uri": "https://agenttrustprotocol.org/spec/v0.2",
+              "system_uri": "https://exchange.example.com/systems/a1b2b3",
+              "system_type": "agent",
+              "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+              "classification": {
+                "description": "Free-form task description",
+                "ontology": {
+                  "ontology_version": "0.2.1",
+                  "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                  "occupation": "29-1141.00",
+                  "work_activities": [
+                    "4.A.4.a.5"
+                  ],
+                  "capabilities": [
+                    "document-question-answering"
+                  ]
+                }
+              }
+            },
+            "dependencies": [],
+            "cryptography": {
+              "algorithm": "SHA-256",
+              "invocation_hash": "sha256:f3fd59626b9b14e5f2cd9ed30800e267e4efbfcbd770142c402a1799029d691e",
+              "outcome_hash": "sha256:44d9d9b832a25e1c2341a600f50cac0bbe6b585af146a34dbefd253832dfb53d",
+              "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            },
+            "timestamp": "2026-12-07T10:30:00.123Z"
+          },
+          "proof": {
+            "atp_metadata": {
+              "spec_version": "0.2.1",
+              "spec_uri": "https://agenttrustprotocol.org/spec/v0.2",
+              "system_uri": "https://exchange.example.com/systems/a1b2b3",
+              "system_type": "agent",
+              "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
+              "classification": {
+                "description": "Free-form task description",
+                "ontology": {
+                  "ontology_version": "0.2.1",
+                  "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+                  "occupation": "15-1252.00",
+                  "work_activities": [
+                    "4.A.4.a.5"
+                  ],
+                  "capabilities": [
+                    "text-generation"
+                  ]
+                }
+              }
+            },
+            "invocation": {
+              "method": "query",
+              "trigger": {
+                "source": "user_api",
+                "authenticated": true
+              },
+              "input": {
+                "query": "Summarize the attached report."
+              }
+            },
+            "outcome": {
+              "result": {
+                "response": "The report finds three open issues.",
+                "actions": []
+              },
+              "status": "success",
+              "error": null
+            },
+            "dependencies": [],
+            "cryptography": {
+              "algorithm": "SHA-256",
+              "invocation_hash": "sha256:f3fd59626b9b14e5f2cd9ed30800e267e4efbfcbd770142c402a1799029d691e",
+              "outcome_hash": "sha256:44d9d9b832a25e1c2341a600f50cac0bbe6b585af146a34dbefd253832dfb53d",
+              "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            },
+            "timestamp": "2026-12-07T10:30:00.123Z",
+            "storage": {
+              "created_at": "2026-12-07T10:30:05.9Z",
+              "ttl_days": 90,
+              "expires_at": "2027-03-07T10:30:05.9Z"
+            }
+          }
+        }
+      ]
+    }
   },
   "countersignature": {
     "description": "ML-DSA-65 over UTF-8(commit_id|task_id|system_id|proof_hash|cataloged_at); the commit response carries signature {alg, kid, sig} with sig in base64url (spec §11.4).",
@@ -61,52 +1826,52 @@
         "commit_id": "5d1c2b3a-7e8f-4a9b-8c0d-1e2f3a4b5c6d",
         "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
         "system_id": "a1b2b3",
-        "proof_hash": "cf18919a1475746c65bbbb921781553c29bc88261930f44b575c8f0c6472b12b",
+        "proof_hash": "382703ab33b2e6857b7a5f96b25a2e0cdea074dd6116792f2ca3507e0c4a8a3f",
         "cataloged_at": "2026-12-07T10:30:00.41Z",
-        "message": "5d1c2b3a-7e8f-4a9b-8c0d-1e2f3a4b5c6d|1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a|a1b2b3|cf18919a1475746c65bbbb921781553c29bc88261930f44b575c8f0c6472b12b|2026-12-07T10:30:00.41Z",
+        "message": "5d1c2b3a-7e8f-4a9b-8c0d-1e2f3a4b5c6d|1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a|a1b2b3|382703ab33b2e6857b7a5f96b25a2e0cdea074dd6116792f2ca3507e0c4a8a3f|2026-12-07T10:30:00.41Z",
         "signature": {
           "alg": "ML-DSA-65",
           "kid": "exchange-2026-12",
-          "sig": "jbgPhYAQs6fC0PuSaynwtMx-01fBQUKMiLaf-vw3poo_eSHUH5eOpoh8OYuyZQ_qFsaeZ5iG4qm_b6ZwqXe0PDWTh0cfRyBGb1HooekIflsTKpGdaG6x-HJtOKGXO5ebUXiTPyxPk9FrODZVf6W8cYl7K14doGe1rgjjzSJD9J84g8a-fxrxH6w7WMFNvXca5ucyaN0JcH5-R2afDzDzaHzE8qxzQ5FlezxvtKFO-6S9o_BvTdQhdxhVGEZLtmSomRhP-CGufSrNGvvC6LwnzGdzYcNn44QlJoZc7ya5LL9jMBj4rzf3GHce2aK3GwBSMVfwWQjrTI952_R6Bw0WuprQHJksJk01SELzLkdUsCSdEfV6yAq_ulh5qRCAR34TCHug-o-b8kSyTp7W6-Oact_HQg3E8jRh3vbk0IOuDLC6qoVizobF61UaSV5u31A5TSfWrrzVVv3XJbYsmXo1zFNmpOylmutT6qfpJCtjJFkDU-BqCmhvTd3Vl0D4977bakMVZ40WlTKPqGOQteJHZKCAneLlxbyr24LgydgtNdkMgF28DLyIsq8uK-jiapyHSQlAHCQOaXso0hX_WIUKPFpg_QQLOJfyeviZwuUI7vaFqGdtmTTuwEetCOmmqzVKb-GpRxWMjFLv3lSDF-iOVX_UwU_bgbDIdneDnPjzh90Ebm_Vum10L38XAvXro8YMt_Wdf0jELzaKXKaY5xQkrKhrprKBWsJsjnWmu7FIQgG-AoIR6bQLBeryo4w3E2sTM5Vv4Vn9K272wgEpWCmZJ6JH4P1_ncb_Ynu8gUAKVu2LzgFvIdXOzhkjZQW81IuQqDiql44Z4Q-fDTm5JHZU0hRSoCH0T0TkOSgk07itFJI5NxzNNQ1NR9Fni2OMCHBcPt2l-68wTY2oTYuFlOrI1lSp3V0aBbl7V_7RpT5byp3TeNsvNI0ha7Yw4CzicM7M_axPBIA43nHF26hJqJk1Uqte0aYFiFUhVKN48xgknYCqeksfvsqPrLkfrCuJGo6wJ_haQabPHsz9m3g34He2o2KbI6o6PE-7SdI4HwZtvD2J4PplFrIS_FGbzg8IB1R2w6uWdq-Gzmmm_dCkTP9TORuJ2IbmHHVXxOLnldtIGGq8cNWEtjKGWwLjQggyWWuz5psdbXWqCoCeR7ie3lEtrSuOzRFGnvORP9-f9vCsdac_xesidHmZLK-6ttvIvubZy2ViycS9wZ6O1pz1ffxaLaVfi5HbqlXTbWzQOta8JBvlwn_9DaKBwoxER9bT2TAzaTf3ksoxUF9URX9LBFQTARZTG-zPiQMo3dmululmOpUFohlBnPRcEi-g8pRjfEtmnuqapT71u2SVQ8INPSjTww41rxOlqJkgBkQKvRilHMln7vRgFfcVHDFiBluJEcRIA93hsZHBZyqnvOMy3dbxIj_tiM08OH8wsqoBmlNOCtG3zjGUlXZau5jOr-RuwFBxVIiHsU31S7Om4DfR-MgRb6-EV1AhD3Lwf_VEamNsazTrRXMV1uFCACPkPujJaI58P84uqtMEnX7u8Pyy-wLvTw8KZfhB6Z5ow2pRcl7YMs5HzZOZ6OPx47EFabhEDnqAp0tANKSHtMu_rvgueCwb7RTETksMZNB5fCxZbvkq48gM5pXRa107WOPgjPf1QAAUZYPwWjG2Z2rvzYkUMAudoG8LT2sNm09hGJttj8nJiXBtxyJ8nT0YNWLhIvXzP7qtD-gGbwRhEHEcA-EPPpuq4IFUFos0MmxYTM_mmKe2CRA_xx13DiaUznTO46GUKy4nraL9ZSZvA3aEz6QPurLMDZyPR-GNejm8ZpgmJu6dDy8DAgnzKuaOSHaKbaRlIaZ1gZBsrObXweUlE9q6_9met-8RnQdf66arMWBhg9i23sNN3gKF-uxY8DWJOHTQ_NKHzPG9xHivouZCWrYfTd-YxAr056TkZE0TNIooOO1xpKaa73VwZJw_H7ULVv6MQyYshYx2gF91LwBKYRft-GU_bKLOQRnhu2z0Hf6zQAdmkAlFD9-420_EqTUT1bV7mup9Fr7qCI0euXxPTfN2m05o7TysSgdB4qYrSU_VoJFPPpeJd4h6pYbha_KY_gMVaz_5lnwFN8Xss3jrWLC2AyXk78ogNAGOmubeWvATXSn7wCbmcikTgeOwqOklt29IKynCZaTDb1MMFv5KakWY-28m4b8JNoPGQgY2KyRifm3ZXO5Ls0xqMVyMTP9IZoTpaz9bxfIdxGNl4tszJbHY362Hh2OPJ1A0Lj547n3P5MmroVdcAnA2Bv3U1WhW_M7PI3Zk6s-meBjGU6csW5Z0jdKpfpbch-qVsxCALybMaVnxLx30eNYZaU8tPp-MOw7EtTywbsMgqEPl7uBY8BMHwb_oy3yIQCkaqNVuknFHy90KInsflyysfOKLx8ZKmd_kyU8Cwv1XRy04_3jIdc_m9FKL0XnHz-ooN2tohBC7fT-axrPsqB041Ot2V_Z1LCPi_E3naKbM-957tqPD4g9Ue3wM67ESPAImRK3jQPaQ76UabRz0QmEX-eLn_Q0NtYzYrDttldN9oNmQ50muSDCtrcoQJcp20f4YtczaWZ8gG_L_NAm-mIENcBIWX0-vuBjeY--G0daZMJWMjBgohTCM-YFgrrQfZPGSae0zDvan6tOLaN2VqlofKSyuqI1cCvkBWLuNMRDS4_atwpnmnW19WQ1TdmnFLd8TOWDC8HB2-3w8Y6qQ3K2zhFBpwuLNy8C5GNwdryTqA2EHnfJ9KvxjMun0AoBBvbu-AmIrPbIlc85tRKstyTEGGtAWxc-7rlThTBvB9N96gYgUmfT_HMwfbiaY0DCzq4bUxZj9yOdLe_zRQq6oNTm0C7PFbI6o4_BXpmcv8FEQrYVNxXxSLvIoB-kjw30e5CTNDlsOpimNu8tpyEkzhdbMdtjT881rHKJASawJH2KerPkwEnxaGAJEnduVu_ncBD6uazrmX7zPXF5HpmQzi-mpiQm0jyGVz-tN5X0FUJBOvX6__qgYnFndxRfnqqtx-2nSJp5tnw4lubRp-N0mnuAFtL4KPhNiDBj2n7yAj6KmMoA9HBP2Q4tHDbhA_gWID80mGNk-ekQKodxMTqdHSzTwUV9LtkFwCVZf3q4IGtLt4VbEIhXBBNFrENJPmz7DcmObJgvqqewMv2QextfVvftMDXcI8xQ3iS9PsNntl76_Y-REnQKzkBS9tissOH5HihO7UH0RiMLJ3bF5jpQWfu6XDcIpKO4J09upE3RC2jC_LuHZGsDcoZYzfLv12JdwwvDLSiteC0AJTHhKG-RTLp5WL0TSAhKotY8L9A1JIhYIpI4Uck7zHFpUj8LAlXoD3iWMtcwG74gbVvdhXzHGlRTZgRymSkYj6gF7rBD2zYmspEpMlaas-bFA2fEHN1NBJwcoIgBnvIs0RaihBGIb5Wt14m2khBS_VDCN0LD2bUpzVVEBLa1V0j5QRdfeYBvpsnRtt-3vFrgsBIiFMTgagApq2Bliyhq4tF948ltWqlV42nqmMavHOMp3b0fab_nTW3YJSWEtyUYKwwWhldJns17W-BuWtaDRi32mAPc_ZzLmTFbSr1A7lWccj1cCsdrKrAeR7AakrofxjPpgLTHMNoWa4tOLF1b3A-nV2rXuKdl_-Gai5N8JcCH0Y-fiaN6usShxGndRMRWQQojQ7H-A103PylWohls4Czf5mM3p_nqEGI1dRIMwzX-kiC1TBNH6htZ7kofGrHLW2RyoA1wV2bMpuqTkCi_yGQpfa4Rc_jKBXjuNoANMgEaED6h_5_oaQrUoYsTivIc0820g6UhVMmKNwf1gFC0ySsqDmK9JF3lvZptbt2mOid7vGDa_FdN60K4oAuC2nAJM65gTG76xYONRTh6RfIncd_0iC0Xe30tTNYCFqoyTYek0V6SAsDVOgCevLqAaQGB12r6Ds6k9jXqqQk-eXAmWgJzUyMuOUOQEu92HevufDlPnIkZFQeSyErrcsbx5sA4HIlWibUi5w5iLixSO2gmA-MlzrXcFR2HTTx6Xdj0EXpInsCFLgXYpeFkpP7jWln_Opm-gkxbrqAvaFWhhjFEGkZxIN_03jlv_GtCTG_DmJFYpVRPCCN--yXXbqOGsb-xZ0E5murY-3nCsBved7kYL2--LBd_sekPVrFGMIrlteAtgVInBz1HAQ2v_VCioaqZM0f9Kfqikb0QWrdCjj2zuBAdl7kTUa3M6XPlHsY4hLqc3GzHihZasVKCQFu7d5V6OZyhkPN9E6rENdnB46mnxxHsfgfkxzBaDKKor1f_dDoZ1eT-Qgoq4-6fwSnw96DEQNTVa7n4rQXrF0NxNU2-s6O74LmydrLe80NLoBVzL2Hu54BlHTmCCg4jkAAAAAAAAAAAAAAAAAAAAAAAABg0WGh0l"
+          "sig": "U3fYFdxG9udEwU_2Rt5l20SyifuW03xv6k2-p7YTJxex8YpTnbmlXZymUjdBpc6OAgmaMwSQRHilAUVHCpMTLUl55sB91-64Ivxt0cE2fliUFtXzAdp9Yn59Lufra22ozb7MRrT-lT7tuMvjA2fm_IwarLbMz3ExYBCV3-jw5sEzaNlJ5c2XX1bWPM1Ni7JqDisZAbFf24lCIp5tbQcZdWn1rdW3PtI9-F3UjzuWzon4j5q6lrTGvhXcgxPwhS4y08QNLQxewPd0VU7N6K9WmMSydi-76p8yqpSwPvOGFE3WE3CoDs9eYdGydEnprj9wtpxhLpGlBfM8aUFgPKl0rvgv9XELmD7cZi1S-bNSc1r4F4_JLhpO9RSpAK3BlLDLnh2j2yf06zlbWrIy6LeeN0rITcdt-4Q6X-oFg-trGMBexxTJzrm7pAKWwtQmRGdhcu0R9npB497opOEhLeeCbqiMiSG9mne-GJUumVJVzflW6QNLd8Rb6eYCAzi2sPQl8zjJ-SLbML62sp6sooyv-B0ARGv84wRMI0FcgY7SYk_8bkHhl7fph7NXTMHUtCZGPxSPadEpzE4tXkOgsjU30su3BYqWTj8lT_CFmKFrasEvJ-WJKQ0J_YTjqMKqDqihOYz7B1_EX_kpbuCy6GOAVwGHpTXTnv8imxL3GKvAn_ZREwPCBYVDK9gte74TYWT8SS5m5fZ5lPl277GKGq62cX08G_XDQPFqtfrrUM-fVsCYg-xPyPKPpk2Qki_jndAU9QpV3QAQY5pHP7D39qlfQhV7nZx-5TNEblNpGj_6_pKg2YE4WOQSdOIxRfHtYCJZDSloq_NmztGuTupEYzwmFDyj9lAnrlMdUJvK4ZytDDrNun9ZoYjNYAnzs-ogrWkja_GKlHBm35AI6iEJ9nO2UiZLuVstfcRJAc1O55e4lPhKN8--2yPgdE9Sn-ertwAbVyIj1-7yLvz3xye9U_J5wc-5dPCkgTeeu2i7t_UBeogi6vDNdh8HfaUFg791SkQsJAsn96uO7kAYkwn4aNlpVwEJ2NUkmhjoV6crb9Qcl1aeTp3xZRvizB8imSTf59QJ68kjYwDf4Uu4hJBWJZ-6aulp6qWZBGQCzdSRh1Co-q8VMgHANh9eQ_kAAlCpVw_HBBq-eL4xZWBQHUguDzMuJQowS728aExeVlyPe2ns11jRvZldUE3Ja76YRZAYo-gvZZvXT8EEFFyFBiLDYHCrFXaEFbIrllsfbZW4fxmQC-CeTulERrp0jV0pBh4vlbLddZ9ALdrDaHSN__phONkyZ3mElMxvfyKVSFVqW4AS7Vcpc3VkwG6uWT6r0ELVZCgbsZ9nT7R1_eSdc4NQTB9Tkv1VkkuqGz5gyK71ncieoqgG2GjIzSsumaNI6zOBTwOHgKoZNah6Dec5LKyiPiPtnLaFS7c4tx_qx0EdV_CSotcsdSK-9SdzHts7MHQOpqa5NRvvq2At7augzo4r4VC7DWP11xfubrKiTYrdm7PB4o8rCChPijoOczAn1PR38iLENssEsVsMN7-A8LIsa0rNgT6BhRcg09i556QfZpgdiA2Jc4lREmECsYvDvCU2iKdZAQaEPmT7FNY83vTYfv3P6-C_liYkkmQszNdtRoGiH-SMIX7VvDvFgu8D19UjRUiIcEfR5r9OWtoL_hSjR7UlCPolBT0dojcHBmdUrZytteRstnVXvSPOEf4kabMzFLXVF2zZw6YLxXf2--3JmdPLNQXlraYhZ5KZPJluTKiHyTMCGrdLlVhbmcUmFyruTKsEMSi0J3Zu49YKOnPbvQhbBT6REIMERM0PqgZFdJpzgffd5wS2DdqgmOA1LX3NiNCRvzD1Vd0bLKPf6QKgOHkbeEy8FBx4VmReXhnkTpjhg7d0hvfkvoefHTpluX9R4o1jwvFDUIzLPE7kRG0bDft5eTSKVE0zHkPlVmlRlF0oBt9VmY0HClISW_dJFrqigLiSkIZOJ0H23qrkeOIkGYlDVq5T_IHPWqkF5dNzWlfLb7mCI2aLdFeHBBSmzZn49FeoLH3Y0FCzemBb46xttl2fuAYPMo5Oiq_pIYb64IhKliLDKw3BH5IO18i3FpXmBp8y7V1c-hDOWIUZWyCKA0TQlWO1ffhGxGzaj9Ples6B5YMJxYHY4Avlmy0KAzzb6sLrEAovU22EkUZbdOhV2xeVo8ZDvFyCrFNiQtEuzI5Xxvnd4wBwMosym_STVOqglYgvM5mSOL5rWmYA6NtLa-T9HvMYbvry68Eld_ptEVTryL9QKo8eG8xlCtALEKWLccsnzczPrZHex_DAcb2wPXGa-YbMNIk_OFouaslUiReKVASZ0YHKI9x06MHme8Sv78urrqbCDUDxvjztZfNPG8f6NWfnNyaJllug_ZzojGK_N-4e_hPmIS6ucX95VLYrXJx_yXfHVbfyxi9LfW6Bwhej5vvCLmoUhQFSLbVgSz5yULVUFBc6DXfCIaSMumHC2NwzmK0LYh-d4HZE0vONXMALTcJtK5wdhlwEEkYxYbnt0oRhj1THxwxrJjPyuWSA41dLIE3o4R1fvtic4tqbwHsRnieFfctfUaT2yopW3yuFDeEX3k9N1m2eYUErBd0MA0DNjO8n-8v5TpjZ-FNCcWwzgtFgqZoOLijLqYziJ7zHYbm1jVSXE4b5rYyQhVa2HHX6Z465K6QysvB2g8546QtPn6RexDgcgPNRiwuircZGBpGDp3EwlXJf54NOruG0U1h6vMxZLlbb4BJd6GyB8gLHO6kL4GyfwPP4cJ-aEYhWGQ_pZ9ph-BwA_F-0M1g5AfohbTQUi1BtWkaB5hZp3retAkHqf9ycqFztEx_s6MJdVpSplAZprVus7VdriOZtpSgUxVlyRHlGhL5d3wNB9FAg0fSvOn4dPt56CmXC82ny9LdR-sl9HOkw4OxkZQNy4GZPQL0dMF2cnlARVIskgGT4JDJMBj0CMu0rtWNvL4GFR2L8h6Mw4J-UujpgsBlMm4w6wiSp55eMJKspMk0yOH5t4AoUgY8fPxc6LBmkqHl2BUyyvXhzOKx9bVH_M5eh-cYzFFimR8edxOfcu2unLIbym0EL9AnSmKYTH_zgiPeHgxGDx8F1Rt_0V-DnTvM4OknPsmTooZQuhQ-YGJzf4bTP9_GvhnEWmHGlJXt-LtP0ARzvorhwOAhYFMsOU6713-HpFjWULwAUqF0lWddEDtynfKNGdOcyAZIE6_U6FJW_awGCnADXHhvsdTtnqayAflNjmN4_p0Y_XhsV9VmFu3Z7JtVWwob4cKbDkPul5z9srOHSZ5CDK0JGBb14nFTAvLQD6NXjgFbiODc3rG8JOXN9wObTOjvH5B2Kw8aLCMCxdZn3WvSrTKa8TGcKr0CxYRlFYE7dhJ84g4Y1Zv594LXNghlTslfFEEyLkoq-fBdFXvbLyngbL1KC7znLV8Ib_-C1nST4uSzo38NU0dsfzNPFkb0kt_N_lDjg9I4HZmuxQsDJZbb6zSJAk2bkTRgt6-D96p0FSgkaJnSGIikgw4oajKjY0TccCoXv4xbZv8KPLTEvVkWuJS4BtRK0tItgW5RQqdK-E-a6SzTjjqwSqUv-_482b4i0svrwKwwesHDTaE3g6ChAOSLwRFDCicj-MUGKkjqNURryGRDiMkWcG8b4bMeapX3NHe4LLFubXje5WLj3-tDGJNvskZ7zikWBi91064xub9GaLFmn9EWfmhwz6T_uTGY0usHFTqV6DyaAE8oJsVmVeUg64Ftg5AD8g9wlulCxAJRJ-X9c29JtZk1hGohrH4en4USdHPSbODwfsWntdlg9XbO5a-jE0EmvV_h667M9dblwhTX1-x8ThlGQF0xvWezRsSDsG0TA9OYaniEt95O2CoVNlT278-BodR5_xKcIOmyZxo5CKEiVb3ey02b3MJmfb-gdYHZyqcWgecWfZBwazVMYALEQozqYzwA1M6gewtQHs-3qMGwookk2ztyg9l9U9STsU-Af7kPsh71NInfW901cmG_-n-JPkkoWvkTlNQXtoTgYX56tvZ55nla9KhlMJ4VXiRZRdjh5D1Bqdlop1iBG9ZMmRHJ26tDTU2-1wBsERxeILv5CQ3YHhjxhjKjCsO-jL9YSgSqT3YXNSO7b-oFV5LxMmMRvnvGehcC_6e4sL3F5vKO3NeaudShZnuny7bx-oHRBU61aaoeuno6s0GUvmDK7V5AeuXxhLH6DG_2Q1Ox1Fv0cuCB4jfnjK4TVDlt0tj3E__rIf3grIsuZXCz_ZR6r4y6i1pfHuC2hYfQka7MJyRkCYzOlQZUcGg6fuO2kxQRxG_xF59MaV3-VrdUAC1dx12xtgB0ligAMDRqQqdfoBhAaG1NZYWJnb5-k4gAAAAAAAAAAAAAAAAAAAAAABgsOERkm"
         }
       },
       {
         "commit_id": "0e8b3c1d-2f4a-4b5c-9d6e-7f8091a2b3c4",
         "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
         "system_id": "a1b2b3",
-        "proof_hash": "cf18919a1475746c65bbbb921781553c29bc88261930f44b575c8f0c6472b12b",
+        "proof_hash": "382703ab33b2e6857b7a5f96b25a2e0cdea074dd6116792f2ca3507e0c4a8a3f",
         "cataloged_at": "2026-12-07T10:30:01Z",
-        "message": "0e8b3c1d-2f4a-4b5c-9d6e-7f8091a2b3c4|1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a|a1b2b3|cf18919a1475746c65bbbb921781553c29bc88261930f44b575c8f0c6472b12b|2026-12-07T10:30:01Z",
+        "message": "0e8b3c1d-2f4a-4b5c-9d6e-7f8091a2b3c4|1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a|a1b2b3|382703ab33b2e6857b7a5f96b25a2e0cdea074dd6116792f2ca3507e0c4a8a3f|2026-12-07T10:30:01Z",
         "signature": {
           "alg": "ML-DSA-65",
           "kid": "exchange-2026-12",
-          "sig": "WzcCxE5sCyvFLhaOE0emjHm5VbvExTnxKJWmXPhAGQjXPNgeJ3y6Sp6IOvoZxNm3zKSN-A0MYAMy6dEma_G5KQU-NX6yr9pxhxD8kJs6wmvEHMIujhS7NgkkG2mGf_dqBYbozFbeH2tJW345gzwPqll2j7eHpKbO3SuC9lXmoic77BTcX_o8aK3_J_Tl-40VNTrfZ9-2c4LcOIJKhddGrHg8-R5RSqGO4Hkt7Foo9ZyGAFIPH_BPLw3KARqRQWdjeRDuHOYuIMNpyZqjmrlIMzrCF_Sqc12DXf0oDO24A4cH7cQmjnpiINjAlBWJ_omM1Z2NV7l6VxNYylWFumloh2MWaXHx9q2DJRQtMSWtTGuDcYPi6GrR02fcLKIHtoRXkPDkEdnaJ1YSUfgcP2ddBodTOdmrBXrqy6Z0NDo1siD373Qh7x0U-oY8B60xdKyWNAEQnLYYe1igN3lsN1vBZAZsjQY_81KicoU3oVu_4NoRds96yrfu0xX1N5GELsTycOQUmipJk0S3Hsfzfhu9t8os0buikBjuROs_VPEsXY-CUOEAktiyY3IAlESvRsRDv3wl4pI-EOkKCXNSe_loqktYWYComYekgeictl6vUiom9t-M_s4zUyPC3V9j1liGv0CGzGyG0QomHETNKvz4SRF1bLvgKZQ2QhEPTDMwI6wWXFWC8wItHRzuadNTbtHOACG6te_U46naKnFcKBu7BWTPfbMhkfe-2ZQgGMRDr-HWNJf4i6gP8ZgS7Gjc_dBtiuUOv84a35xU_bNMOr3h6qKoYTJbg05Brfta2CR0ACVVoZcVw1x8CG7zTSfzQ_4XNlrQilwJoJ5U3kMfU4yaFHuhYEWD6A-yzHAcFA1uCBklECSTeWh4OIotWuTFYi1uxHp5g2tpEUrUJWFhooJ4LVXqkLrjIBpZeq8U8qcErbMf7T_DsG0bYoTJzPBZ-RwfMnNo46LzD58djudMfMUb16etuVBvD5bzwEQkxjPrsBtBylLPVT6snUSHpzp1zI2RbaUWpn0uoh-EO1o0U_kJXubgzrm2moudAJwibbMNpBOJ3SfpfwWqQDnE_xAmWUp0H7W7AbZqLP9N9tmXnYy91WjtiC2g2xTW3SaaVI69tJYsvvAVLwmRlV7G0FHMfl1B90pFMzK_UFz4gNjSJcWZfbQK4UP5lPNOKYb2wG2tBfRnNQqV6eLIdeY_nJf7eNsYsrrbDXt5R021SY8gx5Q-oIB_C6xf4FsueSfgdpuHIacl4b_bPj-G0qlvYSn5KTKVWWkmqUVFG2tEqNDVOh3H4GaH_PZM8hVfzYid7zZnv28QSwCZAUtIrPIMDUNPPWC2zXs7iZlDmmw_96-JVSRvoIet9w96s_cooeJgrHyppmrZpT_CZUAszytLs9upB-jqnXSPC3XSZTpDQ45WL-VSf2Zjp-o3E03nkrigHPPx8AtA15pYaRY7sGHAkPrvimqOi-9Qc7s9K53zAyhzQv4JHVx9SFyWjOI7_B7TMDfakMcclL0cNChQ_-1vILXLMs3BDI7v-MGPoWqy-lCbOFemHJ1Ouq9EI-wEKzjMmO7xV2UKElZkHNgL9vOgrGFd8JkF2nHv6hA8rq6Uqnh-s5ZbjKBA3r0-6gewnMRezJeJHbN6ykQzlhF9SCIxb8Cdlcy7U8poFLoLClZfKK8btMmvYXSD8QiNt8UQB5XjxcsKPJvT8eahzxIcUDOtKqXxmNPB6tYldJSy5PIvzEEd0j04yxIjqg33wsZVRZBKxu-Pa5K2gCTNItQpUcAOqAm6E1KuDZtXtGQIV6QPfGbRbgP67Ynx7cFrnQDGY6cQTP-MaczrdAvdVAPeVQyu2OlXgMfTHQBLs5DTRxzeuvj8asNOn-HvBHBLa_xPS-VtankMQvMSt9KsagZ7dIJgmZ1Xhx4ToY6gfn04l1yE80GRDuJ_Q9qJaaymn7FvWY52l57GIO7N98gI1O3GuNgalQS_0C4IprzEdpp_RhDZAYjuDWQQr2L6ci4K-XW5WqaOhcMEZAEMacKSpGMzW5Ur5dQmg3RiPxgiTJXqLBmSxh-ue0c6g0uoAVJ-B2iE2BTJKZlqp--Ujxj2OdB0BQ3A3tFlAFbiD0PgDW__3h2409XuIgqqBNz_zeHZb3r8L-u9Z8_x__QmTOdFMM4SQCfIiyg8JmbJY_y3N6Lrr8aRJe9TwpA_jRcBeICwMPFmMkV7IgEZh7uYUBIJp9G5QAVe-ZQG81kW0K4gQxSpAmfw5MtCDAispYjoks4pBxk22Tcqk4IWJN3fF0eVVyvqT0k5SMblEkZK6hLmRJIHte9_z3G1gBX9m-yQ7txfO8Rckf2DTU4j2Y2giDc1nsf9m9m2mYJRAkYFaG8AkmgJvtHJ7MPHkoxs8Rwhm6WcVu5JsI7eGYx_C1-5yVqUVF64lNJ8p5hoTfrKXIzbyDDFd-i0QhNNAd60IEp0-GMXW7-YjyKJjG2EtBV9gRuCyllnfcLa81rGEjojw9S6gjDi3_3XE_NNmJRTO0Ce0GGm3w6_KiS-26MxPlrAtJQVah_v5Wkr-GN6qQXIO5jrvSHAhh3vrMMDF5DYVRJKZloVHRCzTGje-Kd9IFTK_WdNmiL42htFerxhLV2f70ZcD3T7_zO1ujqT79ZF6qiq-eCZJDt_FFE6-ygq4qHYediwFYHdToUFKQnZ6Ljuy_-qBOF46jqJUNHWx41hZ3ZbLXsMy0N2duYW4wnDafylNfVqE9JsF4HkeBkzDzSKn0Q3fJTYxxQIxTVCnQ_i4GzKCrD0qMsHtzpUraBBcX6p-EpnmGVqA25rAx0HGx-FkJbEiKrAjJK1wphhwNlTHDLEroxgvZrJ1yp5EVldiqlSxPFQmkLAWm8g3CCtN0GMVeGETtfy-PGthsPt2q7i4llsm5V5DVmll0tQu9DYyrvgdSmWLxE64u2kuK7i_dR1KsQdnRsFPJhkFZCGcBVTQ4VLMhtvmokFx7VS3B6Tkpti05BLnsqUmKfH5d-U47TsCvZpUOP24UF4LuNFaTpvwRTSvb1-h7M5A2a7PkmLMa9EtUTXlcmVA0nLh6wq7rW9vPy0N2tJ0vA8bv1RYbDw4tCVNPyACAiDQxVHAS3YnYj9Vj4jD3HOHYG8G5kFbsvbzslpmY0_5743RhdxjsK_FmdwuBiX9l4gMpy_e6gvTe7d1e2cvdE99tyxN0YY194_Q7IHN9OQIQYpXn-UwtLL7R_A2jGETPqD5O0F6dxerTStg1feYLoakNNoGReKZixnPbB-RNUBuUdUDie3IT4Z_2R8I_7F0ih5exPgF3fjcun3oPHHZ8Q8Qa0-kqchn91NfThaOSZS4uqKJ8gpiZj_zr8JSWk6B3QDmV6wGdoE2YAEuS3HYKKzKdx4qmD-U2UbegH5ANh4KtAXYHmzuqeOZ30rC_tUa_DzJ1c_87AJDgRPWFS7LMxuMYTh6iJ-OTc049l3dQEmllpvfPzdFT5XCYOrS1DeO89SneLtyY9euOCPHci_QE-Y69ZRASs5wPglkDy7C-p0TB99RWHNVSOC9miNUMKtnjtWlVlvZFagMLib2dR073nRWv_3SMc3Rn_dVnPvAaVmq7RiLdt8Tb6XEZCjthgXUn2PBB7sVVKhJQd2D0dcKzSXM8QmkZELZ9K7AH0E8E6d-jFujSS6iaieBJjnokf4iOeBoGL59czsjd_HkBHBfQV6_DiCIAtMXzh29pirCnm0GISGgyHxGhrKLA9tWxUs0WX-uWEOKOee-inQq328VNE-_PhCVcxOKWu8W3JMa41OHwFO7wXHrm9yfUbifjta8Z6-355fqWgo6AppTkX5fqvj3fbIfXcbr0rAStBwpPu7jffpBzDECrwC8hYr9g30_AMSYdKfEX0hbFTfEscI95h3BWyPsyL653-rZX4qZB_jJuvjdHLeOkSpJUGphcm9K_dl4VfTJezcwtCgWIdNjYyc5vcpQ5uZkF_50-U9vTUhw4rUda5nZN-xjNCzRrRBBfM4CFtTxS1RgPvlVasPbMSbiNRnEzpPCGxaEGvdw-6H4K9SU5gnUXrZklpH9D3Eat41jHf6sCg-Oa5sNDZ361v7hg8twV1MkOgOvBNLw8FptzX3g6Xf4dYFVzswAYqq_k5Xtw8py3T3kkRumm2Wal6QlQNZsE8hIgfxYZL08KMJIzmmaJsxrG9A18kNGXb091pSVScDucYqFTV-fAH_dl0wDq6Stq2gKgzFnbGWj0_R-dMtitko0kFQkM_uZqS_NwB6hYypINDMdoCmCLqty9BbaCuxaWpOqp9CL8y7JcHsuhnnBo8VUneRk6dz6pEdglAGuKgBzii7MOkPOq8wU1x8mqXc-v8PKVBTZWiChZL8Z4GLp6_XjaGi5-7vMDREdbnDAAAAAAAAAAAAAAAAAAAAAwwWHCIo"
+          "sig": "0K6P3b4NDQE_vinHueihXg6dpv_Asmwt8oINv-04JGDuO6wnPfoJ8qEy9_VmtfPWlK7wcjorQWNoVrTVfoPsVHtXFiT88joLm-W8p6u8NA8NTSageuGPZWFm-W0X8gtD7dFiVj1q2vVPJRj14JVtzxLWDahJHZo48WaZ_2_QwXK6ev1lnSqsGuToe53zVZvHdNp7vYlWPx9JnH27PLyl7cT2fkWNh8YeszudS__OpEFhPXMjJRjBnYU2-57TrCCcffWG2u5DSoFTaw9sMbTF04GuE5zAbiwEhCuHRax8qZQXd1bc9HDucRIyumEs6N2-ouh1gFygbWrNGmmZEQgYrQxmlnZDLrNWnrr9ZRWxpn-NNC46QRs3UsfNlLv0o3m6HVOLrJOBZNmliJWsNLnlTamMattLhj3c1hudtu51kVDP21ZlvE5ecX9G-_oAVHcWB5IXl81zrL5rcaRu6aZ6_vLMRUwGPCg3PNOLcfGgLCeDvfgB3g9nZiKfrme-M3Bx0Q4RDQQJrVo8o69yEfXi2YBC1SQ33Ccqf7aO7w4d4GT1H_UZjxosyRdDhuIOtyeQV_JsLbw3pRcXXw3F3M5gKvwjyh-rF_fwLgOPhCJjQPrIw8LwiWpZyHeu5yBsBSgo5lsYzezgSj6lSMraCVZafiNgykRXN3Th9yp8hwj0IbhPQARoj-nhl3mKZlUvvoT6nhs-nOiBt1j7AiiVQgLDB7dF500EFekXsePabvIi2ineZMlIrUipwrETe7X6x6OIw_BHIHRgPuOT6Ann1JVJ_FkEArg9JnEqS4ijo_VHSZ0255EZKCtn5LBKEa25Voc90S7FJ-5BzNCzM9o9GcL9kRxNraS5Y9LMZXj-d4qD0bLgNzu2ZEehuFjYk7Fh65RjKC4E80O_bIYVvJuVPenW66tHq2Ue_Z6k6Qm5VdcGBGOaB5HZnnc8sMgemeKLeaeyhZWEbWYbHib6Ail8iJ7SnY2uPemXgDnntXhc3VukuUbC7Q5jlN6MzmE5E64nfwKxE1sCOXj6bC7ofuHdpM-Q-G9wJhCYjR6rBn-Qi_Vq8PFkjqN8TjmHFI1DX7dCCrNlymYB7-oagCQIF1li4yXE_GBDyEGPnAM3B1Z_YbSJyKnrG0dpQ_pUpYYMiZ0ostr5iM7RfPKufFQKwazlbp3vppD1zzDPEbA8Iq-GBhleHCzshBp0FGrIo38z2O6zhGa0SjZZgx5xSJ4R67MgSI7yDVH4AMO8rUX80uNwqW2nBw15RbUhFJ7yVs_pE4Ka_StQFJBQKUqpXrvLQGcmbTLTpLop5OYyXJtfaX2ujneWwgw82-oi3lQ_s4E035GrrmQz8dEN-I7UFUOTKB8UQojbRwc0n9xBpHtycMqU9FwgXFCcvkPqGsw2q9AcWheIOZpaW7tsI8B1ySjtLXIvolSi9fZ9KcvUsR3bQoh1SO75sW6qw7geXCQfLg8ORlHXWKf14_D2no_aCXr4q8cTxLYKOGVkWMeVmngs1rguBNQljyPaaNzWtU8NW59oftjf23If0xtczOuTxb3UUm2v-il0DDgwg8sUPHHdegQtRSFK_BNCGHVoC3Cz8lS1coHzwcC5a1pb4q6QBHUCLAZbM2flVGcBkPn3AjNI3TsPQUaRxz_MCA2c-bKQQgNMYQOJJNyuS-fKsOqEbzQSIA2Q_9Q3HqBKSvOQ_k1wVwRbwXnPEMpvooR3iv87U0YMMKl8t-dOLzrCSVkIgqmUciM53insKrYi7xOK0ecR0lN0p-6F79SRgNynRcyonX8bZmnEZBVwlfeJE3BxbvB2-S-wTzPbphDgfe1M3MTGcuIDyZ-1khkm-kzHsjue5sBg0aBs-4u8rhOC00tVYOiTDpsySbAeRld-ePLkxYzNwUejRsB7vootyNxBUdgLXPpOUnSeRoZZc0tsk0nbGL5IddRqFqBGEIb3Fxo6qTQxFEjLypuhNexz_0d8otoPn-gBNgXub_Ix9Lwg3acM9A4zRzDk93KQBVeQxPai3EQnlCW7WV03md6JLzxONUrelDIN5Vc09bEtyPW5F_tZwbwihKfnOfxW-G1FISVkXjRFVJyFqYCBTbaMRpG-zZmy7isykmLgJMseV3p6qW5qsQH1zTBnNLu4cAgwaMCNrD8cy3ytoUOim0FrLT8IblQx4hlPvlPS2vSVZdH05B8roj9Gf7O2smOq5u8lfebsR0Jjpy3G3lpYLv8iADt9GiiAGesYzNb9ycN1pu0X3ObMQM4BCUFKsV4-XrVy0WZoIJa3JoKHJxT6fDZyDQXh0ag_94dwJ0U3ktVWPVqW09QeytB3Kcc2Pw8RPhqvndIvecGTCR-LFLseB-VLq7phVc09LCQIQv4pspjtNHxB-o3-Yxnv-qXUzIhjtqzShdir7jqXcN_xkZxM-nrGmP1Kqb36V2s_HAPeli1Nja8WFtfXAWS5eUkC-b0NxGlAjNl-3JLbfw3VkLm1YQRwlvzjjPzTgFOb1IlL-vzsHzA34UodH1GsKCkMGIjd2IcoSIDLjQ-GksheAz3EDYHBjXDWYzk9eFekvEBRkm_zF8WEynFGt_bHRKKaK9-NyaPu4p_aiQIZ1hN3WUdiXggdrJmQUrjx3kx_BLxnLZPmpUztXk6L99HWvuHp7fyxG6gbn6nOlGNvzVFNXtJCjKRfQpUmU2K0dYBWzfaRFRujecTFeJ-vmCptwhFYCxKnL04gMDQPWgaU8uItKI18_zDyste_y5XUwNZ8XhdOJdfcTtLEcuitD_BTuKmAjfJIiBpIlwwFSjcPynBg4Qlq03AqE9DMOoaTDenuEy8FZl4xyOiJ7UEO5C5pHU2NpAF71zM2JSy4GX9aDjmhR2y-Q1xAsXq2K1oQ6JNWzTOt7np5e0fQ8PCYe-qiKLp4EO28qpbQvET2sneePiuMhRskNqN0tyqT2Mtb7v9kKOQ7masu8vJHmg-bU9wXm1HyoRc5fLjbYv7aeHmmWOM2mOkhuvqs98jOsZWLzIgmTrCWZAf5ASu1WjzcU5gpWnWVaQcym6z_D0FuvDmrLdvWNU_qayZqC0iemI4fIZIS3VyhK2eTYj-z4pePLfnWQJ5q-XjUdlaRpw3Ezag2htQ2jtmyIbIPkmAQ1DYXNnFZA_TLeGN54b1O76u7KY20fex4KLWdIlkmHnozvMmHEd5m1UiJ4DI4MmSJHY6AaUKIEXsrO3am3ngWZmdLCqJOxoZ9mxm7pOtM_zhXUkJbv4ANUfEpa7eNAMu2BYBE8e1Utd15lnj8JYS39B_DKM_OLjZPxof05jboWpNT2oSJO2ocBeabX0_h_fhSx8nrnHZ9IHRRZfh3p1et9EjB-5flj9xMBc0A1svJvu2PjTcaJtN8hsHAVVQFVReJ60kPzS7-Lbgj2JnNl5oVXlWPYlqwnqTCylxewuSEjH8i1LjmNEBBwVTzyyPv0w-RirRL3_cVtV-KqryPsl_tvxVdbgKh-q9QAvMitOzpsN4WXaqCnBeuO6VM986eIfdWoPn3owzcDjpjBdeTTeJFaZCpQN21cPpgtnUEpYYNkIizGrEmwAEIEa2i4exnCAUWCr11Ctxww4p7ZwucUV7znx8VQztEDVbKgWcnEZRRG-1mT343F1JDvyFbdbkgdAU-BiG0mV501_8nR6HFpLaLXTIj7JS3FXtnMGSgs81RfbaM90mB6A7gqDGRx1OOqLMo9vqjTN2ryJi3su9-MO7lSgQfwTiG1uxO-Twem8ABFS_Y9R13rKtLKQT-AZyBreZHntWXi7emlXf317_TN3rrfhBAWlC5IPU1NrSxCjBH0QoDVGUx7AUbt6jKNRBkrpNkbl2mv0XuGuOgmZtOy-OTe87HVWhPduCv0I8sDNsN_DhBSr5hpH2mHY7MthYpih4fbL9wzbqo6fFQs6eIepTygobGSQ0IyfRO_Mkmx08nO1qUkN2-l-eFfBITtMMiO9_KhYjTB4b-934a52AX44j4h_osZF2rvVadiks325iil0wJl4CmE5h2jZCZWkZm2X5I64bBc-wLy2v2oEFH8UTYsL3zsestY5puT3nrCdq_5a0EoW-GuLNGV_nIkNaPx4DYw_ISsEk43s8X_F4S9wWSF6rZs0D9F6ssx5iBhGBY8MsPxC1HVnhATaIn4G2YxkflKt2u1JVsAz3Q7JKrhSc596DkvP-pdlWjXh3aHYcV9aU67EjmST59mXuH-UTd8r3bGSNa3gq_-QUJhoP8ZtCaLCyu4t3cG51ZUG_8rCC5myK2ZVN-vw-cSWnGIQpi_kZydYSJFW_By8TIC6r90cHQ0b_dZcGCwcqWT7Zfl5qrRpRX_maZ1xA7HqBP8XAHEqO5xp_tEUtRWGaDy_E3WniD9vwRO2Btf8vO3_oVm7e6v90AAAAAAAAAAAAAAAAAAAAAAAAABQcPFR4k"
         }
       },
       {
         "commit_id": "7a6b5c4d-3e2f-4a1b-8c9d-0e1f2a3b4c5d",
         "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
         "system_id": "a1b2b3",
-        "proof_hash": "cf18919a1475746c65bbbb921781553c29bc88261930f44b575c8f0c6472b12b",
+        "proof_hash": "382703ab33b2e6857b7a5f96b25a2e0cdea074dd6116792f2ca3507e0c4a8a3f",
         "cataloged_at": "2026-12-07T10:30:02.123456Z",
-        "message": "7a6b5c4d-3e2f-4a1b-8c9d-0e1f2a3b4c5d|1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a|a1b2b3|cf18919a1475746c65bbbb921781553c29bc88261930f44b575c8f0c6472b12b|2026-12-07T10:30:02.123456Z",
+        "message": "7a6b5c4d-3e2f-4a1b-8c9d-0e1f2a3b4c5d|1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a|a1b2b3|382703ab33b2e6857b7a5f96b25a2e0cdea074dd6116792f2ca3507e0c4a8a3f|2026-12-07T10:30:02.123456Z",
         "signature": {
           "alg": "ML-DSA-65",
           "kid": "exchange-2026-12",
-          "sig": "fBgXmxKmOnI1QbTAN7ajUq6_qplwdblEWorinSQstfzwl2X3fyvJ03HQJKWtQV42dRWoTrlbAQivRnugxmydmsreBWjUWF2ZfsHwLHBjBQYoT4VTmHiC7fcQhM-Q7LnO_GN7_xSnEhtj2BOsuM663fWMig6EEf363Iakq91KWTjq5klfSG-H-INh-aVksNQoQRau1VD9xyWOlVLigOynOFL8fqe_ITLH92w4pqtzCqn6WmgGTDtYCt9VGZT808hC4P_UZRu5lO6Oh9bXLqEXzasWKExP49Lt-pnmGNgQs_TQYj_8E3t8zImlVIRoSvksT3O5vXRwH_FSuTTp5xXJddqqomjO83q1wJXzPZ5u018Iv3e2esmqG2G8MEdF644UDPpUl404a_mJroGp6laFQDwi7CccF7in7XqsnLqtbCJ7zzEave7o4E6xWpw3f0EiGLqXD8G-HDVtK60SaElnzOsvOGratpyrUCIYrOgvmW7a0c6Ztj5wB8IajCOW8UUL0qhQYM2jp5T-prO4dpHdJistCJydFb8sCFA3_-kVVgODhJOhxg7w-uH3TlOk9JPBXmp7SoDUAh2DaKojs1xS8fvDNVektW-Le7USEu_CQ4br4fgLlITovmFeflDgDywzBhf5rJZxDBj-GJY2ESbZ-6vY4AIK1CBwWP78KNeMAD_z7R4AHmH2fGdgei09sjpKjdu_-NXvoT5yKBtg2WDnXHuNkDbrllvvY_URk7QAfRrMA4gqZJPg1D37FoUt1StYBniv3mmEkuQhPZXSyp8rhmJdU68D9jL7472jw40C8MbqO7rR9BT_T0VTVsZppKZ4pkestxKL40UKB0ks45WdgGVuPsdEAqDAyraQ0C778qwoIpJyYus-wr_X8EE7PmLE_EgAzL7ZRXfvd9m9SLpUPVX3zyl9eM-NeItWxsubmV5pLw_O567erFvQYV1D4P5SzIoZ351elUQjb2GT_4lQKbONcEeV6lOCkdEEhk3iQlBfNb0rh2hIkFb6CAlOjW-VI4YkIvFdqct2lFdvj9y0oLNW98j0OAHPqhXfGszNJdH_0pt8dVbm7DCuXIAO_usYAVPEbGImA0b-W_G1unXVGqamUPzosx7wZYjSs8rBj244uKUgjpC2z5Vx2mBCWzwEbziu_2OkYeLCMT60z5GoZP_RALCnW2YWzl254shaQVFx4PxT3NfduAeSJD2JPctcqk8s9fa00qp0ZYM-e5Ayua8vvs3zVwuk0hp07TThfiSUwu2dCXmvGOKvjMFyk8aSe4oBXTICojfDWm7vCQ9wC35VfEM_5Ur7JDW7ZEPNSzlIz7I6z9I9pbUXnOa41IVEhImhj74oGQ4tDM8LZCWj6j_4NYvQbjvfaNxtGvOIY-iWuD-PXPru8XoFZGybCYdx8NVpzX5C7Hhg_XL5hiajlAC5sztVlk8jCv0D6hXfBT17v9MF_UlOs6GK1FYhFotuEZzCRKNx69Wq26I6-DzIdAcZIAryZnjneXZk7ddT9L0glF50BajQTEdfMbmJ_GoHQHqgLUFEc-ywuLS1e270I673tu5YO7DiIPq4t-WbV0PiqLuI_ug-mFbua3UeszuaPLd_yCzldztKwXVbYS61iSwUBlf1l_ExB45uSXgjcYQu5JAxrFCS5fQi3bnFZtU3H-cW5Svl9cvUqjK19_sFLiYuCT3jaP1NJwIXIb24x-BE8NWJoMz25YyJ1Fz1Ss9xO5_nxiqVxyHkJmXjvKplzII11LJd3buYM3eEjKjHtAcAscZl9Xop2FUEL-qF54NpDsQTrlSoHy8p_C75GUOwLYe6cUIl-bBdgJGYqBp-a934sEoXBH2NsDsnZHs9ilc-joEtatFrfHkrtWX7uQtK7_lCZhpUwqksPAPFWpIUXna4SeUDJImSZ293Jj71cNJyEcGgfEM529Y8kg8xXcamZYvuyewsxUIEKPu2TXutzZi0qrZXyqf8Px8HO-DYmL55l7o_vdo4Ubv3AV0Dml6KYGjJrGelTdvM9ILQQ45jnkwdPeLIFYWqMT3fUSWb85EbijJFlV1ouE05uJs33s38zr57OQznd7auAdl7Fo5OmwG7X4yehLfdNYnYjmG1QyZ0AsmorlznTwbR9EjL267YdO0HWEQXM3JWm8H8pPHSdTzS1K1ZoUTEhAkHMnoyjo4GgaHk9lgMkUXpPVcTxxCdIrINbg3PjO8R1KYgPwjrR4Ng3XpWF_dPPWM2nbpred8lUUo6yMRNpd7cudPSqb2Dhhit_PwJAji9yMfzZIinvKFnCbPDvjIelylHFj9WgxIsqnrZRODtL3kTQC-tG92xSwywngdmYRiKwR3qEVUl8sBPlOlYVnCwQhzcDU_00xoOSrJkJGnaSTimFRsHdUA0AhuaRetJVz8kAGG2nx-W4GB0koHouC0higPRtpbNxN5xms_JIN3qmvbN48JdQvJo_NCovNAtQYvzu1G3FkzeCv0pyl5_32DqOqn0gRil_refJhrqHb0-U4D1Hm0upqp5ICSkI4opIjW0vXQlLMP1BmWLbTt4Ye0EQYD0vv8ldU2k82jfBeA-REtraL-k4KMiJsGT31lIqJPDLe7CaaV2XJn4nwJTtaxgCwvzzpuBQKP3OP7yyOC1RnEs9uTCvrN_57KDgh_b2lDMW9dFxIg95jkatajulxB2m8YxVRa6HD_O5D-yVtZJLilcc3U6K8PbTlKyl3_sYMgrm7QVlQkPbUhy2UFl_lYhO3cEmQ8Mfqm46RP01Tv7rGApBiQEhleMfODZPnYJJNTVA_VNUB7MMx44bYOAxlcx6wyLtzsg6m33IlVHaWueaoJlIEvwXxmglPPKTIAShhlrt1DO2c6BxtVWyFfE5o6UH26lHbucKOjb6fkDYaydLLTtUadw9zAHuZwKpOP-C1pgz38wOYwEoU6yuDaHjsSH_9ApGWxaMbnreZhfaMgADGgDDHoClzRBmyOK_uBvhgJddFKprwUoFS4qXSj7RBIUuRfGtXOf8UWy-O2jqgqk5U6i9B-nJVOwVIw7e9qqmr8PqLYQ52CMPeli7cU6eqcb4ys-LGxp5q6F2ZtF5xtI2KUBRYD4mlZEpmCKfWHfq5PGRSxuULjZgSe8FoyGzJUI5YjMM9Dy1AY9bBDUuq5emdudMJxjjJaWHkkEvaNuQt2x7V9gYZjl0CrSKlPVGyrn9_BsnrMbOFvcNK8y_evL6Okly6sq6oR3XcYz1A1gwzOV7hEhF9nwCy-60QEYFsFxPs9t6RLJ3JHkTDDi3AUVqCsA-yfdH1SnApWkH-mIh5Fk7DUlh2YT0RhQqcEuf97o6gVqav4ZzIYBJurFqhqkiLWT617CYkulR6fyw5beKiiQBBr_idWLBdY244hYbJcL6VzKFwPRitAakaQFA7t0a5pSGnFvqZu_MIlVcEoeFIO63LJGK4TMxpFZRXZvPosmE9hs50v8Q85a7ukvBGpitEB7LAljY9zjMSdIo15jw676SqeD9shSd1t89WOB9LeFIV7-oSP4_IPTh4JQj3mwi3q2TkEGRQ-UFAY8Cy6lA_W1JuivQO0XkEuCB05lPrB7RpqR5pZfZeAtuMxdC21uWRN3JASMbY0pdZcmUPtF7AO8JFdGpy7GQ8kRvikTO_pK6hXxBO369GcatWDWKn3D7OFq04qvOfpqpn81dNK2u5ggTLLQ5Uqd4YktP3IHTLNlssTUMZLQGJGPj9ZvRswBoiO7_NPt82yuGWmGu1c1QpRn1waAIkVdoOiJcKHMBJbU5Y1Vt40Vp-J-Q5FyQ6CxiXCJvxNDyscBrYSEOqd1TIxUPUOGG-c9XllUTsw_6v4qNuUIhs21fpI1Lu1o1NkiqZ-ciAZlrJisz6rcTnV4LrOCWwnRaPnelBOvr1autrgFMvlKVuhPjs-UN-bJfHDLzLm9Kq_0AB85Pdv_FjRPvI2Z0bx4AzIUPWmGcUBwfYamD-qIAQnHUk712yCULQ7ElBZbVX7DIQd9lhnO2Vu6As9Guul7uAKUVuxV7cykMXPKU-2riYHzHDjgwwv72fz1jxhzDiIJl8LcgBM9bXuWjCB4sM4mb8MZcffsLCPot_uSHcnSifW_rw5qtqWV6rw3QkvT7dFOtccK1OTfqNb-BSSOrvBFMDypAUWlEhSz9989GIx0PGH9gXz9VI8dcZsMteXqcC2vqGQYrKet3DoZPyI8V8GFpe61DV1Yzj5c5onQOSl4c4EyoqtGRdfZBaT9IwSuKFRBQPtR7PfCSdTlwQNX6GhKKHQgDgKnylOLO_ojGVPxrHi6LsPmx75ASXDJLzDkeHQvgBoxJ8rI0YmKV9kIgFM4EaK5kK8vQVZkcO1ibG54jqi0Eh0zUGFlHDWS-gWrwtLeBTNDUlhbqK7Q3t8AAAAAAAAAAAAAAAAAAAAABg0TFxwn"
+          "sig": "mGC9eadTNqMzRle8f8bFOD0sAbCXF1QrZM_MyKDBGgDO3fqkFw-rMIZkckc0ydur7YX-RN83rZsKdQADKD7TzzD1CiVrPU_OqB3uFAiUQHSmKslgN96AwyyxSb8r8jdUZ6UeacDwG360SSPquHPx-TAWI2AGM2Qr8XpT6QqNJDaRNn87BRMYXN0VWcjABU4202gJTEgz2BE_3n8OrAxIkU1HUpqW9ZSyJK1tJSZMWOfm_Kh0nC-LgBItmueGQNv1f9TzZoskMssZ2XJ9iYiC_1r0HvicjL0GGMtHDJYljTM46K6SycSQJSzKJPf4tGvLbhXH6YsWJOoxMN7-rfwYwZUpBukzamoxZt6ZwDIR8EOOgRzUo_QgEi9_I2ZN7g5tAbQzG28JbaTpDe99MJcL0bBB4LPMRLfKcSpYWNykbo6hHrtMKe4EZ1MgvdpueknHAHplguNmUIUJQ_TM6A8As8qkVninPcxo3FhldPUzqS7TvPs-QbaMDO4NwSfc6DlPpM-W6dPpYcUa2MW5qiKTucYBRXdLcORe2-xPl9vqXwSFfajwQTFeBTYhEoTfFsUQKsYtmAl5GrrKZwmnGSyiJ9BBxxcKzTv0RMmXqEVdxyUvY3rYlOBjV8ZhONl92aVTxlOPE62PifJzIzm5PLy-E6hqEuvPOmVxpkUfWjxNJhLohvVJL4hHStQiR7Yvo11FWZ843pSxgzQNL1gITsezAmrzegB_sJTJsrGg0UZWwXgZT1dsoyuCzoMT_rsTVL0stXwElMdVxg2-3s3pf-V9MxwA6u1Ne6hVqcMb9SQs9GmULq5YQC0WWRISnveP96bAGnMYkAhqz43hF5OXKw9WPMF6FSi3AS1gD1L4HMQMccIi0a4hYOGxPeQXyyUrVZFwoWoSDzHrPcKb0YRnlUFUiA-qE2QlVmn4qB9BkvsM-mHrstWsfVsDbthLo7yRAzE8WeQ1jOJqfOnfy8dcK24oTxSQ6iA8Omb2mGkdlPnSE3b2Pybog_DoZIByckICjt35ZGGFhr_nET6CXwmDaQF23x7urNaloKON2hWfcrTsWPCBJKuVaso2MtgbM7f6zxKZFfDPCBV_AKArCIUSgWmqWQ0q5-AKusjxK9gBoRy4XQVYDGBZUx6M01hW4GUA14g7QdEYk5_Qv27GhKFKOuDtOzgGuT4Gomb39oJqfnHhFAtBUI421TFNIfpxOgs8jd4e-VCI2C8npFHmhJqJxCsL1s2a3P40K0dP6z19ap1bQPjk1z4rl0crjIP00UIbRqP6-IIiY5SmjZQIETr1I5s6tfV706Ii-0cqFGqATt-lgN79CPKb8yitETrKm-H3tNnyoWZjKsoYYYZcV3DYYW501tVpPfX9jpPFBMEh9_R0mepZe7op07j4JcD1k2IbrMpkHCSf_p6d_uJLecRvaxCNeQKcdZoNsL2kRrnWbu3JugWabgrM5TBOqaBKyNb2aqHKRykaiFHKbipohsS73sHmaIQkkpNbrJg7xFUL82UAfmZytUGWsNjgqWF7a_-JyTY8V2KK_Vjv6Sp5wsDZqgNV9sPHKV2gQaSe7RRBi57yECYoitEGxX5cHwE7gnI_zyZcU0r_GJgokuj4p0ttrg2p0OF8D2zit4VHMLZXEF146ojXOHlVd5-_zkdDbMYuxC39JUgSQVjR20Z-Hyhs9mAwBJdUpLi599S3-HzE_HI0U20HyulKGz2jhXY1MPX4qyJs6DQ-0mYRGbvzLMGzFiP_ZL4bKYdOdK68TUj8Jzxv0QzjN9br0YkpvQHKNBzA_SiQ0x7TZBcaoM2XMviBQBG_M8mWrC4b3CHc2MTl7GpOdhIak0s1vLnIu72IIRlsJbYodo02GrgBBwLUQ0lOEJAWj2vHw3kvbjxdmgOTqgGfmffRu8B0msqTN3MMDF9xP7YsJa3nb1lDs0x3Yo2hAvaNrhurrht3f7iUKJWhvOOccbxxgR1LHetQbbFoa4mH4ZUoNVw0xb-sg5Cz_2LHtdjqIYTYXJN0IKHYl6sQADEuhFBqtxavHZo3fJ9ocJW6NY01yuufxtYnWR9XyAw6u2C7pO_6Vxc_fOmQcy7g9OivsjOxDgcIv4_PV9Wza37merhd0gCUvi6D7Qolrz99ACILAtJxMQG3zRNnYj3-jZ3OUED7T4bucVdnjLnc62BUIGeNpLTlz3vB89QV-50fnb1blgq7tTodXS66tih3Ejd0SyLhruTzGaRxi9cohi4jqOC8N_Z3r1TT-adzOaPac4ZbH30tbEOfpgKviSWQ5HRKl_xRxCyquRN4daLLWKT0rRYO57I75_8jyAJr-K8c0GS3x8zkZKShJ4W1lMmxQStukGg0xLUGN_eItf-h9qycYF_wNVebmoAQFjYJdt_tH3FFkeJZKmdwlHpAm9DRNNomg93uIgyZVewXoOPIZAwIioE43mVLOf6Ffjymiyca0TEWLQJ-8-Zq1Cel__pXLyJgKFx0GRoYKS7qmhcmQw-irIetPkuBf3RmHgR2t_DmUkKzt063RQSjmEEJfg3Td-lv-i8d1kmw6eia7FxVFSqE4HNiKguwLnAWxThVP5r-8EmfelaSWb5ZIFHtPEP6xj25K5AEDjSKSwLWwj4r1mVoZvHG52Fk2tYaPKL6M2-OdsmLG_ZwYKgAUGcc1pyWKX8YPEzLSXDqjf-PHBeFwQNCWjYBGYrTVkzAQMJjeBxtG9Yu7T4G3HH3uqpHqO1dWEauutokiK8pm4rCQg8z3GRygj5xT_p7KAEacWwiS3sXcYSOlDqAJSWhpEsFYOakptHVhH-jaCbBCcJIUWjo2HLzeAJg8AmiItv3DiDG-lhbbSLCe3gf5hwWBN_75zsND_JAQu3_0_-_YU9I4J6Aerqec8xv1tEcgLsD9_ChXwxFEF7Bj5EVwKZOkCWIslxXT5EQ2ZDHLHfeOPVj4W_pf5ECR2Rbfxak0BMwQeVkO456kEj6KRp569-8BOlTcsVB4mZrbbsLAn31omI6wl1aKKFcqrWor7gqyiTHeko0zCo5pHVvc__Y7wFLe0dBU5_qdnAfkgAXI6njIdzOGOFKz8ietDFST9XYq8USDD6xI520RRQF3OcEBBxWbKAWGBQ7HlEkytcYYzqIst0PvC3d9k8vbEF9fq2CdApAAtdVAaKzuhMRkDzK3jXJFC6AjluYpHZYa1Y8J-M4V2xXbgKPx_rn7s79BpXeBgbW17wboH-xeZiWq9fVKJIutfTEoA8WFytvW2yZPa_OWZeSubs9CYVZrHT27z-AJgakmyJx9s6h-fvOA_k41454vv2FRN2Xy7ewiL10284G9llGu7urPOzlLQdFQsmw79RRKUqx4nNl8t4-qg9qsANaohnCJfmwijklUEETKlfZ0nwhwRDxNRQ0l0zfhDi2jo1ILKh7Smoht-B5VxDJumopDAHh56TeTYanE4t3F79N2l7KXlS--igAm2sWz2u7x-U3oh5HZaEUNSXsBRfuXjN0qlq-x3aWuopWf5XhZAdIulmKtk5plXtIdGAXgkLtwsi92zrYKJLNjXqUQHTN4Qw-Yiroi7sJPJLFlMK6SBwDTfFlwEDh2t3k8I34NMIkbP90Bg2v6tzQErXfzvaI-IMI2bVdbz_aOKHF8ArK7GNZGh8XmonJbzWRQTHTIOx4cCRYCU0Sbw6CYO7rDvUZVQa31s4SRSJ6LMSH9l5ZxOU82j0jwHatlNowBJZX9C8-hSoAqpCMsbMnEfbiWv7GjqJgwm9yomKMGdzI_Yxp_B6IqKvXqZTP9IoJC_K8w1QfRBU8SpPxVl18roHu4RXLfZWZYWfrR6ZCYVFz7nYOIhz8YG4FaZ_QjHgqL0NJL4DdEOHAx8OUH-GXTR44gzLWvUWCk_CQxQssELDdyfaP5IHFXXXH6m-cXkXKoWwNFiR0VlShe-XUkuofsd9LeyoKLrMGkbbCqJCstnNB2_KvIGqnPX6qeuzqtj3RVlftvWi2rvPBoEylRe71hz-HPNKP8tG9vQ5YI6PdmhVo77dXHiqH0P3Trq5tEtdx-62hCk0_oyVxvLL4gr2hfp6ffF_r-t5ZXTGzBqdG_zso65ZKnMhyeiS77rYtI1Kvxah6CCYUdGtKmOaI_4-Bm38gyfLfYNTmDrtGxStyfmHOqLtB-6_fhsUsJJQBYAP2cHHsWlpqqUsyhxlHZba_ksxDgo31Iyi8ksFFt-1_pTsnok8Nbu0pBNkqY6GLX-X6d_Boub0jaAqWDSThev3Aj1tq_tP9ZZ0-CFnNrG_ANvV_3-3igbNrUCDtGml2YKcEzJ5-3Vpxhp8s5Qqd4J_h5SOAJIi-mAJDKQBlvp7dEeimdKkFCiEpVFxdh5PG4PVPWV6u5QQxTIni6GxyhJofcYextNDZLU1p_gAAAAAAAAAAAAAAAAAAAAAADBEXGyIm"
         }
       },
       {
         "commit_id": "3c2b1a09-8f7e-4d6c-9b5a-4f3e2d1c0b9a",
         "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a",
         "system_id": "a1b2b3",
-        "proof_hash": "cf18919a1475746c65bbbb921781553c29bc88261930f44b575c8f0c6472b12b",
+        "proof_hash": "382703ab33b2e6857b7a5f96b25a2e0cdea074dd6116792f2ca3507e0c4a8a3f",
         "cataloged_at": "2026-11-02T08:00:00.5Z",
-        "message": "3c2b1a09-8f7e-4d6c-9b5a-4f3e2d1c0b9a|1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a|a1b2b3|cf18919a1475746c65bbbb921781553c29bc88261930f44b575c8f0c6472b12b|2026-11-02T08:00:00.5Z",
+        "message": "3c2b1a09-8f7e-4d6c-9b5a-4f3e2d1c0b9a|1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a|a1b2b3|382703ab33b2e6857b7a5f96b25a2e0cdea074dd6116792f2ca3507e0c4a8a3f|2026-11-02T08:00:00.5Z",
         "signature": {
           "alg": "ML-DSA-65",
           "kid": "exchange-2026-06",
-          "sig": "qIJp0qc00OOcrOpOAKTjPmdcRDS0ba8gTha6YeJYvpjjKfpC1sX5K5CnzeZ-a6hsCbXC-3ZGFowUj8vmsRMueo6pBdxhlh6YIbViCf_IcC4JnKTybGUECd1gG3j1IyDj0m6Vl_ATCNoSGt20Ypk4nieKzoXXmnzdz6Uel6Zc985vMDKaBf1fCGOuhwUmyrfO9JMWXMIpMkzS4aRTcjZ4cMxlw3-EqmIKN5gqsI3uY9GDTF5_9UEY3DSZh09RdnqSMZs91EUp-1dsbKToriLzzo9DkvfnsU7uRKX7608i5YNoFWisnlGUHnvCcOF6tApFUAk90rVTJ4MWiT6LqyPht_ESkVJe_NFti1ZJ6JeNSfbzj4ppPAZNpAIWFsltvq2ZJegPvXJ3LMhrLid5okXpE74Wa4S-GpKvtjwkYvaSJyZsaxqZia77cRUqkEY8V-5Z2OkEm1KgN8xZl-zU67SUUPa11FlJs9owtemhz60-DiiRZNdWy8L4LKvU95R4N755pcUmr5BPhawq9J7RDkkoAOlN9C70mSOaSz7Bbd7nDICE0qm1zLmAzU0n7Nl5qpWuuXdXbNb3UMM8M7hAbAFXPk_LhUiJNEU64OmK75D7WZqno8DvAx-f-ck7YU7SUi_ob3qasn2DOPjvPXbIGSVuGXlc_b4VTXZ4yj_9gJoMKt3oK7MiYTs0J-tR36V399WcotT_RxEWvlASo_lp5etjHPHUDSox6WX6TtvjSFxO7o2afIx5ucXUvxKRJi9XIk9pfttnFI7tJijcLVFlGOKUfy1Wpe8hCL6HSjkp798DFvlgK-Kownl2Uu6WDN8qdpXul_K6mN-ID4XX9bXmh8Dp7vAjmTm0-lcHXbdA0KgNPDP5QSzcOPJZ9416cYCnpuvyUp-5emVi2d_GpXBo3vAH7QMnwHG2szq8o98gmoCx4HaaDVgQI6iFfgtdzLd9cE0VLl3NJgGO56e0cVYvrZ9WLCvsKHtprkeKJOpW5REmFva_TWfGITzbehXa9ZmIgSeonUqel2wOKaR4C2kjikbHVc6ObMk5L4IUrq3_gVorI6kf1aCy5_h5CglFPz_1-3OaKLZ5lPABE6G8DUqu6plI7mszv70tIaojiP-XLa8BWGWn-wJ3XVFNiw5jKzJ0pQ7y4wfLLW3imji2R8m6qpgDldfK044RbNLc2hNBdPGvGsuor0K5L4V0LC5PpwMNIcMu9fPQzNqJNtuGICCo9bjHgTMQuSDScrw2RDwQZiJ55LO6I5qdROZV-eQh8H1hJo8HYVaihL4dBxTgN2Ii0OiNTgwR7kD8cnCXUy4x73NXKhP611mI8tDc3l-h5QYVYeNvOpe0Grm5wO9oI4hB2sQ5AH_DxdoXNnWXP4c1shf5jDvEqA75yHpmyRcJkblE3P2k46R2UXuf1JO_kasIatZ7v98JD6ckMS9tBezXHtF0WGgMsyu9nYRq1QSn0Q69__wY7-HShAx7zafhPwOby4TJ4_wXXyY_JIiTFjBeoSp0HAwcDpvB6Zkd5aUDXXLqgEyhffjyvcIow_9x3wn1LhC6kOQvmkAMipsvuhX5aPFzY0Kr2tLNdKbnl4CvJQsd7sDYbbWlGfBQTPylio5NAHjW83ySZ0VnZDJyqCxRz0_cMUnpAwn-DTjJjBc0n_a7HVm6aq5U-ewVLWlVRNmeJEiUNw5wjOrOzeCqGP_fmh4iO4Q0-hhFcryO3c9ceDifuwcXAQUf1fWTVJoXtgLj97HVJMTezJg4hI0uvYKzWpLr91CewYp9gfZn7oqL_0N0uqwyED0V3eNdeJ7taK8mlm6fxzyHzfJuGLezYVHkpjQ5VZHiNsfSKzGvr1Yhv9Dovejj8Fy71yHZ0U3JzQJ5w3FzWJjG1v87Nh0q-or1oK_7Bh5m_1Qszc6eQFhLPikvRuLKlu7Ln_JvryQEUVwYJrVoqbDUsfiP90i0swCqF_rYRruogdUDeXX1MOjo3vEMpJe1jxfpF6SsqtxHq4wztdzh_roNfxmtqDucr1LWP-xPeb8XIWnSwW12i8pDVoxgdv0WzQhoqS-5tdpfZmS1tt4TaqGCnylGiCVP8wFQFd6Qv136Xpy1-TFRLc1-4ZPlJLhBKzDr5sMAPEoLYnpQCv4HkC_mEqWC1oq51YS8oxjJ1jumc-jMW0aZxBf3i6sQlZTCD3-10FYhYJamMfaf4dEngRMCzqJYRNV2vBPA0ItpjMF8jhm28wU3w5goPyF8oO1kFj-xiUZ8VQTPrGY22LOUFhs-mR9qdYeJmRoJta23pM_0Xmf8e56sSJ86FOEj2M_hrFeCulQCmmODMVtiQiijcfEj3tddkT4ZUqTmKFZKp-o_UtdqMbiU_HrFXSzLrWLpIH0f-oWZH0eXxyVaJnpj9quOkm0fvWL0cBozrX0kf2oJ51kGpVKhvLjUF98t8yr4JJgF9N4uKe-TEOcR-AesLQYAe-PBCUqeqDMknqK37DFvMnU1ydykFQJN5tD0BZA4wl8MjUrt4wpUCiSLlZ7UMco2motAyf6F9s5ymrWqQaAJm3RGZ6pmyOhGhgQbv0H4BSOx-ePpNrr1vQssUFBUujME5D4Hpf_nQpfPj9PyNSlqdDgOGK43uFqn56jaHZgfW-LpUikdHJAGeeImz2N6LkBkFIndmIUecQJvm-z3krLZZw2gE1iqT_LdQJ5L0P08MtS66RgJqenk6PsfyYRrkJmThjY6tIIM7256LAxtJjXmbnQjw7K-IfUyJU_UPT-OBTO1N3_vqPF75veZPIX39mjdwyk4BRbtf_mkwuXjw8Fdaeh6WUdm5s_b9SOoDJvhaubiZDg7bmw51g_jNjdbNB1HFpJW6XzV7gBEiTLgXSB2rPF5QOgl_WzuttE7XTCDYQJoMWzzdqDNZfU0efwSxoCFsvuZynvyux5DA3sr0_wnNWmrZdbLL5tb9NzPyP4c9C0uTbbs86uCYaijFjTYq5zf26fnuBSbF_Bcx5vvKPpbm2BWo8R4qFLqLAW-yuRXJ-w_6NuZRnhFCG7MNGzSNoOassuOlr4O1ZwJztjCqXnPHORh1zSZK0CIGdEQdgNfOAGuXVRrBdi0e6OUr-4wIDP8uPamsmlXSzEJCb6trejr_W2GJ-1Cyk2AC2Ti2hcCZ96jzEy5osXCve5xHmlTIr6pxzXl8oYHpqaLGzPaaLIJXKg0Q01L6tZ9hU8FXBYDouVuYZy7Eyn9AGPnjvUNWReuSRkK-jvGtXmt6uiKo2W6jUofvWjwqIlWUWYRexxi_y_BLpAQepEoTDyyxANLohsB3boalqdWhjd-b6IvNq2uw_mOI_NaDjtmBpmcGxzGQDjMSUVP0PgZVSpMypEh045AflKs1rllyNAw40BVuzJY08jo9Pnz7L9wHqAfUwTwGTnNNi6T13BmbV5SCX65FzFhnopfQIy6S9_I8kV_MefshCE81uEHZEdDALEdVqKU_aKiQyW7CAezDTRa8QrOkbduyIhWIhSHRGKtfRle9mrlSSoLc9BHL-thFvy5owEifKVqUusIAPMH9LlVi4GnTHL-alMo5Qzt9vaqRptTrT9qV8eLZfuB5d2ClNjBPS2hH9FOBzutXyKojRXFFrqILTXpqeGWU5c2PPeXQ2u9C-bdRKLgXlt_dd83hSM7sMX_zFLCR26MjDligfFVSvkUjSyAVqZGFwPSQyYdnh56B7gp8BNTlrX4HNc0aK8B3F1SHzBu52ZLmSU3aHz_-OKjPp-K0UhjwAnIr3fWA6JmAzXXhwGCD7ldKpuEnyKGhOmHvsGMQNVZlYf7J29D98IarGecnuORquSNMMSttyTwAW3KKE5EBOmenNPsnVtLGZkt7PQqA1mujT19sTsXK009ylx5ztA6unITxy0ccFpbLDW2EwAXDXqMeJM0xS1k3qk6988mLeea0asbfmFxjv6ZDIjGEwgpUXGCki-KGf0KkdRs9UHeph_O0MIuRz-ICmNE8kpL58mE1vv92VvkgPVHha_uIhZt4z7SKNRhAv4kC0WI-8hF6NGBA0nGkeCGfiMKOZ51BASqHX1UPPSHHfVKMlRyPH6xtuTe66E9ZY2-Gu8XU4GNSUUSUsUz5OQbkCE976y6a6Gp1YGtTdeHkkuMKc8F-sOJEF9Ue30rH41mMS07vJ6rk7saMYI31-q1tGcywEUoC_LAx9CCPRa6K0idNVcr0-N_4FT5AP-qYXmx7qPPqZjeT6I_F-eMRITnoz5RFgWc30gCgKHajSfHZidM2J5kUtXvct2INItFVr7ri9K1rPnz1HFRKGaLGkDMQh6SM0mB_j0-oKt3ER_EBk6_2QkgyLaVDOGk8CDDr3tRdQ8qMDU3n8fL0_j9CHuz3AACDBgseYiqsLgBAxpAWlx0d5EiMUVtgYm8Uqyu3QAAAAAAAAAAAAAACg4YISgs"
+          "sig": "5YWLZ5QAa9xymla6ecIV2GNHy2YWAE-vzbUl82yELWwu6P9_iuecx3OW6oOpUCg9VgudmEKLi8YaOJ8RmexwFmtlScI01dthRJc3ynSbacvzPzgtHSULgL8o6jafzE2oB5FegqKmtIDq2aXagA3ILmabfiLys_BmTy4ahqcG03s1F2Zsrz2XVz73Im8ydGSrv-wuErQek5Qljo3RQ2-Pv-G5ktSSr_44mWPEBQ4M5t3Y3brpgq2D3sGFU98VAbNKlWFqzpoAXVpzJ3i4NVio-eU2n07Ydzp6-EmGYEqi4msdl5wA50H6HVmCZ-XlCUafzj6O_LzVSjV_3Yx5XSHnQAvGDp6mETSoKnFB7b85B2S-vn1r_3JZj_tB5bLiRewbHjmYP3aFMefClG_3yOjqfKs_ru72BK956sNlz1jPVJarCyP--oUM7SBy1BSbCk5x4QOl7Qvf10_OUfg8GbgLrJurAf5tArxwFcC7gl3vbT-F2r2Ou2itJ8N5L_9wtPUdw0mqPtsqjwXZb3BmDLcJ0iDcBIWDD2Vn8IkOG9vEXpuF5BGm4Efed3-7MGsqZnPQgSgTwWWoca8bhZpRjU3kocFUbtfiTptKaoAthExbt5b7V4WZwVMtjMPHuWJ9r335UH1lHJuuHkoLgV4Uezz0rw9CRrHTFeuruOEK4axjZRjj7ylifFHa2qttdkGprlPFX3sMs8bcrxnZfXafGrxgwhn2-MZu5ZFA1Ts6cjDUzi5TJngwFBdapD5CpNJffOqFv2UWF4vXikEhe2DlGfWVwgCxKcq721tiKzIIKdnd2Fssk5fSJfSNpSfj-NYR3Ri5PMor1KalefKmqtthtgJRPmeiANGdC4tXKWFmetib5WGitA7Wb8K2GZSP4RLBG4YKnmNU5S65DxcldSApKe8CzinHBLR0Qf7UnFTrOrSK-GB0xcR8svt7qMktInsxyCPvpyj9-3T3l0I-m86eWYW6M6RQtqLypLPLQm_NNwl4JvABNDJ0VIg_aTKbkWVrfts--oSXPFKx592gMMceVvYayKa980Gc0MpqcbbJBLU1eFKDyXqbr8OVoWTcMZXSqKAsEmWG2XSJEmvPi0O5hoIos07YUGba6GEIZ-XiJ0PBhoRxpObuym7hu989DMnFE1f1ddJach5lWXmPfFqUPo8nyRMqGKHXZP5SAloQhS5Pmv4eCdGvGfka2ubQcfWf06X9IXKTXrSa4GND4Gx3jcMH7UzItLyH1CMhoBZJlgWkNNE_e04XCdPOohOEja88tnA2Cy5DCM5nzBqsdVztnHOMEAEPHd9Mxyrm2P9hyI0KWD5MwS-EvJpzSQT7FDxIRLCp2NU0hyxedEH_6OEr4vh37TIZs6tFKdtoNg4y308fp_o9H3HLZrbCKlIf0u6UBKr-vG8PIGUgX0OWKNbkGl1WKLuC_ndloTcYr0Lfs26k6uooAWz38QdP2-GXs-CPYolvQoxrWI5NyUG4eoNQ7p9UrLCOaoZ8P9Z1nhKidq4n_K4ICuym58UqVXAv7rMiPVgTLoVuK2CVCiSn59EjqmJtnM0q2lD8kQw7unqwEkzps1WnYTLOnLYnu5gldSgE05FTWj0DNeuUJ3IQkP3n_iOZyTITYeZs_chezmvmeUwMIHH7X7R2ocl2LQSQeq9cs1ZZV-yyx3MGboPblOAN2QLFNPRiTlMr1SrtsbWZK1JU_fqJoCuMSoY-tlz-W96mkSwyHo4G7kvxBm2ycJ14fHh_R0WOvvTwJcNAHP3Ug6avq02ibnZOFGNOBBKHFBeVns3ehYaPW_WeGzBQRKC90SYtD_DqsVjaKMN-0baqJ-rXLpGwBu_XDFEOCR_OuHiVLV1pTiBr0j34ZGF44i1d2848WTxFFyJsya_jkD_txFaqx3A0hCDYHuTp1KSz5ccYCAz3FKIAvfuWl96P5YYTIgWJq7FYY30UfnIVHJPKoHkrV6TkF0Som3PDq9GeHQTYmydiOACrLca0nB7BAsguCqp81JvKBoRYoeRhhr3TW2NidJxYnlLHL31OxZVtFbAAXE4G9df37FR464bs-SY1Hs0B0m-ocuVfrMm9Ad1WyQ6cMnVPkOOYh7K380U86Xb1BP3pS4AakSF47edCNf_lBs9bYsw09LEjffaot8xdm9WRN-FZleO0DASVCrbEyOurwEW9c8c6mdx9c_kRaAIxhvxCbudPn59_B_Mwvr_ME5Sj0_sf4UmUODAjw6eov6TKfbv1FE9o5j0GmgVL90cCNiZRXi0RTbmXWjNr7aZ0u2K4E6uCzh4m47K_okLQBf89DrBxvqJ5UkkrU85PUgxS5hEsHZ7Qt1Rpd-b0Cxbk6Wn76ZQP_Ysc968LxtKjf1VKWPKw17yR93TKTuTuaQkbK6FbcnVZl0czTmfQBb49Aa8sboKNMcPbdWU15ehLeUjyUOIB8SyG4Sgy0TS2aDp9gQyS6LRE0aQeICkSBw-aMg1CMYhZW3dx_7wUE9sbjKNpr0TcAiT-5KyhTlND99cMCm2Gr4oM75e5wO2OpF3grlEIps3oAJ5cupw74sQ8nxc-fv3dh2lEtVOaZo11OoOmYqQse0Df_rFCmHqR-o_4v8fRGxpDvm8QgxfCRmYmMD0_navltjBJjhPnyaRsDOXGxGrSPnr0ciKIbLqarVNcZfvM-yt2c6ThIAF1tXnh3vV1Yx6a1ahh6a-WYmGr1ZU7WAxQatv2NlXUohVovFarDiBjL-G0-r6irLrgdZrMAelpizLwBRh9eTa5z5nlm_YE1ucXvWexKJ4YZwAR6FydAW5tWQeQ9SQhvxgkPm4Mb-wqBGQQd0aktEBs2dZJW4sUoTa4rsNozBoi-NHLpOYnkjuiAwYxYFlUY20FPh-VHjV4FgQ_t4TnwFWG3-D0W61xRbb87ChIgTCPFTpShXyF5Q6NqiEJUQDYLl2SEMvluKJMvAQMDjo4i1wnzmy1tVfWcdArQSxxhLHn1zay_lvbZqujGp6H3iaX8QHE2VJwZzPFS9bP5BUAbLiRrUm-9NFEqCRxfuG51CqIN763lKkYFRmdmf2wicmOjYjtoyGqB93dEpNQ0UuxvHO6ImJM9-FzhiedzWIRsJzyFaohRFmaeVVGa5Poz7LUTGC0rgt-8CKkLmsZRVyqBk-1GHsYoQgYQhQZiTqPmpJPJC1zBHuMjMrSH-_tJrijMihIHDdx2IEJkpOMTJQMpK4uhl10MAavIhPMR0jtWsVy-CvzOkAWyH4_VMlFCfi4pH4yPaZD2GrVgLcHqYmDS_79yTWHUQrS2_6GNCpImbVaprybjPz_12E8jUha4vS-tkYyIYOQiLBCQfBP-fwnE6tohbY1UG6fmKKHol2o9-chonKgboLtj18Yk_uRoX--s7LqmQu--JSQnJWCuxck4DhgDMu4yYW9zZiABEqUxbn2-n4vE-lDvhi-oi-A-O43aG0UfdZHDgJZLXONFSAMMaIlYH2J1u2DjyaAAAEX4oum_pd8O-Qf1JUIbRlBa6_Ogg5kCQ62m7b6S-WKvxbvzfYssSNjYovyS8v1e3IyMJ3bZc5epA5YFF39jmJoxjk664inHQwfcIGPQmdC0RJaARtdqi0ojilToTFOE5TewDQg0pGsUdyqYyucOhBW--ljrJUqTi2fxJlHmGtidkZHQcFYZ17yt470K6Uo63bitPiYbIXqKYGLHOlwNx1Q66fgJfvIfUJdkPIJ1BrwAJKDc0rpqY_lW9AfgPJaagtJ0LXbbuCfusDF6TlvHRp4b3gRAaCoTssPM4bp39U57YOm0CkSkrKOqHfIkZI4lcoIpPWe3ZqMrSYj9VnmuZxw3LgW8Jkv02usTlx1Y5LBJ40uffbaey0Rkz3rRbE3MCHpJuoyhBsN3fcPu3HdJblQAjHkeNCGMyDuvUgimjZ85ZpZoF0nW2U3L3cW0EBFNByffTDPcgCDpwkounv-L0z9rcgLHPmcq4qXBdE-QRqca4Y9Bt7Xq_62t1axGfJnyoTvZJGE3qYvyykNkl_4bB-nI50fmytT8iPvxEWzIzd4v0j9ijZZcP5C_Vk2MP9x1aSCoAgdHWazAD7wNd9R4dEc3mtfJbUpY-dk3ShSIijwDvTK2O7fIL3010ueHM-XY59eDEDtqj-72TBv8Z3xx4Bizf2zYOg-RZ1Dy2nE1I_59hY-hlYxWnbv6Wipq2jCx3hGP99W3YS_lcVqFBzStYMTNzNR1RdBFdcFbm4ZRxXYbJRoFZVhghAZb2hYHwAXJvEjFT7Ckp235F-jdxZ5cyNHKVODdpkxx8BOac_B9KJOj5lRDParfnxJKvtJYTSzIQnwrNpyWAzuN3bYcQ2iZW4DJHaCj7T8MPP1CRMUNXOfstNoaYacnqKowOwRW3iHoaKz2vENwfUAAAAAAAAAAAAAAAAAAAAABwoSGyQn"
         }
       }
     ],
@@ -305,14 +2070,29 @@
       "invocation_hash": "sha256:40493fe6739aee8019fcd0c22c87b5811255e4ac5e09fb895119c4de495226a8",
       "outcome_hash": "sha256:25a63e52a98f6fdaa6187da559a0a3a55d845d0322ca183ad6ad5e006c4ed646",
       "dependencies_hash": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
-      "timestamp": "2026-12-07T10:30:00.123Z"
+      "timestamp": "2026-12-07T10:30:00.123Z",
+      "classification": {
+        "description": "Free-form task description",
+        "ontology": {
+          "ontology_version": "0.2.1",
+          "ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
+          "occupation": "29-1141.00",
+          "work_activities": [
+            "4.A.4.a.5"
+          ],
+          "capabilities": [
+            "document-question-answering"
+          ]
+        }
+      },
+      "classification_hash": "sha256:5840dbaedf393b4bf7c1aae78a0650f714f2bd78aa5410efdb34e27ce29f5901"
     },
-    "proof_hash": "cf18919a1475746c65bbbb921781553c29bc88261930f44b575c8f0c6472b12b",
-    "message": "atp-commit|cf18919a1475746c65bbbb921781553c29bc88261930f44b575c8f0c6472b12b",
+    "proof_hash": "382703ab33b2e6857b7a5f96b25a2e0cdea074dd6116792f2ca3507e0c4a8a3f",
+    "message": "atp-commit|382703ab33b2e6857b7a5f96b25a2e0cdea074dd6116792f2ca3507e0c4a8a3f",
     "system_signature": {
       "kid": "did:web:exchange.example.com:systems:a1b2b3#k1",
       "alg": "ML-DSA-65",
-      "sig": "h7SXUQyid6BeKaeF8m2l70oPnsiWDVgiqMb-26T9Z9Z4bYCMJoekJAOwTmdv8DEEqVAH6bne2nq8FEZxmE5lSMR0VT4Y8PCRkaRBmPJo7GqUU3ixXFkwcjc6sBVHmiYtTwBiQ5syM8lPkrsVpYhJPhODRLC175RfYY3bI3_WvsNSBdhEM4GkLMpnWU4uSgMUNiDYiw5NlUe2yIohbI69dI7qGA16rALx4CM-vC3tHMCOhbwB9G85bwXiTFkxb8i88gjiw4JDkx1A3CTNY5hLVU_8sOoXuLse1FbCtV2f3PEiLESRHYmmzhl9QPlm_f_hw4exdd5_yYHNCjcvhhY1Kljg8Pmgh4bQAjYvRA83e9ggXG-USsuD3JvW5iS4tDvky5tWOI6pbQrGne0jaj3YoEruV-X4JsGWjX31LTWbfwZSWnFYIT17jCnB6geNzKA4xNP7w5-5Ezn0MR3OrYNaQWyuPVPAz0EpJVcVEyqX6ijgzrdzb6hm4_cC28Wrn8cGcitAyzVoyrM-nXY0HW1DtRgOiMlRhAc16LHsydzDzWDZhdQSdDqlaUIuUxnAhxZUrlrKGVzw1FRu994bE3BEafmuHI2D3VlpEvuxErGGx7BTNTmdDHh4dCUki-47E3f-XKh2qx2QHhICWTs4ymuwwve0F_R0oBRp4B3x0pxVJyeX5GOYjgUqqlJGHjNvO5cOi28fgnkVFKl5v8Fbl_JP5pL94bfOd16dXvU7x5AgarN17kCiCGQ9Jly07ttiVVFmp8qLntYdjXC51vK9esJl_yDvHo8RuUI-DX6nD3yaVdtbxy6ibK9HLkOPWpq3PnUoyfMl4KIOt4lRtTi-5QoM9lTgDDjlU1SzwdzvtbczwF47gc3TKLgAQzioT9me3qdhTuyMGEQDGh-mtO2rA74jA372hwfkh4M_o9qOysRqTPmpz-nket05-HPgQAGe1sh7djBYErCGJbiu4MsFjIG9b9GiiCUIoTE1RopjqVuv5uukcQrkcY3XdfBukwvVkaG3uLQU1Yi4Z3NW9ukxyrV7U0_dGk7PnOgiTkMyqllWpBckUwk62zgjaMcm8_FGRggBVEN5sKk2MzbEHxgkvIIqXDOjdPvyxc_sdHs_aB2H4SESPCCJJOmYudJaQ6a7sI5Wk_1Od9mX831QTPQLLQ9ef7hwtpivoRgjaDce_0xaFwBTfAKsM1B8vJgJnnkLDfDAgISqsbGVZW2Xh9JtmadYFk9VB5NEmbzzhuCM6rLYy2pJiXUo0wLdvbeqkgNU4lBmet3QTYW9toI1dUiTOtx22a-KtryfC0IKiudoFnw_NhQCx5SvaqPWNWz7fAzRwT2wXz5Nqrs8IOGb8aOFRjmY4vHbDR7y4qb3cINvq6ljKLjo2QzAtpWpKqiwulhtYjvmnVkyX3xkju4bg-9eATp0xzGSrQ3Vnwb0aKdYe9efQptJnfYYj4V1fSDsNG5gFBKz5tehOYoy2Qwdb21JeQkFrN2tNPcNjsY0X7ZaSvIDKkZpAUw1Bh-FvPcWkzvTdD_pbwp5JwoF4YfdS2vwYuFRJYzZzZkehIsuilVUxaAH-Egw_8S49ufzf-Yf4k2C6qrOqFfPEfvB8Ag5iJvSDwe6yCRZ9lT_L8Hl7AsAm7UXVhwGymqFr5H7HiqdF7PYpm52ZlLCYM_9ec5dU26UkImLvJuMJxNoutq1H1i1gS_c5WkNucZzHo4eYID2CwKUDLFrVyEcVq3mBwrENFvlZ564oOliyz25jaox2geguuWwqzaZa01bmrhNHgMOXYPjNKbR9PoFOXKepAoXnCqrGRsigVpydm-wwYZDK5rU83VMcff5kMePOVPuWC5pnCXPvqbXTGG6XNtxHRlHpQZllwcpndpq8fvwJn90RzDsafUy5-ZD3t5vWM0xwaLvkKqfP8NFsmmEubAYBXPINt3OmNIeaCh3gr4OxoehwIEylNnV22aJ7i57desiFrcdgfHZzr0utrKVan_zUdz5RaCF-8NiOnq10PFdOWZtWETsNlOvJY6ECnyvy6bTwrCSs9LUVdnWPSCmBYaNExM1_wdhEBuOvp9t5ovI3b_iVdqZZWcLWJqg5vaS--eOz7VOz0aJAv1KpNlNZx3Dccyb13GJddUGcW44Fh5IAa-Tan56JJFetD7sIrlvtUL5GBq5fXa6YNT-IcfsjbmY2TOQd4RHXX25FHK2Wmkpvrt9Bhjz1BsbEiQXdcLAZUhEH04fhDDb6dHMQuMfB6KkLCpt-Wm9z12BIMhmzGuay-Fv3IBtIHrpocVElwprwtFQIEeR69m8dwY39T9iqHinO_9PnAkD-5YOL-_c62JNsNxjwTC2-vN9V3uXbUrehzFoveEErpM8NJLiM-oOizveLMTlXZQfp1G5yEGgkZ3UwXQuxH8-M18WVMjTHfzaJltfV76D33r6vLIi9jyKK20tFw9NvvQ_I3Gt7zyjkj1ur25dn5i_0Ah7DX_BAHSfVFF3DOajUZXdTh-p8Dhd2j7KaGcMKrRbo2cZokT72ulo5ce9B2VONXlRhNnn8sPeX5gbRAGHTKoRR9vG8tT3dMVYO8ffPbcI_9YUtOJCmg9dWM4S_gHQXU8Hvw9N3_fTDYDDGy4sbr_E0bUh9JuOzGOZOnkRKYyg6WExAk5y7KQ-9OxCNF7ihsj-i85Xx2xI4HNJnBlH-NonkZOfExrRvVVZ9K1BYmgarqMUfKnT8E35FpHn1sBm_T8UrEtonMkIjvX9WQe6th3M0Dm-OTqppsg8P7bGmGpwJWK4BNG0lwOfZ-MUt-ks8bLBIendxo1g5yoIQ_YeKRczjYVuWyDqIVhIE-nzoUB2QC3gAq0O_saA8JKOdbxcLcUOfLjj7CL0t6k-RNrxD6s0QgytM57s0ybQjzqI-LKeQD3MKVRFB5U0jcbc7N32eqzM41XItWf7ksmWciU_rB1_vvE_IW-L0ueWz1IRKkbLP21GQJ8y1xHdZ9Nyj-ldmuT25Q4X0VB50kq6501ch3MZqdQdrT19ob9t-X_DGF6QOGLOdDiQ_7M_9q294tRpg1hXEfQn7dnHuJKJjvAc53eMDzNYLxVoBbpm2QhSUYmWks4wsKoaC36S0WMI2zLmY7YbbolMGO16fAOnQbvEQkLMJ0j0C8kxJ_3YSoU46zmVrRaW5U2kTXn70EllOI9FLP3JXIAP3OmvP1vmTYFruT5veLsX_Nbc36C1z24UENFu3nMZbw1RQp0AJ0PtxCYEPSFPzinxNoFbQsgFF52LJQo9pXy54RJLAKghPqNlU0r4ZGPjBIKBLaF-Hvczm4ADmo7zIMsw-He0rzB3wakJw7n5RaUvUvMbAoUqwe3C4XRjtYrjnJblhW4dK6WwCQSOZVs-Ok4LmuL9iRv3YmuRftfIu33CbClpHFS-IIdC9yV29Ip7pO6J9tPJJu6VoSq2rNwtrphF1Fact47ttIBKAU9gxDvQsnj3mvbmlrlYSIeF5qr4eA_YL2ADxEl2bCaWYKBQWWt_JyW063igM508sDWpT-Nndcdw2khvJfCpc7nYOmhqV0bsLQTu-jD2spjVs280aA1MRuG5DEGFNUq4wzDyJ7RASCLyj_tRAXGFP76BGbksKumXpv_gkXQXuAlKhsu6qUJoDeY0gGnuXmSzN20hXDC59u_gejdgYUAOFt6EuoQlTN0zFZ86qboWAWbgFjk-ceTD6tv-oM7QxV_B8OUsEGi2b4kAe7h_zNw-4DEBb4u-ubS_OGUB6JUwwDK_k-HUNAnvHiBl93W7ECf_9kJH4ZEmtyg7k5bxVhLjTly5xQRflwrYi4ep1sclJZR2zM2rRDDb9OgRsqqCdrNRPjpu7IvveXqYVx113XH-HWiqKkMMBGshZSoPzgCOnBje9lmGSTLkdTEYZOpBW37LmSN9UGVWj0vjMHFdHj3-xDPACy7AUxDTWKXYpQIJthdjFagOIu5hQS45zJjuVY8NZpZ7bIoOuGbR-y2EgsOtnVZpvj4wT12V3oYFCHeamIAq8VhH2dgkCBlKkxS4e5TZZxNjg67MC0VjX9xmflqJPKq6vIqlKe67LtSnFRoNdt81Cm8lvtJHh63Sg2tMVhlzMPiUkWw6Z4VLw6a7Lo-qxRDwiFdzJDHNd0_6kV1WxrGoP4ngQpdx0S42oo_KnfOBdX0oPSXS_LO-pZJUvQiR1vBdF_5MUbUPAwDcl2mZ4LxCFVw7jlCq8V4z9few_YFY-GhB7y-vnjhSy3FBqNgtNXZ5AqQ5Z62anC2m5XFauRr2rztug03YIaaPlXsKDex2LocoLZemghVjjyfCHFVYOmeqHZ3IwCkGRSVangVWWCV-egtXxN0rPWZoPlxicZynweH-CEmLvtkCWF-BjaDrDB5FeX3n6g4aHLK3zO_zAAAAAAAAAAAAAAAAAAAABA0SGSAo"
+      "sig": "MRpvGcLVLeiAgkY8KguU05uwJOtJFYfVCLATX4IHlvAw2i2O1F6zmeOB23ZiUkoUYaM7LBdvB3RoTyvR34pXcFoRuWDCvDxitY1EDMgBpuXfdtLAviqHeO4RPLR2-vh_F2-Nr5VYZR7jbPC-0dVpdOcb9y1QDGqAF8SaJ5Ar6bSAmlWuzhqZ8KpBK8MbRw0GiUWW_0NllT54C_OZDHviVxtNFs49X_8TNwChPL7cwc360wgl7IpJTzVHUJKbdM69AusCLsucVJlt-U6YP8QkNF0EonUBOdJGVUUt_lcZklYdtXm3TaXhRKhmpF62muEAUZwkJ27Su8UQGJCQkPF99DaofuboxeHf-zqJR3bCP-2dQNnuuY2RmTQAH76RP0Hc4DkIGtdmhl6L446z-qQxfhyD2I8ScJ1-Dyyx10TxjlKssK8NwCP1EvHuwyRcdzXq8Hy-dhCtiCEhPMEtecL0k3V6292yhdDA06ibe5Dg0RASbrELdpOCaeip5nR9HPFEFWDbLJHe8OExHDTRFkzV-Dc0eukMqn5AfpfdEY_i3ChiqamCsNywfbtMkou8NgTUmPqcTuuZNLWEcGq_CWpJOgqj0_KgIU7OjSbDr6J2XhGmc6NavkwwKZLg7hqxRL86UBsBTb7fFGmBSa5kwNtBpwSkrI3Vv2jSsCA_e5zPL8MV8PfnAPOhz7LjcM8OaU2dYjdAKbsiB6zXh4gyA7j6AuA5LlHHI0O1l9qa7fqyNKPmy-2dKAyKHiqou5fjA6ggPccZV3avDcMngjr6_5pX383GIsKkQJoZn15UAvMYtkFJ3vHOggNyoHfdD40MeijTIWQEMibQf2ElI1TAtsqghnntx3up7lKUCaBFnOaFshh--ukzLeCifxWlPqBMe_Y_iV01VAImdy6XRp50TAVOahNvuxe_r-U3rUAac-mmLGasF9w42qPuRu7dsry4JoA_BjfFqwHgEcUxwD3l4A6m2aeAVtOnHFvz_sPuCwzTpJ0LUgSCxfxZtYH2PUYeSzhJIxOXtf0Owzpvu6QloI_dmNSPjfOCdlAtPxKRHliE5NWhxyQSH1Hsej454v3tmrhfwd6Bd5PVlcvRJ98owU9e17rqNxk0tvJspAFn0g7laxxgn-uz62MGR9zNEw1zIRVFWrQQW4WNnv_e9hzk4oLiAAGTc3Hk2O_ApXKN0aMhjSqPDPP9t0jFRc4Fl-Lszhqk4vMPzUqFE4uywBBGRHIPm_KizjyD2LAASNHUyquR-PwRVpenkOqkNYeG8o_ikhVzzfjeBQ2V2zH2dMIgugMc0EzsEwsUhIrIQrg89V2FIukgiitcrC-oQ31e5EILB4zSkpam9GXbXqc4gOgIAzl2EwNCXlxSSaN-8U-jkAIJk9zERdB_yFwsrcD7InhqTDSmA__c5nOmfMecSRvQeRl-SL7Ex5OuqKRCASEhf7v16cXiNN2-DNcB38aYVyFHJOx5LPGlRbjkeP_6beKB6i6rJfcvc_w45oSJEaTv44jYnkkIwVvyUh28RKSRvK8wnB3sSgdDEHjJUOjwiwCpJVo8DkUjXO8KVI0lmnZcBIqscMpReKXpc12LVVchKQi66yAmyYoh27CSAurtJSmVWeo4wWGbAXNVmntUPtYypsmWOdHHMcn5Vr5Xdg2zYyjVGqTIr4OyecQZ8QVaXiWL3GC3dT8igC9JUHPqIlcx-k34dXVocd2x3pTOxAM_5f3zszN2SfG_VCF1mShV-Pb5edS4dbPza-96y9vHNt50-jdFZ8amTetZtCfAHmC1IfYDRtN12e3HKDGyCcdOHunSaoHR0-tip5JJSRsG342MLSOjZqHLHG59f37yVjwaczk5kJWQ4uqAzBeN3bdfNdgbD8JcECr-4YXdShJYLEws3GqISIsQfa3_yiiYVFg-khfigyHNwV1q85n1ZaWSp6Clbdg_VepgB-qYBw98Dz68S4DGw4QyVe6j9G6tUiQK7foGi6za3U983Pi5Svg2LfGpdcN4Azzhk2pPzGrH-nIM-K3-OjOoqSqur6LEaf-Pz60spJzCnW9EHP_91ZkNFDz4--Hb3GU-1Yh8zFTFiE_kQ74VKztkkS07jkom75fY_7teYG8qVpFhfVKXDDIdoZkT21oKmW2C_vuCyWnyuILJL8McSolnzUTTvgcQ02hpWC1A24mopoxX2qB6XnLwr7rHUmAIKEIlhRRk5AbqnRy9nknaSvDUOWXdrODSkX-QtwiSQodwPlj6apFT7nRzrb90TkYwelbd1sKqrk06hfyJoycJv859DexBBbmTVKxCq8uqbNZvQdl2izVj9Mg6aILgNhIyZAWQfa4A8JNQ6Yd-25gvIBbInJgqrYFJaZ28x61PIbFNOxFTs-MLMotjEW075nbMefERut4Hn8IAoipAddr2WCnOioqvIisrbRJ3fwrtjnotxtVIKbPTlNe6DSX9_GsHOizo2Bu9WP3XaNquRLaE2JMhThtqU5jEg1k-sotHMwNZhfibEPdIUhrZFDWbmD6pzQ7o-uNXllEG2MPOcBe4crCjClGBrftNTPFPZFUjJvKycQ-N2R6Nw3rpgmpeJpMw1H3gc2N_mB3xMb0paJehNbB4kYFoJ7AxtJzCyyiz6VqoQJHgqU0SycRU2YDWFA75di7BMIQgnHuXPCzBrvHJVDLqpfi5vkSWXvPXjcrxpSkwEWIG7jLN00xROUSTzi7eVBjMzqifN2IUlAbH8hfmqHWlRQ1QRdpeTGBW9CQH8iq-1jS69QMbK0iUkxvPTPnO0IEgiDowVjdF4XKc_pVnKK0n0fsFHAdGQt5NrHf1e6bqVRndSYL6Go6FUfYsDA-9r3rWcdn5v-1fS8Xf6MaAfqyN9DjOMNvvVcyRBqj3Mu1BW3hN12RPPqUgAlLAgo_a4V-i8s9OriLEbz2Obghuf5OCpmj6sokA8O0Qy9fckeZgNQw9ZjnQqyJfDEGFiZHZE2OXcGMrMJfjv_3dLpQ62zXDpuCjCLG44IlOHudd63S_ed56MFzZSKpRGGDlMhMNOAKRXyucQPruodKLFsCe0TkUUs0UjjArKMIx1TEbvqraCAks34StaBB_L9_oltG4_5D9rIDR5mj5JoHS-JZztAwwXzLyYgJjw5YTeAvPAmkzPgKgcwh_w3IqSPOj_e0w97hWMVPLLl_-tGIVB6TmbXV0xPCaRhQckAzEXILPn-9Uq1pX44l5MxDgHDrtf6PwHtBHNbM-ONT_JU3sPhAISIF0fqcGouE1NIkkZa2uELKtNkVhqlNDmgy-394oEwayrNciw2V9-kbpJQpujTwilI03yuvbqepWurACVIgCYeAGP7zwXR1PhV5A1KmwQJvWlzwKX5wlXQRDvFSzwODUoaZOuD0hvscUL0UdaocCrX6HMK-wMg-ohnAO5mAOGWVakCPHN4ZJVL0gC16WFH-I_CFP-0XXw61ULYDsnB3adgQSDESrjFCTIrrU1l2NIQYLWpXoGCZ3B25yv1gwN1THYaV9M6xAb-WW3acmKTO78fm_HJS1I3auxc-_E-A89PWXAdPJlBvjhtAWjCzDjp4QEquce56fBmzbj8SoOsr0Wpq4RNu3L70DRSoRxVy1gVP2lLa-7m0dM73U6uzePixhEowzsECcbSZ3KXeL4cmcWmtJlj6yZ7BO6ISk4OnCt7CLPPWJtWmNFbL9tCQ3VaI8xft0yTdwSKyxAAXIB5chfcvQIbB1iIChNgW-hUMbsZOqO2OPgDqsz-7YmOKklHQvGV9xZw4vZvKMqZw1B0MHARB5QlOJ8GP_AXawl-bsh74F3zfr4ySxsugvUfTfxcWHC_yIslZJHA_ClF3pKsfHfOWHz4RUzNqBGvsXT44IpHmkLRCnXx6AZY6ipU22I_bfZHjI_zfdtjKMbZ4JMmkPGYUDAbZ0e4OBCKoJ4jlDM9eL14530oYaWP8SsqAJPcCc1DSpVdAlzWdqdqLQ6zTjxXIZq_bvvA8H7_gqJZXc3xRUZPnYdvV47JLzKPIaka-etbDy3uL-5h1czObgsIxcQrZoZ2j5jPAINM4E85HwusweBfE_oUPGrOjIdKXYv_xuar5qVksuLMvKAWt6BfIFPGAGjNwHXFooAjiwxmK7eD3PJqnHehgyJGkvKuYPV8Tdos_KnXqYfdRvGlMKlGyi2-sWqfDZVcBEzkRvb1Re1yvBCMKbJqZYP65_2Q4bcA-79i56XTSa_TWF2sUgVuxIXX23mR-lHCGiymy7r4rCtwukHMTgVyc4nfVwUJEE6H37GIcOGmQ2PVViW2alkI2ZfNns-Og-Jgysk9ErsJMlwlzdEQglXCm7cZdHNbs8sS2ICbUKHF6AqLC10tXm9jlSjY-4I1RVeIPMzfkBAyNPeZL0QEVHW2Jv6jBYd3-RldIAAAAAAAAAAAAACxAYHyYt"
     },
     "negative": [
       {
@@ -321,7 +2101,7 @@
         "system_signature": {
           "kid": "did:web:exchange.example.com:systems:a1b2b3#k1",
           "alg": "ML-DSA-65",
-          "sig": "JvKSRzTVxllwRWg-qzrX3qejXNir7QDV9NA3C9tRfQ24LMdGNm1Q_jzmYmO4t-vnWo_mKK_gqpvuMgdHmMp6YkOpk0XJ8WAVlTrZCA1hE8i-TH8gXawynenGtDo9NORBOTg3EAuSQ_yba9IFfFfNDoBxvOA8cqbiXs3NwAP5L9GYZZUc2u-mhoswRofu93r4MssSesP3u5UhxOqrm2vIEZI-v832S5WmPWWtkyzhVx0Nm9zAxsDHnisrA8tg-IfPz88Dhqe5tlolSMoSghD4LdxAp17AZjGehLAPNrtCIh1hOD0inhrMueUQ1qkYVxbT-JfacU_6bffokhPAxSzn_RqyEUFkFKri-OgZOrj9T_hXQ48nHV9mlWsiah6nqkc9j-j6Oye9YosJ6cROAiK4CHloNZes5W4NtHHYFbKtYHREKQGSfOU8JwMDFIYQn0iyZ-WrnUObm3NXWAT03pT4K8m5YiL3UVtALqJctBcA6BX0qnM6rywZHTdp-YZrauOpr82-eHzG0a0i88dwjVTnwIyY3161lgzMK-KadQfvhmnSMM3xw9e5aUJeX9lIwNyWL-gAt5bgfa89NCMz87tnYCseyFoBByaNJBElFCZFkitQrtQHyeEYXqAOKdNbaTGx5dCHRV5-1wHRJqmzDmF2-AKlphkdCWiGqoyuAupw2tfzko5l9i2Z2b_xjWNuRTHkq2U8uz8JWjIv0l0C400sRbYcLVBsp6h_LmQebkPkifzYeJJcdII-cbnnSnbWOmhp8E3SNkR4LYlWZZzkOz3zqGFZzrX-vs2EPctZYo47mEmELmPF2adAITYPClckhTt-kpZkbDzcKuC7VCjiQ9ypghBzQKsQL1ZFlcLDGaaJ8UGm-fxcEAWpW59WSpyseO6r3Bxs0yM8axXzMaL6wShhgn7ehiPcMlpE0i0_1hylxGVCEM4HHfqq9x-ErEOShHYJVVrA6q_1hfQvFZt57QkO2kRSBAGkcTI354boz65CLjqWJlimhSNbC0uc5GWDYUbgDKoEZ28UnKWpkW-EdA1dmomZ7VzJ2FuICJ5yTXZum_LfCvv4XUjJio6N492Ty37Dx3fgxRAwOtDziQWXEBkxwzjPIKxKVFC7LUFvj5lRO_gJ-5yrCOkA5DXSXFkU7VIFFfNRD7QFfjWgqEp6a1Vv3r2GUSogngoX9tPawJW1HsH7JBa6OOwCDE65M8lJEOZ0Pv0C72XhjB-SyymxSlh5dmyByC22_qUb6ElBPZESCnOnqejGhGA4NV42pb0aRccLf3-YrBU2gOKSXyfjIGo6gU10kvuuxXApK71gvS_eOKFCeW0KTuyGAziywiAgY7I3ncshLfVSRZmjCsOhGHU81NaC8C6l9IB-TUDeHqdORwPDDmnVFJ5dH4RUWdrNlF3N_7US7PxekBzl5FXaeJMOfrx8HwrTvMCEfXTq92ZjfYyUvp14AF2z31v9vPLWNE-GeiUy4eY0vmPsI4KrQhjQLMc-F4egcf_U-l-BYsjz3KhliceEaZY_rI_-wfV1hkpKp45nMrpkb3b6H-BfCpiXHFmzj8ckh3PbmYUdGM5B3Cr90KNdR8kw109ZvVsH299GAgjTWuoBEfo3asdO9CB2e6KG7lgYcs0UDKXv0059T6Gg76xCm2OOK9aeOLqVPL0X9mW6VDCeO3PmjfG5rAHx6sxRj97jkOeeYpYfVpDFp1Cti9n0ejeP8E02Hy626eX70oPuweUjRlgbagLNz_IDcvuKiNOk1Ji5dQ7wJu7AlDPDcrBM5SJkJpHeMh76du0Mw7Uyl_ueQ_kGtix-vDTzym2vvsB4NSvDdDWUxxz5OZ7vreIS_htISFMFv8TgAlYTw3r1t_ORJkYZFPM_IBCa5KvdEuXWtfS5NTRLVXJc4ZLdgNmyKPn3MTPOm18l9nIS3ry0gIiRb1qF9dwTvIqNqf4fZ6-C4ezgdPTfQjghyQzUR8rx9ZYIw7QxUOeNCjoI2W0CFsFZdp4CZBW11yPgg_dHZTkKjqDc7hGiCdKHbM0X-oTqTFqRXFto9LLsA-ET9a6nhzHT0l19Oy0yB6fUThsGsA8ijo-N-1Wyw9ENjPbXp-QSR9S9u3M0OIirC_Ar_iyXan_Btt94n4JIX2Nnc985Y34nwfEqkJ_q2_ylXaBPTjTpflmOypEUZF-PoGE1KrMywTqGywpGj4AtDf4uDRTeujPcTwAhDOQFmQdn_jAi9lIuWwZCdT5EiEDgzf-SSB7-MQLCqVkav5ySj3NQ1YDNz0COvi9Lo0BXRrj54MijTmSTbFNR39VuhafixvKawH0V3mFG0WJ2HNINRYU8sc9p_8D9g0-P8i7Ytim9xlvAGYLpX7cQCrzl2jHTscAQwIKSgYNQyzmenTfQ-LzJSGKEIAcu01uIKeK5kWFUQXYa8PsVT9ACZxiQ0ZGUGRs5hWFiggBtJ7oKelpqKiJUbgtYihngnLRoJQifhHHMfLxTaCmvWj7a8km0FUE8S7FbMya09FY2k6yXXHbtWQQOIz2G-bLxmnnQVbSxxjeeorE-u6Lr5vcJRIP4ePEJ1m04dnF8JC_CgMV-y1lhxhDzkgcz7o6J5w6N2uMsCS1sxmzjh0t7T7WMys3g8fqC8AWVBKUoMF-7q2oXeOfxDKemdFfgo4tR0tkDonWrVKodGjMzNjvFIMhJNEv87bTSKEpEiPwW8PK1aa0OY-cMPYoWjE51ZE5lw92Fm_BDW73FaY6H_v61Rc6sX40GBZ-veoecX6mR6UivXPrx0-4dvQevHui4tOCJ2lvc14EKlHX7SEsKm0_LV11WJWvXOJ4BaBEDhLz_h37zyQxfyvPZEZWRGts01o_bQ9ASNthlq1KgCatHYDyzdWkwPeYf95VS5NLKCnrvAu8kGrgv4jAPvcXjXW2n1lBLt2wwB9egQkYrOv2alfKxeXUrKEzeTSH9HApeefOiRPE4cyQuYgdVZWNjlsWGHuoqJaBU8GgFIT16dX_JAyB8O0AUsYz8ZnaLJgnUeVHlBlU0WUMRaWzKZHtjpND1TkfQM_3hFRl9qcT32z22eMiGCIAg9j6pqpcqRl7-7hGaMChniYaZEYqPyl4CGi_Fu4BIgGvWPPqWA8JnfhQRtm1qeD7KL2bLHBVcQgqqzdIIdrPNysJlWHB6oSnMsuEUE6bON_t9ySUO1-CuzIWlOxtBFzPfuMQ7SHiTZXwpmFliHw8OJoWQidQYUXbjlpOC8421sqm3Jt7r-q7gjOM0zYc8R1o_93kf43-K8UAvvYYYSmYMhcjR4smxWGA4OGSrLIR0Ppx2wy43q36v9BiVZhhXvSsViKtV1mSTbv_sKPZwQE-4Jt5myqj-4eb33AvLzpzWACIXb5mUwtK7qPX44iOWhByQPkA1FiqRmUeF2ogc9M7os7GxP_NsPrMI4K7rRWa4VeqpZRgT5jusTIAvvE9yao9pms_ciqREPMVBy8OgxBk96AAkgC5i5symmExo0IRdIFwm9S3MBFKS7iMXL3S2OqjD0wwbjpUnCsdUyjKqfPCRcug23bRGdjnHvH4X1uqEk__90GztVaB05-uVvf3k7144dE2h6fNdGFnKR7YFtyScs3_MLlnw8qXWZ9VF6GfLS8heRi-Ofv6ygBweuRyPFJS3R1xRFnoyWRGh4qcksfVnV3NPubx_6vhOEuU1US3hKXcI1EC-k4qKd_WK4qmcA2kDTrTtN8bUWUu3BNHP1spGs0ieXHtZBauZKV1ebOi_2FIxro_YuvBPFbdDVzeLxW-S1ihnuF6OO5vhs4tjHCQEbOXTvkeSQmaZtpExczsQWfxo1lMKBw_zoiSYeemvyYkRAYduqmelb3zPhK8aydIAa_Q2_kRPvtLJLJVV8Ld85uJFgi7ka-vBmIG8XmMwQvFchseRcn4qD17Rbkhgcg8JbeyGO3fldEtpiqE1LGSgWdqGMR7JwtDAlI6VPC_tZWfIpdaWCqNJY3BmamW9tYCD17VUxvNLIrZg_DAB6EFM43rDM9e0Wb2bFK3Oobwf5zKclbJOCjRNp-PXTTHWy8SonyDOM3UuG-gFdiAbPZRy0fIFcDZLuuUR1iG-q2h_iZ1r5f5Hvrql0fn1guUzUrm6KSjt8r5ryb-QULPq5iFyYKGFfqFr-_ZqAfL6KQo0tC7sb97GIP5Gz8cZ7QoIM0T2xFemNacPOloaQo4oiFO_HiXrZyMcqbdRNBlDaaahhmKkBZjZ2Q0bj1LeQ84fp-88lYenMtlwTewuqJ54U4Loj49FlqYxtno1DhljiMv45eYrPIxskASIWNBOv70BBOvZs-ZA6VjuLYkZmEK5DglenePRwfAoSf_jE8RSkNguL0af1tnk6vAsLo-f3fP0I0FMpA8QTFFkjLfFzM3Y5vj6Ijc_xtfe8QAAAAAAAAAAAAAAAwwTFyUs"
+          "sig": "ymcPvMM7fwm4GxSbECrpufVyxqAEAQ9cr95nkAHrsWEPbxg0911eaLNqsN30TfAa8jY01cka_uwyTVI3Zu50m76SqXYYa829JkTGvHckKm-bxXEw3tKRby5Cx6hmJgTKiHo2y9jPH0McStBSkMUhOe2_Pf1nYB7Rj8oXllRuRzVnx1cPBF-2eIVhgBVW0f6Ejj208O032nkHY7aEj-Ox1keTHkTgQSBpseIsP2dvr3oL3sG-XMZnc27ylduqA_3J0f21cSOxq67ouNXEiGrkWgBffumvAdL1I2PMbghWwQFQgHSapdEX7XInPNLjKfzio96WkdI0I5yMEXDJRGXCzlyABBTTIXWJIOQvr272SzsR-HPlJs3JW8ysd0LwJDh5ryuV0SzblkqPMnw2qj4wkEwd1XJsJVqZjoB2Ll1MXGCoRhqctwhH6_3r1ZMSsLusoEMW8mi8y751GiIzaOceFL3EprEBzqg4sfEuNSBbjNmpsI3yBBQdtP5dP9zXfAlL6SC8oIdNPC9FE8tAddldxcXz5Z8YQrXYwlipw43yQ_UBpn861Me4lbhSqQCsCDCVCV7RyE60o3mBUsWAmTQxT8Gq_gFm_j28r8zr7DlkTD8kynCpKIiVNeuCRIRs8yv9bwScw41wSqvzgUPdT50U_-IbGMlMG0xZfyVhRPAH3OkMzQIFcMNHGEg9q8Zfv2e1knIhNYJ4lGqUWpCfDiFCfgIAxtVxhWq0z-YD8ZT-0_VJWijVegXv9YhKCYHOvDKiXJXrdVv7TvMU6d-jfXlFKrbYS-_S6bqiyw_0FkNcBoYI75UgYLPQReb1DUp2YnJ2_sXCtA39Dnde0Veel9yt0S1KvL3qgZixu7qQadAWE7xliDXjJQTyfZ_zmcrpGBtla7vCEQS7kpYOriFr0CB4W99_7LvX4Dd4lH5e3GGqi8q5Y1F7uc0YFDpUU6BzykIryesNXX89b4pZ4rDzLCGMwgVfeA7EkIhhuI2WCAPNKW3ZQirwJhLmvOqUbuu5piNYlgB6gbIs_sMnIAq_KK4DRxU4M3bakiNjNs_VhfJjpCUgGFfRydIVEL03OOhn6Ahcx5WpQkzoDgNYg893cTAbWWozCzQjlEWT13l724B5zsp5Tdrk4ZrNk8NtppEJ1-qrj8jX0MErv18u6SRj2F_qbEchhDtSQLBBJ4dfQlLxWeJ0xGNLwQ8_RnongQfza1wuu6qCaCdwMKkPZBM8oltUtEPl-PHZN0zsJ8GHRGaahDzHuRhmPvhQzN-ijZah6kUtAyGJh3MsNXpJWnh9lmx_1Ix9QFncnH2-i621iOrN5M4zK5FaLSlCzEG_Qprdo1ECHrawSQcJft1rGVieJ_JBD0ljnrhf_1YwgZ4BFbfPpTy12p3oRT5FlVEB03EaQ8vmukWwlhPRd-PD8Vu1qFINHrFZZNeQ-pTGSlDjHXhixcJdIxeu3jqCLh1_ix6uupdxHkG_tWofdlpmZ7ZvNoBThiAVPt2TmVMvODxMO4Q3y1Yr5YtfsB6T59104y1kySEE2C3Zw2EmOoTXoFHgnjfXFNjD-WXItn_GxAemEg27Yq787X_YlHy24xiM38Rh8-94ingBmsdnbxDimVodZNf_lWnjcQS-9rqv4ariwKi3NTXRglEJZltHjxunvmZd4Ngw7nRUL_AxG7u8Bs4TD6Vj6NfNP65qNOl8SGQhq_5-9krX5chu6HcwT4wS3k0n-wxI4hv9q64hr9yurVlBZpVrz-QaIlhDBcGF0UO66NyB2XJqpqc6UIANlSX9Cfu4IULV7CkOpDwB3Nv8H5fv-w3gprPdU-UNaTUJsNoXwW5yEEoiHreYWJlfTsx72EZq7SwtWCg4265H4LgXKLLPzRRSgmNQv59qpVDdWey8ikya4FwkNdOAdgeUJyC3sSKsg17SRU0mqmhY1CKvwJ8d1Z6oK47YBnHQ-yHQ1w20XBD8QaOZfq6zDhUA2-xKE6KDQGlV8KGfA_mIy6_wMrggQQ_ouR9DaATEaUmVC-fb6lG7tqdmCb1wOzCzNG3I-4RZfOLJ_Crwz92OrvPhTf8ffWQuflfkB9N4A8QCUOMwYKJehR3S0m6QyuPxEE-MW_VwohXscJ2TmJ1L5f4Z6foJnIQjfzgbVMowwix8RelQLMpnNJrKeVUTAB4lHJit_oJHH3TtDw_Zf2fBZgJyicJxe1G_WVNwMVnyscyqXKECoUtBgHNDe8nWFyxDGxdgt1hefx-4yho-29WBKx2gr3MTvKDtc4fTuzE25ij8Dn77lIfv7w-DGDbD0e3CA9E-8pgxOngDDJe9JoU1Ipc1dc06tM4PHaXW-kXt6JGoJ-rREq1VQfQgT1jjTgSBw33XyJ3h14SjofPGpwjeZ7NihIFPPBF6SuJ570lfcv7tNVy0DfRUztqVMp8mudl5hGt6p2iEmZxhXca6Lq62q5keHXtoh12rkgoJDKzNrO5uaz2urYP3dMnYwu_Qi_o_F1PUW5gf2j54NXuSfh1aPTQr8k5pcLsTXwq3x1No366DEzR2JuuBk2NNSoj0gwW9HsBP6xtEhKsosdn0yz9kdbanXQMBJd8Z2HIWdbo4C2y2mZc_2EYw9X3oqOV3vBxL8fzWvcPeaAqwic1NprKaRD2_tQZ22NN4VNifK8RWYYOncLa1oF6uszBCZ93iXYigSSE-nKXLcd2Zn1dN4y02lhsUrPDqDeKz4WcziGvrZvMkvu-MVWvvndopdQeT83Ls3Dk1x1Bbm7kCQ0LWm30w01XFqEe5HwK8CVgW-WVVKLYuxKMzQEdvme2pYyQja3v03cbrE-hNJubCrS_adq2Ez4ZcNEG3Kf6iPzaLHb38CBULDPlmK9xztGlLSQq-d5ooUz-LB63DAqVpPFRRw4s2lG5aSts19mLXsIi8P_fQCfUercY97FpRxj4zTUbXOicXRUR_h9GF99XwOE0StQot5CEu4SVgqEXdc2RyV6Uvmi9CV4Povs9vdlh_YzoUrsu5L7K4F5gKMdT7f-_-RM7ye5kEHaBtdZwQjyFF6wvbR-JLbUsroyf67uRgY2jT8VFS-beSqc28bZz_uT5P8hnjXBJdiyztkXIO69XzyoA0e_LDTimdN5snvwoKiip-XPA9Iwt3W9w_irxhbdskUaeA41CwVAsA0YjCDhoHODnxHeAboO2M3uiv8FQNLrRVmc7ZJvi0-33262nmXGJRc9NUSm8kk9KdCpEibvHSrzJ3wIPbEmF6iAmEVoiz0-pUGilQLTPFs-oiSQFFNkvIOT7Ko7GgnnsLnD3lX_r11dfX4Vj7s-L5FPgd584D4tXRpllZ_q5H1O2IlzJIGsEr8VUuZkTsSMjqtxQ0dJoO6FUzCysCpe-jpO_lLnk8LzOrOi2TFQ9r61R2eBPDU0uhcUIwMFOUU2pz0Q5XizeyjFRdHKyonyS-hkVilXwdooKos0K5-J-EERXGvmC6WCvGSVJrVzpO86T0_Ksv2HyLKzygjsToBOtr95I_YId7gylv0QReoyTLeQIeCTsKUk6AUsOntDrE3psTn-NEFtoZlC692jsuOWmXHScdUQ7hjm9ZKJhCV7Ib1j_T_iU_WdmKVMHq4m3yicIrVTvzuRdej_F7OaNPXp8ZXKx8SeC-fgIVoreKlcm3SGt15AtcrL5F42ng5OBRc19kfB0kQvjLTlng7i_ExXPKWsKJUip9nO5tUii8dYbS2dMReOZ6vvptpCV9d-EXRagHFb5MVTv1rWqS5Oee3GMGiUtEGC1hoZKZI_W4wtwEV_xlYs1qrrxyLLBEkngNwBuwOXUiT8ihM91Mv6gUesBderOHJvoZTocvATapHFpTotU_JXuwVH6Z3FSZg7OfmQmXww4I3i-At3ggri2NRUmhoekrzBaM3QHLMuAaosVPwALHhBHa3q_VANUopavdDe3WS1NYEf1YfJiz3qSnGjvw42b12_UqaIQpaqtzF_-P-0hhmwdRmRScCWcadpKShn3M_FQ1zhKKArdr2K1rt8b375AyliCYAfaAGnY_prTw4ovpk8jInrWBWjexaUCF8-m9VR9BV1iyIibczwPVjGIFpImbIJxuvLTJZxP76hPOM9hNRHnkIvkN13fOulZghJu4cYnB1SYiOggez1Pk8sLyVtrDfNIBiZuUeNvo7gFiQ3bcc8TPXcI2ZfnT8EkgCSb8D3zbwCxiMKrwyNI1rrQ9DaKrhh-xAzvB-mkSuspyQAkfazqkwf1SeyTJh1XfLuhVY_FI0tFqTyWeRdr8FiktVAT5GRubbhlQUgUVbssMvDaM7wobf1Pvn_w_DCYCHq6Oze40TiC0_pglTuB8BJkKjCw0pStucHbXFFFjoNL1T2GEkL0TOkWmChAzU58VnrS73O0AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAoPExge"
         }
       },
       {
@@ -339,7 +2119,7 @@
         "system_signature": {
           "kid": "did:web:exchange.example.com:systems:a1b2b3#k1",
           "alg": "ML-DSA-65",
-          "sig": "lw7O1fPPzCK5vVic8NB6vshofAFuGmT9tJ_9nlDw4YWWft3pbuDHR1Tcw7sKWaOnvb7Hb-B3C_c-_4MMe4rhy1lVOv6-XcTFvh20FREIPMXbnwD13B0q1bOF-YhId819BnVoqq__TS8agdFgx3aiZZE2ww1fpqhej30Pj1-naTOjVIxOIKGUSSe-OEBWyLrnONATexWrC60fOkCVGwdMhP5Rb6m8wEdukPkj-Fby7wL1NakP_R2U20s88hDRymEPnCJcF5P8wO1GNAN01E3_X_URejME2lGkbrtKxRcx_Od6B_EPdy1_oulb5mIw5GDTe5y248uj5QbW2vN2nX2-WgEC_U7AfFM3geyJQ1mss7vVrCzt8GkZLTSZ3xgcOwDc9_Vkf6mSZjz7f0eLv8aHlwG97Qvr2EPB6a4rePs0UsvcryINu5-MCZTFnxCpdMqetNt9FDDNwt8g2YvQE2WM7RKtSXTaZBfGtfAQ-tChm-BXmmhA39r4TEs19fem244tMGgCLFSh3GQW35zI4QRyaYcjfpXTk5J3g2aI2uko7g3zuWKCHAr53uvS1IWEoBXPg0pjyn-0RpDeHr1RShq_SxlS5o7vZUDiMlKBVaklBrq4mGSeJiFhbHzndtDDNRrnGhDoUvYtsnv2xW0JBB-7jGwMHx1hbRrBr3D1oVSr3uVmptOTGBl5uCdTmgtucLUEl-jVQo00ZBbErAC3BvhnuKJI-X4j6HYZT28PLRKVY-rAmnE9KIWDCvYLGxzM5hYfnGXPdr_qjMa2TukQQ1gdaoN8Z9QUl0yZHzLf530rDiKNDIjEm1YJ3sxepyu8_CLweegtngPSbfhKC0PbX_RGlNAZJ44VVfn4ct0dADDDrQuCZz34VmgCgRrxRpa_Q7ujLkGhOmY5UK7-uri-Fr-a-ShMC_m08fy4QJcWuPvi7-4y75ghR5bEW9TwrLn2jyb8cCMfDK22wD5sxRRU4i3g0RhwLvIvUZ9ifgKM_y9AcASOkIIOD4S9_4zl0zELriPcg2CrdD4xNmfptPv2fxV5NwgU761FoWL5tPtaKNOI0ELGCLOO06G0BEHJbZSb66_S4MqQxYAxUBhvpFN4V4-wXag26v1ZgoTiZyAbMv7aVFIQh6tSZjgKtaA1qwHr3Hw_-eDsndEFE9sobUYSXllXXLON9p4Eib583qvbHYYOoGm7w1lUNrvenM6jocIrWNJFC37VJESMgF7M4aYM0UEfC_eIYjbXRNtfTChBbOgU0mtkbJYiIhay8qQncErZ3LelaeVuUlXrrLYq23nVJfOXGxUiJbcHtNy2uyX7VOkTFJZ-x0lF1r9RmrKvR4a0YYZ84jZ7awek_BC4a7BAMkpyiW_3RvMSGFahBiJckVw2TT_YRQSendKC98dQw-27552Z_1B7UGw3R2gw-pS1K2s0ey3ba895kxpuduEmRsNUAY3Bw-yvXrICVqL1-RazsfsXlAlhmetlWoHyd64FO5Vw8BIg5J65W1-Lses142jF9-zTRiEkc8vIPOWqSA1J2pIswhssMsneabMlUOBB5fJmXB0ZMf2j8G1ZXJTLj8ILR4GIoiL4ZTGmWw4L_Oco9wQMuHSlQWs7SihSlBDUP4hJ5_WfHkXyyJJiF5cwdsEUvWgqYUJCsw4adlcZ-feYuHllex7_uhSFDEsIEO8w_JFOd8moU6sufH3DyIElNAybSeBoycimoqedVtADH5sQ-radzbYWoOykyp1lAJRJP6yEcg14GiBb6lM1Mnu_gLyLp3DzP1fypbPtaWZFrRJElBCw6P-nMaztwSxTqfi3etZBVGA4NtPW6R1zvKM6rnZZz5Wp2BePFOKDHi5v5uUcc59kmR46VlWz-kSn9NU3qonkK4-3gfElw7EMzhL3lwDV6QnqIRILhrK_BjLpHaoBNTzIye-gcDB3SgkTk83aeg1lrk5f3FJjqfhl-u_l2eh2ot7P5zfi8hDU15KOJmq3h9ZzgTKi_x-d4J0eL6GMuYjGmQ6SXG6cREQsqXNPfQVLclLbgXsGxcz5VQpKN-HvwJktgJmNE_ONz9esoia6wiAr33DPlY2Ms9XG29_un6fabzOiFjfbvO_3Jjnz4gpRXEOSZJH2_eqlj0vw7ZbjCKAKx-Y9Ecm_BLDLs5j8lqSeXrc4xJEa8a4MTC50gCzScFIZi2xNIi80Jo2qDfPE7hkIXci3RIHoVsFbINWwE28v-fk8Q3PierydNChe44bPk4Q4MR85wuUnDU8uWgOhh2yljBLhlojIuh0FAGoxOR9B4Dlpq9PpGBc-dtphK0oEQGrHBmCrffboZENv07P10RmUNGvtDLG0OB29Cu_irLV4cOne8ImGd4P-k8cZOnn0LYSBcp9XbCl6wOMc9w6cAeSgmUKxlaLeTYaoPEkw4yqSE7f7IOdjA-iyEUk1M8gq6xRLLdfvUHSD6Srz35QHmttDRVr56Jbfs_UswZOgecKVSZDzhbZ1EJ12UUVhamKxBKeuzg1qxlgDGi1Sgcil7S-ZciYWZT0QiOkj_d3XSc3OZyKc9Uf26bX9Za1mh9MJyrYzN1vRQYYXkOB-pYZGLJTBq80qgtRgmXbhx7m0A_DO0g19Ofi4QQvYo7-4vtYtKgHj7BT9EixWTfU1eYlfMuG0Tzy6ld31dz2nNEUe6TLbKa6OgjKCz4o7dSD5UwUEnL4h0rO-5jhPIHfBg3O8XG4H_DaGnkQ7q3i7SFVV3cy6CoScMARAvd0XKYXYrCK2m6KlgaLW-yhTjBgJI-f4sHOXX4_BuRSIcBDpq3bKCn7ArEpv_iEJmQUn07cJ-6qW3VgnNH5DYK9Ltl4WphhiZI1wZu7X9SiyByS1fvs_vsiUaA4wsccuZK4SnlkCGO7-0GhbV_4l7DubtKXyaogVQHuOgOthIIr8sTgBw-SN7Xqn9mvzP2CoYye7EYf5cBWCZ6neLGcmVDbS1kydaPnVkeyrUpvZ_RrACiqeiGvMzDGk9uF1y5Ca-M_rKboXED0d6B1P0x7kti_oWLM8K92yKIJBQV4gXY1UCEWvndmV_MIv5z6BP8jBfQ6xU2abuTBFSCaLKoE2SVHrfUDaYFlttWQ7kzpp_T21DjaKP7i6ObjvisUWByXDKw2YKEsyTXV--pxjLWibY11oiCwiZOLQ5Jq5_KCTYbaQGSumcXl28vdPkty_wz8B-Kyr3Ob357bSIdLXSg7ApoKgkk0kAjpJXJ450ysyWzRLY_WuWzrwFBPoHglmvhl1tK0fBotMsVjraNuB7C2ZByD7mk65R1be47RZhOVzsM2aGOFN8O8kg70jM_JnH8t8UjXkKZAaaXbGqCgPFAPsRlcVqX_VcXIuaCB1bRWdp7zP7cAIQKokPdX1j1WpGCwrZgDT28NGK-tqcK6wzzh_sXDOASi2yTNsooa4S8wPYTrpPNOTy7CR6fSDUzLWmlqGnxgeRgbL5Q-3GHKEu_ySlVHYnVlAmGvhfawfmVH_PLUKsCmDQZ1FKLrvrYAxMp9zsPB7pkiTY3ND2h6qbfbRmzndHV518pyIr5Nt8_1YdofJHM8lRZdk5zVXu3vFFoerK4AFNJ-KrPM5yGOD1z0rDQn1mbi4Xry6StyHP7Z3cMB6WFQheu-Oa_TD1crAsJq56z8UffeTapLmhZtCnCRFdGEHEIBHsoS7hXY_vkKxdxMYde_iPQlw5Uk4XY_WXqRcODQ2rU8yv9vQqBhm2gyK12UNvqeBKvNOQt2HkcJ2L27QDIhLpUNLs5UghRc8MKBSTZ0WC_EtgDEy7RQ1oSn8vVih5T5OyuO3t26vPWcHrtPMcKnMtKqSafswAs07XAov1QZ0SWuXkF6J4XIZDrFXY9ltUCwbMpHdxXXryN8Mep4ZrlKotJhpJMjjChfq_V-oUFrLwqUwMTItjmuWqscIq8SPmYbC8lmBYH8rc1LMpNeKco76FUUMjS25Ovt6n2T05gYSv9hDfldq-cq4lbcpW6xYT-X-vMx0eOisLBVMtqSXzkCLbXd0ucy5-kef3zm3E3JZSDpKuu4ll4GCIXi2a0DOnEDKOkcyDFeIUAzarix4LLY7iRWf_yUIJk6LaSr7-ULxtOPPUnFqRWaJ7yYaBHj7vD3-BprYIU9HcR8oDEALEJ4wbDVpEd7G80BQOmX2eEwx9mWNXEQelwOWKxQ_UUDATG5spFHzzdqV67BAZl7XMdPUMxFvXAqbYcSYSTBYrG_xRO3VbnBW-Mmm4sgVNHaeOetBzcWu0CmhGVsJaY2PpsqAx-p30z_ivJFonINOQR1NZJT3xo27dY5_3SwsLCD9pgqMlf1AKouZQDbhlGh3LyOM_S0VUqKaCXkisA-Ci6anqt_mAB6__y8wVIaux80CBw81Y36PwRK4w97qAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgoOFR0i"
+          "sig": "1c75MLMRLgXOiGKyTmItKRxv2iQK4-HV6RzkI-uZ9Y0gZuf8Oy9KkVK2-pZhQLchshkjWA9-g8hby6teQ9kMimLL_eIDrh6PKSUFp2ZSuv6u8A7mq0v-0ZMFHzS6IN8FXZOI1F6tuZGr8-yEYe36EZo65rQRjq3nA1vjCku2TpZVBf3qOJCzdkJZt00IBEB-nu9nxYMRGdgmjVvQnF3ZYj0Q1_qSuOnW8L4tyocelK7TxHW2oaXHsIrD1FtWuoeDpyZoJDFYq19dUkG_1mLZ3Bk1csh63nI1hywzAUbkfElvZ-fKBDYwSAI8bay3JRHl05ZtfnfcK_8-qrJ9qHy7jUix9bzuDk6qK9eC5-yAyFPPYBkmczwFoWFzt_IM2mZIrhGztJMTdbV6KDaB8eSaV4DwyxBq7gO2VrdBaKDpwzhLN0o3ZmzRp3pbvHGHULPTI28zZ81dxBASYeQiwUG1W6-nocg3nb_vLSV-FWeLS51K1n7-JRE0YOEHWhxqlGHFSX22DlE7_pQ7HafCLhxDgGkLzt5FAJ_hBrA4d5sbK3EJViN2IlTASxl4Wvl542Jm2ET4g0C7lgGYrbUMjXec7UhdWDNFrd8zCX58VeL2qzRr9kYe3brYUrYy2RhxAFdkijp-Oqpy1_JiAuZHVHmsK5b6bD7dM_mfsUIdQRbYwNYu3LBNUC43u6HBOV-v_76JFQbdIIlLdDnBmS56NEog5j_fGBlivvSUQIdEcytBJinkijm4BF7cDTPc8h1LXZulxnb7S8rW2XPoa-6LoUSkhmdyyw-t8hrI3uPQtiBU_X_KqFFf-_8Wf5CiJofgAqiIN9E1z3wocSbmXfFWmHbfQrlEm7bj7pHnV7fwyeIz6LaWbFbxe_TApga4fGhFrMinfj71UerCC-RmFhZzxjOTUlLWGXRNFMrLMBHRU4kJW8cEf9pqi9y3ifYBwFFcY-EYWh5I8-Aa25T1isUcNnSiScWBpohP2popcQYlRgimClFmaSmJgR1fvyv1m1DOJBt72TQa8egkv4YbDj_mcL6ONJwtFKcl_B3plOX1l2I6Oq4wdJI42RgZXGnbXTPG6E4JSSdoPSaDUeBGkBA_bi923mj4d2dBr8ZcVgloej9AgBJaop0zwozigkRduLwMLv2MoaFZ2zw_0pWk3sWd75qwBzWfCnDuoJCNAKebd6hhp0vSyPe3s1joBcOLqudEqKrhDIYVODXAGDiJ-3PhgUpWWTRNP0-efreBMZgf0vPoz3YEJXLWNSdrLJc3sZpngkDdfmUtBzC6E5niuAX_ARSbIPEaVOKo2V4I736RlnCOX5qBROvyL0nc15ixCRl0Ly3nWy1tZISOJL8FavpGFu4EjVM-2VDHAMp5nKmG4fbwtkGRITi4rGkPdAT4wAZGX9Mc-wo-7bT7DZYLBdGJvA4P3CeM4ImlBkIKiK46KEzL9iS3ETz7uqJKq2d1UUCxfNUyjmeg8xbXVIzbuLXxrM3-k5_mxlkffTUE2JNyumWnqSsSg5YVw6pLYlcI1jL2hpPEEqYdrepv3dTXuPDmR2GLZwHw8t8bgOzAp2VF2XA5pf2qEv7LVmk4qBj0gscSxBHDMIcANIvv4NBF86mDSO9rvN0Pz3TSHQXSPcW14Y5kOWqFtW9LElBg0PirWm-iqSKulUNpjbQwjNHPMXaXrjcWMcNfmcbmbd_3qiA39NNzPVQwhno4AiWZqIYTwnTSxOWifKsyLkqu0DdJaLrVdiobGcwcvX0WyHnrAx5AfXlKbWFW7T0fxpXrVZv-UyNiFlQpJZWO9MB25n_Z3i388XibZccaeAPyIVsyhN8AHkU6Pl4_Qj83VaYpq92XjWSizH4zMbdZJdUUiqWtKbN5A8eZmeJVksCeuWQEjAUo89DylBrrET_7PLz2RLzDE4pXelD0SAO2j7WGcT2eWn4vI6iUWCvcmejFqA3CXFNjP05VoZSklg6E9n-dClppzLVtI85MaIg5MoZjBK9fnnxxGCavWA0k8n8d6dTT2-m3y5mFseylQWrSs--ZjGQtui0xyZl4jyRGcMdhF_vae9HS7bj_SBCmV9XRb-4b40EBej2VIPEp1qCOrQo4na9U-UIOnyD9an_fzTgb7vBiVzkG-HDkh5dGIDNfqPEuBhfHThvvjgSQg2ixBNEbXqbf4iwmMAIxXjU0chfcfEoZ-ByvFdHPpyx9EFhqw7sAKTGmY0s5uyJ8HRoPrCC3nlx6JQlq8ZxRK-xxG3T8jlQD5GC6dlsf8HdNB_qBhwA4yZXb0DZJGEjtFdBglbn7fNGiBhyo_ZzraIRTbVmvZ_u2Hygp941lPcucpXyBme_9FDiMD7gbMLpuS_FkKFMBHIMKtnjRZJeYlUOFjg_T9iBOlbu5QkotAOq2oFfIk2vVhnLZu0UjdIdErOYpsEoi-MFLyaqd3-grpxaUvO3Kz2GkkOisYC0aWbOEquZNWX2iJoYNx7dshkFFeMY7n9kXsNqrcilo_KO6R0SykpBtqeel8Y25BMwYpfc0lFYb-j-a6VcKBYCcsoaonBRYc5EeDPt2S9rVqAH8JH52MCeUCv7nk64_BSswhfngcJuJ4VIh6zeFk9ztU-xRCCXb5nKV_jEvcLJl6N-Nvh3yavBOEiHwbYY69d4HavvAyru9-jWzaVEP88gBDOaoxzZIkbAz_rcE3oYi867mwRuWF5Or6Rw-UhBMCi7O1VvNQxEQB5_NWHWRo8532_auLpv7yXYGlR7kYRDQTei4dNA3lIe0JpUQ-9xMRbO8q2ga9f9F34oef6XjR91D8rZnHSyXFBrhzzl7P1TVUIHBJnhJUrm4gTS5VODWq3vBynptRtk6hB8mPb1MhDjlPrQvsyjmG9y7834kGw8qoofCX33DI8xgATNsttoB2SJYugBzsAVVKnCQ4qbxPYHIRKibs2db5E3tg9Z3WI0ACKQPZ40Sdg_zYi79eRQvkPbzN3WGC-pM6CYC0JoDt9zvumG3omdVYMWUwq5aG7r7FDScdEl0KZ5OTtv3GSeByk6dOkA-gV7PvUqvLgYojxLYaJZfp0Gpsb7uX9tbpzOkKMEKgQYI0kQ1cujsaRKij-DT-wjrLcOSGMJ_E8kE18bhDZ9NuV64rp2cx9EMomNDT7kI-9n1Z7YP6V8u3zRvkb6cE4sLqdNVmlANdIWNMIEJEyqlPm_BdkOVHmenJ_eXxu_S_LWIBnuUO5ANbV085J-aYYHvpGNhifQwkAkIZ6v1WyVa7M4UYJuRSgUK9dd9Pef5JxB90thDlStWkA2wRXt50mtloQ0wBjRaPfdWl7c_VxQX3vWQg-RdyKw9GXNXnZUD-vCfHrlwtYA6x9a3qI2N9DS7lIf_Z6IrMPQLYTWaguqcQ_u9qDE_CuS0GRY0KeJPziLS1yIjOtflIxnAjJnBHqTMXLvlhMh8-NgwcDrNXwcK2Wcxy0ObWOnM2q9ZO_f3INpXBFSBfweTozlOe4gd4UdJw-s-d4qNXif-6XqwJTgVDJ3ZNzK_7M_EVy4k4NNvDjjbhiDivTifvWX3L1IaryVCrpyQ7IXOTKBZloQMSyWdJlipnYOmq4VnqK1o4irfqDv58Na5cTRiaPhuqgys6Q4_viw4Y0Qt0Sm933fI4a-tKY1ZonkAzXQkQZVvgRdPFmorBd0ESoElYdEACWtsoZDTigh6lUcDTKRprbl3xKAY5gjwCiDZpkz320F_jNS59dc2TmXZisSdE_b_uKM-BbKPM5brIlcI5G3NhHKRvx31iAqF6OR_UnMPUKXLwxaE-aqUCSsZPjP9s9hieP7f5IZ0kC2zFYM8d7ACDq_JRueU_YrJrSBHPshZlgWIb_nvQvMlhzFfAB3HW4DwH2r-TiusYsyq8Q3_n1_4VyrQmM8uWK3TEGwMZSty_eQk1eQr2EKD7xnFGFtH1VDSJ2iK8z1YLDntbWwP7ozGyBECHhjDWZWa6CS4NAmzDEFELLWFks7_MbiojjfvIT8ctev5k5yQ6Q4lEeIA8uB_f2gCVDHVpBJ2E4EFFNfMuE_tbQP7XDAhroDRv6fL1SP8MBKKZbFYXd8JiGCphPrvRQw-Xxi0IeU5Tyr5Hn-phzFmJUR_KnhoUQ-oSNPePpmrypeCvPGq8uvy37Clva6-9lLkKbWBl4rpMvtN0CSD6ovuiLbydYyyldHnEYH-aN2hYqN6lwRvDAt3ypTFffKNW2C8d2RGvULkFj-jEjcNViBnCH2rMWQmAXAnY-auYs2KCLb_bNEItQuEdbyfm2VPQTh91AgDaxOBuIHT-YlvvP4F5DZj55oiSc9AD10m9EQTngWUJ_dmzvQXR6QBblQs96BcKFwGXZoje52zvQlZXmx6tcnu7wkKSqD2g53R6wVEZ3m-yuDj5PQAAAAAAAAAAAAAAAAAAAAAAAAAAwgRFhok"
         }
       },
       {
@@ -348,7 +2128,7 @@
         "system_signature": {
           "kid": "did:web:exchange.example.com:systems:c9d8e7#k1",
           "alg": "ML-DSA-65",
-          "sig": "h7SXUQyid6BeKaeF8m2l70oPnsiWDVgiqMb-26T9Z9Z4bYCMJoekJAOwTmdv8DEEqVAH6bne2nq8FEZxmE5lSMR0VT4Y8PCRkaRBmPJo7GqUU3ixXFkwcjc6sBVHmiYtTwBiQ5syM8lPkrsVpYhJPhODRLC175RfYY3bI3_WvsNSBdhEM4GkLMpnWU4uSgMUNiDYiw5NlUe2yIohbI69dI7qGA16rALx4CM-vC3tHMCOhbwB9G85bwXiTFkxb8i88gjiw4JDkx1A3CTNY5hLVU_8sOoXuLse1FbCtV2f3PEiLESRHYmmzhl9QPlm_f_hw4exdd5_yYHNCjcvhhY1Kljg8Pmgh4bQAjYvRA83e9ggXG-USsuD3JvW5iS4tDvky5tWOI6pbQrGne0jaj3YoEruV-X4JsGWjX31LTWbfwZSWnFYIT17jCnB6geNzKA4xNP7w5-5Ezn0MR3OrYNaQWyuPVPAz0EpJVcVEyqX6ijgzrdzb6hm4_cC28Wrn8cGcitAyzVoyrM-nXY0HW1DtRgOiMlRhAc16LHsydzDzWDZhdQSdDqlaUIuUxnAhxZUrlrKGVzw1FRu994bE3BEafmuHI2D3VlpEvuxErGGx7BTNTmdDHh4dCUki-47E3f-XKh2qx2QHhICWTs4ymuwwve0F_R0oBRp4B3x0pxVJyeX5GOYjgUqqlJGHjNvO5cOi28fgnkVFKl5v8Fbl_JP5pL94bfOd16dXvU7x5AgarN17kCiCGQ9Jly07ttiVVFmp8qLntYdjXC51vK9esJl_yDvHo8RuUI-DX6nD3yaVdtbxy6ibK9HLkOPWpq3PnUoyfMl4KIOt4lRtTi-5QoM9lTgDDjlU1SzwdzvtbczwF47gc3TKLgAQzioT9me3qdhTuyMGEQDGh-mtO2rA74jA372hwfkh4M_o9qOysRqTPmpz-nket05-HPgQAGe1sh7djBYErCGJbiu4MsFjIG9b9GiiCUIoTE1RopjqVuv5uukcQrkcY3XdfBukwvVkaG3uLQU1Yi4Z3NW9ukxyrV7U0_dGk7PnOgiTkMyqllWpBckUwk62zgjaMcm8_FGRggBVEN5sKk2MzbEHxgkvIIqXDOjdPvyxc_sdHs_aB2H4SESPCCJJOmYudJaQ6a7sI5Wk_1Od9mX831QTPQLLQ9ef7hwtpivoRgjaDce_0xaFwBTfAKsM1B8vJgJnnkLDfDAgISqsbGVZW2Xh9JtmadYFk9VB5NEmbzzhuCM6rLYy2pJiXUo0wLdvbeqkgNU4lBmet3QTYW9toI1dUiTOtx22a-KtryfC0IKiudoFnw_NhQCx5SvaqPWNWz7fAzRwT2wXz5Nqrs8IOGb8aOFRjmY4vHbDR7y4qb3cINvq6ljKLjo2QzAtpWpKqiwulhtYjvmnVkyX3xkju4bg-9eATp0xzGSrQ3Vnwb0aKdYe9efQptJnfYYj4V1fSDsNG5gFBKz5tehOYoy2Qwdb21JeQkFrN2tNPcNjsY0X7ZaSvIDKkZpAUw1Bh-FvPcWkzvTdD_pbwp5JwoF4YfdS2vwYuFRJYzZzZkehIsuilVUxaAH-Egw_8S49ufzf-Yf4k2C6qrOqFfPEfvB8Ag5iJvSDwe6yCRZ9lT_L8Hl7AsAm7UXVhwGymqFr5H7HiqdF7PYpm52ZlLCYM_9ec5dU26UkImLvJuMJxNoutq1H1i1gS_c5WkNucZzHo4eYID2CwKUDLFrVyEcVq3mBwrENFvlZ564oOliyz25jaox2geguuWwqzaZa01bmrhNHgMOXYPjNKbR9PoFOXKepAoXnCqrGRsigVpydm-wwYZDK5rU83VMcff5kMePOVPuWC5pnCXPvqbXTGG6XNtxHRlHpQZllwcpndpq8fvwJn90RzDsafUy5-ZD3t5vWM0xwaLvkKqfP8NFsmmEubAYBXPINt3OmNIeaCh3gr4OxoehwIEylNnV22aJ7i57desiFrcdgfHZzr0utrKVan_zUdz5RaCF-8NiOnq10PFdOWZtWETsNlOvJY6ECnyvy6bTwrCSs9LUVdnWPSCmBYaNExM1_wdhEBuOvp9t5ovI3b_iVdqZZWcLWJqg5vaS--eOz7VOz0aJAv1KpNlNZx3Dccyb13GJddUGcW44Fh5IAa-Tan56JJFetD7sIrlvtUL5GBq5fXa6YNT-IcfsjbmY2TOQd4RHXX25FHK2Wmkpvrt9Bhjz1BsbEiQXdcLAZUhEH04fhDDb6dHMQuMfB6KkLCpt-Wm9z12BIMhmzGuay-Fv3IBtIHrpocVElwprwtFQIEeR69m8dwY39T9iqHinO_9PnAkD-5YOL-_c62JNsNxjwTC2-vN9V3uXbUrehzFoveEErpM8NJLiM-oOizveLMTlXZQfp1G5yEGgkZ3UwXQuxH8-M18WVMjTHfzaJltfV76D33r6vLIi9jyKK20tFw9NvvQ_I3Gt7zyjkj1ur25dn5i_0Ah7DX_BAHSfVFF3DOajUZXdTh-p8Dhd2j7KaGcMKrRbo2cZokT72ulo5ce9B2VONXlRhNnn8sPeX5gbRAGHTKoRR9vG8tT3dMVYO8ffPbcI_9YUtOJCmg9dWM4S_gHQXU8Hvw9N3_fTDYDDGy4sbr_E0bUh9JuOzGOZOnkRKYyg6WExAk5y7KQ-9OxCNF7ihsj-i85Xx2xI4HNJnBlH-NonkZOfExrRvVVZ9K1BYmgarqMUfKnT8E35FpHn1sBm_T8UrEtonMkIjvX9WQe6th3M0Dm-OTqppsg8P7bGmGpwJWK4BNG0lwOfZ-MUt-ks8bLBIendxo1g5yoIQ_YeKRczjYVuWyDqIVhIE-nzoUB2QC3gAq0O_saA8JKOdbxcLcUOfLjj7CL0t6k-RNrxD6s0QgytM57s0ybQjzqI-LKeQD3MKVRFB5U0jcbc7N32eqzM41XItWf7ksmWciU_rB1_vvE_IW-L0ueWz1IRKkbLP21GQJ8y1xHdZ9Nyj-ldmuT25Q4X0VB50kq6501ch3MZqdQdrT19ob9t-X_DGF6QOGLOdDiQ_7M_9q294tRpg1hXEfQn7dnHuJKJjvAc53eMDzNYLxVoBbpm2QhSUYmWks4wsKoaC36S0WMI2zLmY7YbbolMGO16fAOnQbvEQkLMJ0j0C8kxJ_3YSoU46zmVrRaW5U2kTXn70EllOI9FLP3JXIAP3OmvP1vmTYFruT5veLsX_Nbc36C1z24UENFu3nMZbw1RQp0AJ0PtxCYEPSFPzinxNoFbQsgFF52LJQo9pXy54RJLAKghPqNlU0r4ZGPjBIKBLaF-Hvczm4ADmo7zIMsw-He0rzB3wakJw7n5RaUvUvMbAoUqwe3C4XRjtYrjnJblhW4dK6WwCQSOZVs-Ok4LmuL9iRv3YmuRftfIu33CbClpHFS-IIdC9yV29Ip7pO6J9tPJJu6VoSq2rNwtrphF1Fact47ttIBKAU9gxDvQsnj3mvbmlrlYSIeF5qr4eA_YL2ADxEl2bCaWYKBQWWt_JyW063igM508sDWpT-Nndcdw2khvJfCpc7nYOmhqV0bsLQTu-jD2spjVs280aA1MRuG5DEGFNUq4wzDyJ7RASCLyj_tRAXGFP76BGbksKumXpv_gkXQXuAlKhsu6qUJoDeY0gGnuXmSzN20hXDC59u_gejdgYUAOFt6EuoQlTN0zFZ86qboWAWbgFjk-ceTD6tv-oM7QxV_B8OUsEGi2b4kAe7h_zNw-4DEBb4u-ubS_OGUB6JUwwDK_k-HUNAnvHiBl93W7ECf_9kJH4ZEmtyg7k5bxVhLjTly5xQRflwrYi4ep1sclJZR2zM2rRDDb9OgRsqqCdrNRPjpu7IvveXqYVx113XH-HWiqKkMMBGshZSoPzgCOnBje9lmGSTLkdTEYZOpBW37LmSN9UGVWj0vjMHFdHj3-xDPACy7AUxDTWKXYpQIJthdjFagOIu5hQS45zJjuVY8NZpZ7bIoOuGbR-y2EgsOtnVZpvj4wT12V3oYFCHeamIAq8VhH2dgkCBlKkxS4e5TZZxNjg67MC0VjX9xmflqJPKq6vIqlKe67LtSnFRoNdt81Cm8lvtJHh63Sg2tMVhlzMPiUkWw6Z4VLw6a7Lo-qxRDwiFdzJDHNd0_6kV1WxrGoP4ngQpdx0S42oo_KnfOBdX0oPSXS_LO-pZJUvQiR1vBdF_5MUbUPAwDcl2mZ4LxCFVw7jlCq8V4z9few_YFY-GhB7y-vnjhSy3FBqNgtNXZ5AqQ5Z62anC2m5XFauRr2rztug03YIaaPlXsKDex2LocoLZemghVjjyfCHFVYOmeqHZ3IwCkGRSVangVWWCV-egtXxN0rPWZoPlxicZynweH-CEmLvtkCWF-BjaDrDB5FeX3n6g4aHLK3zO_zAAAAAAAAAAAAAAAAAAAABA0SGSAo"
+          "sig": "MRpvGcLVLeiAgkY8KguU05uwJOtJFYfVCLATX4IHlvAw2i2O1F6zmeOB23ZiUkoUYaM7LBdvB3RoTyvR34pXcFoRuWDCvDxitY1EDMgBpuXfdtLAviqHeO4RPLR2-vh_F2-Nr5VYZR7jbPC-0dVpdOcb9y1QDGqAF8SaJ5Ar6bSAmlWuzhqZ8KpBK8MbRw0GiUWW_0NllT54C_OZDHviVxtNFs49X_8TNwChPL7cwc360wgl7IpJTzVHUJKbdM69AusCLsucVJlt-U6YP8QkNF0EonUBOdJGVUUt_lcZklYdtXm3TaXhRKhmpF62muEAUZwkJ27Su8UQGJCQkPF99DaofuboxeHf-zqJR3bCP-2dQNnuuY2RmTQAH76RP0Hc4DkIGtdmhl6L446z-qQxfhyD2I8ScJ1-Dyyx10TxjlKssK8NwCP1EvHuwyRcdzXq8Hy-dhCtiCEhPMEtecL0k3V6292yhdDA06ibe5Dg0RASbrELdpOCaeip5nR9HPFEFWDbLJHe8OExHDTRFkzV-Dc0eukMqn5AfpfdEY_i3ChiqamCsNywfbtMkou8NgTUmPqcTuuZNLWEcGq_CWpJOgqj0_KgIU7OjSbDr6J2XhGmc6NavkwwKZLg7hqxRL86UBsBTb7fFGmBSa5kwNtBpwSkrI3Vv2jSsCA_e5zPL8MV8PfnAPOhz7LjcM8OaU2dYjdAKbsiB6zXh4gyA7j6AuA5LlHHI0O1l9qa7fqyNKPmy-2dKAyKHiqou5fjA6ggPccZV3avDcMngjr6_5pX383GIsKkQJoZn15UAvMYtkFJ3vHOggNyoHfdD40MeijTIWQEMibQf2ElI1TAtsqghnntx3up7lKUCaBFnOaFshh--ukzLeCifxWlPqBMe_Y_iV01VAImdy6XRp50TAVOahNvuxe_r-U3rUAac-mmLGasF9w42qPuRu7dsry4JoA_BjfFqwHgEcUxwD3l4A6m2aeAVtOnHFvz_sPuCwzTpJ0LUgSCxfxZtYH2PUYeSzhJIxOXtf0Owzpvu6QloI_dmNSPjfOCdlAtPxKRHliE5NWhxyQSH1Hsej454v3tmrhfwd6Bd5PVlcvRJ98owU9e17rqNxk0tvJspAFn0g7laxxgn-uz62MGR9zNEw1zIRVFWrQQW4WNnv_e9hzk4oLiAAGTc3Hk2O_ApXKN0aMhjSqPDPP9t0jFRc4Fl-Lszhqk4vMPzUqFE4uywBBGRHIPm_KizjyD2LAASNHUyquR-PwRVpenkOqkNYeG8o_ikhVzzfjeBQ2V2zH2dMIgugMc0EzsEwsUhIrIQrg89V2FIukgiitcrC-oQ31e5EILB4zSkpam9GXbXqc4gOgIAzl2EwNCXlxSSaN-8U-jkAIJk9zERdB_yFwsrcD7InhqTDSmA__c5nOmfMecSRvQeRl-SL7Ex5OuqKRCASEhf7v16cXiNN2-DNcB38aYVyFHJOx5LPGlRbjkeP_6beKB6i6rJfcvc_w45oSJEaTv44jYnkkIwVvyUh28RKSRvK8wnB3sSgdDEHjJUOjwiwCpJVo8DkUjXO8KVI0lmnZcBIqscMpReKXpc12LVVchKQi66yAmyYoh27CSAurtJSmVWeo4wWGbAXNVmntUPtYypsmWOdHHMcn5Vr5Xdg2zYyjVGqTIr4OyecQZ8QVaXiWL3GC3dT8igC9JUHPqIlcx-k34dXVocd2x3pTOxAM_5f3zszN2SfG_VCF1mShV-Pb5edS4dbPza-96y9vHNt50-jdFZ8amTetZtCfAHmC1IfYDRtN12e3HKDGyCcdOHunSaoHR0-tip5JJSRsG342MLSOjZqHLHG59f37yVjwaczk5kJWQ4uqAzBeN3bdfNdgbD8JcECr-4YXdShJYLEws3GqISIsQfa3_yiiYVFg-khfigyHNwV1q85n1ZaWSp6Clbdg_VepgB-qYBw98Dz68S4DGw4QyVe6j9G6tUiQK7foGi6za3U983Pi5Svg2LfGpdcN4Azzhk2pPzGrH-nIM-K3-OjOoqSqur6LEaf-Pz60spJzCnW9EHP_91ZkNFDz4--Hb3GU-1Yh8zFTFiE_kQ74VKztkkS07jkom75fY_7teYG8qVpFhfVKXDDIdoZkT21oKmW2C_vuCyWnyuILJL8McSolnzUTTvgcQ02hpWC1A24mopoxX2qB6XnLwr7rHUmAIKEIlhRRk5AbqnRy9nknaSvDUOWXdrODSkX-QtwiSQodwPlj6apFT7nRzrb90TkYwelbd1sKqrk06hfyJoycJv859DexBBbmTVKxCq8uqbNZvQdl2izVj9Mg6aILgNhIyZAWQfa4A8JNQ6Yd-25gvIBbInJgqrYFJaZ28x61PIbFNOxFTs-MLMotjEW075nbMefERut4Hn8IAoipAddr2WCnOioqvIisrbRJ3fwrtjnotxtVIKbPTlNe6DSX9_GsHOizo2Bu9WP3XaNquRLaE2JMhThtqU5jEg1k-sotHMwNZhfibEPdIUhrZFDWbmD6pzQ7o-uNXllEG2MPOcBe4crCjClGBrftNTPFPZFUjJvKycQ-N2R6Nw3rpgmpeJpMw1H3gc2N_mB3xMb0paJehNbB4kYFoJ7AxtJzCyyiz6VqoQJHgqU0SycRU2YDWFA75di7BMIQgnHuXPCzBrvHJVDLqpfi5vkSWXvPXjcrxpSkwEWIG7jLN00xROUSTzi7eVBjMzqifN2IUlAbH8hfmqHWlRQ1QRdpeTGBW9CQH8iq-1jS69QMbK0iUkxvPTPnO0IEgiDowVjdF4XKc_pVnKK0n0fsFHAdGQt5NrHf1e6bqVRndSYL6Go6FUfYsDA-9r3rWcdn5v-1fS8Xf6MaAfqyN9DjOMNvvVcyRBqj3Mu1BW3hN12RPPqUgAlLAgo_a4V-i8s9OriLEbz2Obghuf5OCpmj6sokA8O0Qy9fckeZgNQw9ZjnQqyJfDEGFiZHZE2OXcGMrMJfjv_3dLpQ62zXDpuCjCLG44IlOHudd63S_ed56MFzZSKpRGGDlMhMNOAKRXyucQPruodKLFsCe0TkUUs0UjjArKMIx1TEbvqraCAks34StaBB_L9_oltG4_5D9rIDR5mj5JoHS-JZztAwwXzLyYgJjw5YTeAvPAmkzPgKgcwh_w3IqSPOj_e0w97hWMVPLLl_-tGIVB6TmbXV0xPCaRhQckAzEXILPn-9Uq1pX44l5MxDgHDrtf6PwHtBHNbM-ONT_JU3sPhAISIF0fqcGouE1NIkkZa2uELKtNkVhqlNDmgy-394oEwayrNciw2V9-kbpJQpujTwilI03yuvbqepWurACVIgCYeAGP7zwXR1PhV5A1KmwQJvWlzwKX5wlXQRDvFSzwODUoaZOuD0hvscUL0UdaocCrX6HMK-wMg-ohnAO5mAOGWVakCPHN4ZJVL0gC16WFH-I_CFP-0XXw61ULYDsnB3adgQSDESrjFCTIrrU1l2NIQYLWpXoGCZ3B25yv1gwN1THYaV9M6xAb-WW3acmKTO78fm_HJS1I3auxc-_E-A89PWXAdPJlBvjhtAWjCzDjp4QEquce56fBmzbj8SoOsr0Wpq4RNu3L70DRSoRxVy1gVP2lLa-7m0dM73U6uzePixhEowzsECcbSZ3KXeL4cmcWmtJlj6yZ7BO6ISk4OnCt7CLPPWJtWmNFbL9tCQ3VaI8xft0yTdwSKyxAAXIB5chfcvQIbB1iIChNgW-hUMbsZOqO2OPgDqsz-7YmOKklHQvGV9xZw4vZvKMqZw1B0MHARB5QlOJ8GP_AXawl-bsh74F3zfr4ySxsugvUfTfxcWHC_yIslZJHA_ClF3pKsfHfOWHz4RUzNqBGvsXT44IpHmkLRCnXx6AZY6ipU22I_bfZHjI_zfdtjKMbZ4JMmkPGYUDAbZ0e4OBCKoJ4jlDM9eL14530oYaWP8SsqAJPcCc1DSpVdAlzWdqdqLQ6zTjxXIZq_bvvA8H7_gqJZXc3xRUZPnYdvV47JLzKPIaka-etbDy3uL-5h1czObgsIxcQrZoZ2j5jPAINM4E85HwusweBfE_oUPGrOjIdKXYv_xuar5qVksuLMvKAWt6BfIFPGAGjNwHXFooAjiwxmK7eD3PJqnHehgyJGkvKuYPV8Tdos_KnXqYfdRvGlMKlGyi2-sWqfDZVcBEzkRvb1Re1yvBCMKbJqZYP65_2Q4bcA-79i56XTSa_TWF2sUgVuxIXX23mR-lHCGiymy7r4rCtwukHMTgVyc4nfVwUJEE6H37GIcOGmQ2PVViW2alkI2ZfNns-Og-Jgysk9ErsJMlwlzdEQglXCm7cZdHNbs8sS2ICbUKHF6AqLC10tXm9jlSjY-4I1RVeIPMzfkBAyNPeZL0QEVHW2Jv6jBYd3-RldIAAAAAAAAAAAAACxAYHyYt"
         }
       }
     ]
@@ -492,6 +2272,61 @@
         }
       }
     ],
+    "evidence_hash": {
+      "description": "evidence_hash = \"sha256:\" + hex(SHA-256(canonical)), where canonical is the RFC 8785 canonical JSON of the record examined (§5.3, §9.3). A record that is a JSON string is hashed in its canonical JSON form, quotes and escapes included.",
+      "cases": [
+        {
+          "name": "an object: the Proof a Challenge returned",
+          "record": {
+            "atp_metadata": {
+              "spec_version": "0.3.0",
+              "system_uri": "https://exchange.example.com/systems/a1b2b3",
+              "system_type": "agent",
+              "task_id": "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a"
+            },
+            "invocation": {
+              "input": "Summarize the attached report."
+            },
+            "outcome": {
+              "response": "The report finds three open issues."
+            },
+            "dependencies": [],
+            "timestamp": "2026-12-07T10:30:00.123Z"
+          },
+          "canonical": "{\"atp_metadata\":{\"spec_version\":\"0.3.0\",\"system_type\":\"agent\",\"system_uri\":\"https://exchange.example.com/systems/a1b2b3\",\"task_id\":\"1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a\"},\"dependencies\":[],\"invocation\":{\"input\":\"Summarize the attached report.\"},\"outcome\":{\"response\":\"The report finds three open issues.\"},\"timestamp\":\"2026-12-07T10:30:00.123Z\"}",
+          "evidence_hash": "sha256:154d7125aee9a5963dfa5053887ab138b243fe4b65c5d3a6a868062775616f82"
+        },
+        {
+          "name": "a string: hashed as canonical JSON, with its quotes",
+          "record": "report-2026-12-07.pdf",
+          "canonical": "\"report-2026-12-07.pdf\"",
+          "evidence_hash": "sha256:ae8516840ecab498868ad06b172304489b3fce4d05d68909a90ad033143d1aa6"
+        },
+        {
+          "name": "a string with characters that canonical JSON escapes",
+          "record": "line 1\nline \"2\" — fin",
+          "canonical": "\"line 1\\nline \\\"2\\\" — fin\"",
+          "evidence_hash": "sha256:21796d1cc5143ee03d4c741eb31156cef2fff7b68ec2ea34c9f9f05d185e8892"
+        },
+        {
+          "name": "an array",
+          "record": [
+            "a",
+            1,
+            null,
+            true
+          ],
+          "canonical": "[\"a\",1,null,true]",
+          "evidence_hash": "sha256:cd94c31848337491be72ddd94b6823b7d0d074c690df880a0cb2a1595a05189e"
+        },
+        {
+          "name": "a number",
+          "record": 1.0,
+          "canonical": "1",
+          "evidence_hash": "sha256:6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b"
+        }
+      ]
+    },
     "negative": [
       {
         "name": "missing assessor_signature",

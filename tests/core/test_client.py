@@ -391,11 +391,11 @@ class TestATPClientCommit:
             mock_get_client.return_value = mock_http_client
 
             await atp_client.create_commit(
-                system_id="sys", task_id=TASK_ID, proof_sketch=proof_sketch
+                system_id="test-system-id", task_id=TASK_ID, proof_sketch=proof_sketch
             )
 
             payload = mock_http_client.post.call_args[1]["json"]
-            assert payload["system_id"] == "sys"
+            assert payload["system_id"] == "test-system-id"
             assert payload["task_id"] == TASK_ID
             assert "proof" in payload  # the serialized ProofSketch
             assert "proof_hash" in payload  # the ephemeral proof hash
@@ -406,13 +406,15 @@ class TestATPClientCommit:
             assert payload["proof"]["timestamp"] == "2026-02-07T10:30:00Z"
             assert payload["proof"]["atp_metadata"]["spec_version"] == "0.2.1"
             assert payload["proof_hash"] == compute_proof_hash(
-                "http://test.example.com/systems/sys",
+                "http://test.example.com/systems/test-system-id",
                 TASK_ID,
                 proof_sketch.cryptography.invocation_hash,
                 proof_sketch.cryptography.outcome_hash,
                 proof_sketch.cryptography.dependencies_hash,
                 "2026-02-07T10:30:00Z",
+                spec_version="0.2.1",
             )
+            assert "classification_hash" not in payload["proof"]["cryptography"]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("bad_task_id", ["test-task-id", TASK_ID.upper()])
@@ -421,7 +423,7 @@ class TestATPClientCommit:
         with patch.object(atp_client, "_get_client") as mock_get_client:
             with pytest.raises(ATPCommitError, match="version 4 UUID"):
                 await atp_client.create_commit(
-                    system_id="sys", task_id=bad_task_id, proof_sketch=proof_sketch
+                    system_id="test-system-id", task_id=bad_task_id, proof_sketch=proof_sketch
                 )
             mock_get_client.assert_not_called()
 
@@ -430,7 +432,7 @@ class TestATPClientCommit:
         other = "0b6d2e91-4c8f-4c1a-9e57-3f2a8d1b7c44"
         with pytest.raises(ATPCommitError, match="does not equal"):
             await atp_client.create_commit(
-                system_id="sys", task_id=other, proof_sketch=proof_sketch
+                system_id="test-system-id", task_id=other, proof_sketch=proof_sketch
             )
 
     @pytest.mark.asyncio

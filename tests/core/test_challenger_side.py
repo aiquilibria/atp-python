@@ -15,7 +15,7 @@ from atp.core.identity import RegisteredKey, StaticResolver
 from atp.core.models import Proof, System
 from atp.core.signed_requests import RequestVerifier, from_jsonrpc_params
 from tests.conftest import TEST_SIGNING_KEY
-from tests.core._factory import make_proof
+from tests.core._factory import make_proof, sketch_of
 
 TASK_ID = "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a"
 TARGET = "a1b2b3"
@@ -43,11 +43,14 @@ def _system(system_id: str, ttl: int | None = 90 * 86400) -> System:
 
 
 def _commit(proof: dict | None = None, timestamp: datetime | None = None):
-    crypto = (proof or {}).get("cryptography", {})
+    if proof is not None:
+        return SimpleNamespace(
+            proof_sketch=sketch_of(proof), status=SimpleNamespace(value="confirmed")
+        )
     return SimpleNamespace(
         proof_sketch=SimpleNamespace(
             atp_metadata=SimpleNamespace(task_id=TASK_ID),
-            cryptography=SimpleNamespace(**crypto),
+            cryptography=SimpleNamespace(),
             timestamp=timestamp or datetime.now(UTC),
         ),
         status=SimpleNamespace(value="confirmed"),

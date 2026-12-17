@@ -69,6 +69,7 @@ def test_proof_hash(case):
             case["outcome_hash"],
             case["dependencies_hash"],
             case["timestamp"],
+            spec_version="0.2.1",
         )
         == case["proof_hash"]
     )

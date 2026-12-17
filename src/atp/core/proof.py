@@ -13,8 +13,13 @@ from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from atp.core.hashing import compute_dependencies_hash, hash_with_prefix
+from atp.core.hashing import (
+    compute_classification_hash,
+    compute_dependencies_hash,
+    hash_with_prefix,
+)
 from atp.core.models import (
+    DEFAULT_CLASSIFICATION,
     ATPMetadata,
     Capability,
     Cryptography,
@@ -141,7 +146,10 @@ def build_proof(
         outcome: Recorded outcome (see ``build_outcome``).
         ttl_seconds: How long the Proof is retained locally.
         system_type: ``"agent"``, ``"toolbox"``, or ``"construct"``.
-        classification: Task classification (spec §6.1).
+        classification: Task classification (spec §6.1). Every Proof carries one;
+            without it the Task is recorded as ``unclassified``
+            (``DEFAULT_CLASSIFICATION``). It is hashed into ``classification_hash``
+            and so into ``proof_hash`` (§5.5): set it here, not after.
         dependencies: Declared dependencies (spec §8.4).
         timestamp: Task completion time (default: now).
         created_at: When the Proof is stored (default: ``timestamp``).
@@ -150,13 +158,14 @@ def build_proof(
     timestamp = timestamp or datetime.now(UTC)
     created_at = created_at or timestamp
     deps = list(dependencies)
+    metadata = ATPMetadata(
+        system_uri=system_uri,
+        system_type=system_type,
+        task_id=task_id,
+        classification=classification or DEFAULT_CLASSIFICATION,
+    )
     return Proof(
-        atp_metadata=ATPMetadata(
-            system_uri=system_uri,
-            system_type=system_type,
-            task_id=task_id,
-            classification=classification,
-        ),
+        atp_metadata=metadata,
         invocation=invocation,
         outcome=outcome,
         dependencies=deps,
@@ -164,6 +173,7 @@ def build_proof(
             invocation_hash=hash_with_prefix(invocation),
             outcome_hash=hash_with_prefix(outcome),
             dependencies_hash=compute_dependencies_hash(deps),
+            classification_hash=compute_classification_hash(metadata.classification_record()),
         ),
         timestamp=timestamp,
         storage=ProofStorage(

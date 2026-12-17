@@ -19,13 +19,18 @@ from atp.core.exceptions import (
     ATPVerificationError,
 )
 from atp.core.hashing import (
+    JSONTextError,
     canonical_json,
     canonical_timestamp,
+    compute_classification_hash,
     compute_data_hash,
     compute_dependencies_hash,
     compute_proof_hash,
     dependency_to_proof_entry,
     hash_with_prefix,
+    parse_json,
+    parse_timestamp,
+    proof_hash_formula,
 )
 from atp.core.identity import (
     ExchangeResolver,
@@ -92,7 +97,7 @@ from atp.core.storage import InMemoryProofStore, ProofStore, SQLiteProofStore
 from atp.core.transport import TransportSecurityError, pq_ssl_context
 from atp.core.ucan import Delegation, Invocation, decode_token
 from atp.core.utils import ATPResponseWrapper, ATPTaskContext, atp_response, atp_task
-from atp.core.verification import verify_outcome, verify_proof
+from atp.core.verification import check_sketch, verify_outcome, verify_proof
 
 __all__ = [
     # Client
@@ -127,6 +132,11 @@ __all__ = [
     "compute_proof_hash",
     "dependency_to_proof_entry",
     "hash_with_prefix",
+    "compute_classification_hash",
+    "proof_hash_formula",
+    "parse_json",
+    "parse_timestamp",
+    "JSONTextError",
     # Models — proof sketch (committed to Exchange)
     "ATPMetadata",
     "Capability",
@@ -170,6 +180,7 @@ __all__ = [
     # Verification
     "verify_outcome",
     "verify_proof",
+    "check_sketch",
     "is_valid_task_id",
     "new_task_id",
     # Keys and identity (v0.3 §4.6, §13.3)

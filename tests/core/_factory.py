@@ -3,10 +3,22 @@
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
-from atp.core.hashing import compute_dependencies_hash, hash_with_prefix
+from atp.core.hashing import (
+    compute_classification_hash,
+    compute_dependencies_hash,
+    hash_with_prefix,
+)
 from atp.core.identity import RegisteredKey
 from atp.core.keys import SigningKey
-from atp.core.models import ATPMetadata, Cryptography, Dependency, Proof, ProofStorage
+from atp.core.models import (
+    DEFAULT_CLASSIFICATION,
+    ATPMetadata,
+    Cryptography,
+    Dependency,
+    Proof,
+    ProofSketch,
+    ProofStorage,
+)
 from atp.core.proof import build_invocation, build_outcome
 from atp.core.signed_requests import SignedEnvelopes, challenge_invocation, with_jsonrpc_params
 
@@ -25,7 +37,12 @@ def make_proof(
     outcome = build_outcome(response)
     deps = dependencies or []
     return Proof(
-        atp_metadata=ATPMetadata(system_uri=system_uri, system_type="agent", task_id=task_id),
+        atp_metadata=ATPMetadata(
+            system_uri=system_uri,
+            system_type="agent",
+            task_id=task_id,
+            classification=DEFAULT_CLASSIFICATION,
+        ),
         invocation=invocation,
         outcome=outcome,
         dependencies=deps,
@@ -33,6 +50,7 @@ def make_proof(
             invocation_hash=hash_with_prefix(invocation),
             outcome_hash=hash_with_prefix(outcome),
             dependencies_hash=compute_dependencies_hash(deps),
+            classification_hash=compute_classification_hash(DEFAULT_CLASSIFICATION),
         ),
         timestamp=now,
         storage=ProofStorage(
@@ -40,6 +58,18 @@ def make_proof(
             ttl_days=max(int(expires_in.total_seconds()) // 86400, 0),
             expires_at=now + expires_in,
         ),
+    )
+
+
+def sketch_of(proof: dict, **hash_overrides) -> ProofSketch:
+    """The Proof Sketch committed for a Proof given as raw JSON, as the Exchange serves it."""
+    return ProofSketch.model_validate(
+        {
+            "atp_metadata": proof["atp_metadata"],
+            "dependencies": proof["dependencies"],
+            "cryptography": {**proof["cryptography"], **hash_overrides},
+            "timestamp": proof["timestamp"],
+        }
     )
 
 

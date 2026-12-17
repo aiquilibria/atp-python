@@ -16,6 +16,8 @@ from atp.core.identity import RegisteredKey
 from atp.core.keys import SigningKey
 from atp.core.models import DEFAULT_CLASSIFICATION, Dependency, Proof, System
 from atp.core.proof import build_invocation, build_outcome, build_proof
+from atp.core.signed_requests import SignedEnvelopes, invoke, with_jsonrpc_params
+from atp.core.ucan import sign_invocation
 from tests.core._factory import (
     CHALLENGER_DID,
     CHALLENGER_KEY,
@@ -431,3 +433,114 @@ async def test_policy_sees_the_public_registration_at_another_exchange(store, ex
     assert seen == [(REGISTERED, "did:web:other.example.org:systems:c9d8e7")]
     exchange.get_public_system.assert_awaited_once_with("https://other.example.org/systems/c9d8e7")
     exchange.get_system.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# Only a Challenge releases a Proof (§10, §12.2): cmd, sub, aud, no delegations
+# ---------------------------------------------------------------------------
+
+TARGET_DID = "did:web:exchange.example.com:systems:a1b2b3"
+OTHER_DID = "did:web:exchange.example.com:systems:5e7f9a"
+
+
+def _signed(invocation, task_id: str = TASK_ID) -> dict:
+    return {
+        "jsonrpc": "2.0",
+        "method": "atp.challenge",
+        "params": with_jsonrpc_params({"task_id": task_id}, SignedEnvelopes.of(invocation)),
+        "id": 1,
+    }
+
+
+def _invocation(**overrides):
+    now = int(time.time())
+    fields = {
+        "iss": CHALLENGER_DID,
+        "sub": TARGET_DID,
+        "aud": TARGET_DID,
+        "cmd": "/atp/challenge",
+        "args": {"task_id": TASK_ID},
+        "iat": now,
+        "exp": now + 300,
+    }
+    fields.update(overrides)
+    return sign_invocation(CHALLENGER_KEY, **fields)
+
+
+async def test_signed_challenge_built_by_hand_is_served(handler):
+    """The control for the refusals below: the same request with nothing changed."""
+    response = await handler.handle(_signed(_invocation()))
+    assert response["result"]["atp_metadata"]["task_id"] == TASK_ID
+
+
+async def test_challenge_without_aud_is_served(handler):
+    response = await handler.handle(_signed(_invocation(aud=None)))
+    assert response["result"]["atp_metadata"]["task_id"] == TASK_ID
+
+
+@pytest.mark.parametrize("cmd", ["/crm/contacts/read", "/atp", "/atp/challenge/x", "/"])
+async def test_signed_request_with_another_cmd_releases_no_proof(handler, store, cmd):
+    """A registered system's signature over {"task_id"} for another command is no Challenge."""
+    store.get_record = AsyncMock(side_effect=AssertionError("the store must not be read"))
+    response = await handler.handle(_signed(_invocation(cmd=cmd)))
+    assert response["error"]["code"] == -32006
+    assert "result" not in response
+    assert "/atp/challenge" in response["error"]["data"]["reason"]
+
+
+async def test_request_signed_with_invoke_for_another_cmd_is_32006(handler):
+    invocation = invoke(
+        CHALLENGER_KEY,
+        iss=CHALLENGER_DID,
+        aud=TARGET_DID,
+        cmd="/crm/contacts/read",
+        args={"task_id": TASK_ID},
+    )
+    response = await handler.handle(_signed(invocation))
+    assert response["error"]["code"] == -32006
+
+
+async def test_challenge_whose_sub_is_not_the_target_is_32006(handler):
+    response = await handler.handle(_signed(_invocation(sub=OTHER_DID)))
+    assert response["error"]["code"] == -32006
+    assert "sub" in response["error"]["data"]["reason"]
+
+
+async def test_challenge_whose_sub_is_not_the_target_and_has_no_aud_is_32006(handler):
+    response = await handler.handle(_signed(_invocation(sub=OTHER_DID, aud=None)))
+    assert response["error"]["code"] == -32006
+
+
+async def test_challenge_whose_aud_is_not_the_target_is_32006(handler):
+    response = await handler.handle(_signed(_invocation(aud=OTHER_DID)))
+    assert response["error"]["code"] == -32006
+    assert "addressed to" in response["error"]["data"]["reason"]
+
+
+async def test_refused_request_does_not_consume_the_nonce_of_a_later_challenge(handler):
+    refused = await handler.handle(_signed(_invocation(cmd="/crm/contacts/read")))
+    assert refused["error"]["code"] == -32006
+    served = await handler.handle(_signed(_invocation()))
+    assert "result" in served
+
+
+# ---------------------------------------------------------------------------
+# The request body is parsed strictly (spec §5.3)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda body: body.replace('"jsonrpc"', '"jsonrpc":"1.0","jsonrpc"', 1),
+        lambda body: body.replace('"id": 1', '"id": 1, "x": "\\ud800"', 1),
+        lambda body: body.replace('"id": 1', '"id": 1, "x": 9007199254740993', 1),
+    ],
+    ids=["duplicate member", "lone surrogate", "integer beyond 2^53 - 1"],
+)
+async def test_body_that_canonical_json_refuses_is_a_parse_error(handler, mutate):
+    body = json.dumps(_request())
+    assert (await handler.handle(body))["result"]
+    changed = mutate(json.dumps(_request()))
+    response = await handler.handle(changed)
+    assert response["error"]["code"] == -32700
