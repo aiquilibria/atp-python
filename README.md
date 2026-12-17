@@ -359,7 +359,99 @@ committed (`stream_mismatch` says why the agent's stream does not match its reco
 is `null`). The event `run_task` with `"stream": true` answers with it
 (`Construct.stream_event`).
 
-**Shell recipe** (short term; a connector is the roadmap design).
+**Local servers** (a Construct on its principal's computer). A route of kind `stdio` is an
+MCP server the Construct starts itself as a child process and speaks to over the child's
+standard input and output. It has no network port: the Construct is its only client.
+`atp-construct serve` runs them; a hosted Construct refuses a configuration that has one.
+
+```json
+{"cmd": "/shell", "local": "shell", "cwd": "~/work/project", "env": {"PATH": "/usr/bin:/bin"}}
+{"cmd": "/files", "local": "files", "cwd": "~/work/project"}
+{"cmd": "/git", "description": "Git tools",
+ "stdio": {"command": "/usr/local/bin/git-mcp", "args": ["--stdio"], "cwd": "~/work/project",
+           "env": {"GIT_TERMINAL_PROMPT": "0"}, "timeout": 60}}
+```
+
+| Member | Meaning |
+|---|---|
+| `stdio.command` | The program: an absolute path, or a name looked up on the `PATH` given in `env` (else the system default). The Construct's own `PATH` is not used. |
+| `stdio.args` | Its arguments, a list of strings (default: none). |
+| `stdio.cwd` | The folder it starts in. Required; it must exist. `~` is expanded; in a grants file a relative path is taken from the file's folder. |
+| `stdio.env` | Its environment, name to value (default: empty). The process gets exactly these variables. |
+| `stdio.timeout` | The longest it may stay silent while a request is in flight, in seconds (default 30). |
+| `local` | `"shell"` or `"files"`: a built-in server, with `cwd`, `env`, and `timeout` beside it in the entry. Shorthand for the `stdio` route that runs `python -I -m atp.construct.servers.shell` (or `.files`) with the Construct's Python interpreter. |
+
+- **One process per Task.** The first call or listing of the route within a Task `R` starts
+  one process for that Task and route, in its own session and process group. Calls to it
+  are made one at a time. It serves the whole server, as `mcp` without `tool` does: the
+  tools the process lists, under their exact names, with `{name, arguments}` as the MCP
+  binding's `args`.
+- **Nothing of the Construct's environment is passed on.** The Construct's environment
+  holds the Exchange API key, its key settings, and the credentials of proxied services
+  (`ATP_SECRET_*`); a local server sees none of it, only the variables listed in `env`.
+- **Messages during a call** are handled as a streamed upstream response is (§7.8, "Streams"
+  below): every message is recorded in the use's `outcome.stream`; notifications are
+  forwarded to a caller that accepts a stream, each stored first (progress only with the
+  caller's progress token); a request from the server is refused with `-32601` and recorded
+  with the refusal. What the process writes to standard error goes to the Construct's log
+  (logger `atp.construct.stdio`), never to a record or a caller.
+- **When the Task closes** (`close_task`, its deadline, or the Construct's shutdown), the
+  process group is sent `SIGTERM`, and `SIGKILL` if any of it is left after
+  `local_server_grace_seconds` (default 5). Background processes a tool started end with
+  it. `R` is committed after its processes are gone. If the Construct itself is killed
+  outright (`SIGKILL`, a power loss), it cannot end them: a server then ends when it
+  notices its input has closed (the built-in ones do, and stop their jobs), but a
+  background process a tool started may be left running.
+- **If the process exits during a call**, stays silent past `timeout`, or the caller of a
+  streamed call goes away, the call is recorded as an error use (`outcome.error.code`
+  `server_exited` or `server_timeout`; `stream_interrupted` when messages of its stream
+  had been received) and what is left of the process group is ended. The next call starts
+  a fresh process, and its recorded outcome says so:
+  `"session": {"restarted": true, "start": 2, "previous": {"reason": "exited", "exit_code": 1,
+  "signal": null, "during": "<the use in flight, or null>"}}` (`reason` is `exited`,
+  `timed_out`, `interrupted`, `protocol_error`, or `failed_to_start`). Only that first use
+  after a restart carries `outcome.session`.
+- **A limit on processes.** At most `max_local_servers` (default 8) are held at once, over
+  all open Tasks. A call that would need one more is refused before it is recorded as a
+  use (JSON-RPC `-32603`, HTTP 503), and may be tried again when a Task has closed.
+
+The built-in servers use only the standard library:
+
+| Server | Tools |
+|---|---|
+| `shell` | `run` `{command, timeout?}` runs a command with `/bin/sh -c` in the folder and returns `{stdout, stderr, exit_code, timed_out, truncated}`; with a progress token each output line is sent as it is written. `start` `{command}`, `read_output` `{job_id, wait?}`, and `stop` `{job_id}` run long jobs, which end with the process. |
+| `files` | `read`, `write`, `list`, and `stat`, confined to the folder: a path that resolves outside it, by `..`, an absolute path, or a symbolic link, is refused. |
+
+**Safety.** A local server can do whatever its program can do in its folder with its
+environment, as the user who runs the Construct. Give each one only the folder and the
+variables it needs; do not point one at your home folder, and do not put credentials in
+`env` unless the tools need them (a tool's output is recorded). The process group is the
+Construct's reach: a program that detaches itself (`setsid`, `nohup` with a new session)
+outlives the Task. The shell runs any command its caller sends; narrow who may call it
+with the grant's `pol`, and prefer `files` when reading and writing files is enough.
+
+**Store, then commit** (a Proof archive). A computer that sleeps cannot answer Challenges,
+so a Construct that runs on one keeps its Proofs where a responder can answer for it.
+With an archive configured (`archive_url` and `archive_did` in the config file, or
+`ATP_CONSTRUCT_ARCHIVE_URL` and `ATP_CONSTRUCT_ARCHIVE_DID`; in code,
+`Construct(archive=HttpProofArchive(url, did, client=…, signer=…))`), every Proof — each
+use's and `R`'s — is uploaded to the archive after it is written to the Construct's own
+store and before its Proof Sketch is committed, so no committed Task lacks an archived
+Proof. The upload is `PUT {archive_url}/proofs/{task_id}` with the Proof exactly as stored
+and a signed request (`ATP-Invocation`, `cmd` `/atp/proofs/put`, `args` binding the body by
+digest, `aud` the archive's DID); `deploy/aws/HOSTED.md` states the contract. An upload
+that fails is retried for `hold_seconds`; if it still fails, nothing is committed and the
+call fails with a retryable error (`ProofNotArchivedError`: JSON-RPC `-32603`, HTTP 503).
+For a use, the result is not returned; for a streamed use, the stream ends with the error
+in place of the final message. The upload and then the commit are retried in the
+background, as a pending commit is, and `close_task` may be called again for an `R` left
+uncommitted. The server did act on a use that fails this way: the record of it is
+committed once the archive is reachable. Without an archive (the default, and always when
+hosted) nothing changes. `DirectoryProofArchive(folder)` keeps Proofs in a folder, for
+tests.
+
+**Shell recipe** for a hosted Construct (short term; a connector is the roadmap design; a
+Construct on your own computer uses the local `shell` server above instead).
 `examples/shell_mcp_server.py` is a small shell MCP server on the official MCP Python SDK
 (`pip install 'atp-python[examples]' uvicorn`; in `mcp` 2.x `FastMCP` is named
 `MCPServer`, and stateless Streamable HTTP is `streamable_http_app(stateless_http=True)`).
@@ -510,9 +602,18 @@ given. Errors print one line and exit with status 1.
   "registration": {"system_id": "a1b2b3", "system_uri": "https://exchange.example.com/systems/a1b2b3",
                    "did": "did:web:exchange.example.com:systems:a1b2b3", "registered_at": "…"},
   "previous_keys": [],
-  "lenient_hosts": []
+  "lenient_hosts": [],
+  "archive_url": "https://archive.example.com",
+  "archive_did": "did:web:exchange.example.com:systems:archive",
+  "max_local_servers": 8,
+  "local_server_grace_seconds": 5
 }
 ```
+
+`archive_url` and `archive_did` (optional, both or neither; `ATP_CONSTRUCT_ARCHIVE_URL` and
+`ATP_CONSTRUCT_ARCHIVE_DID` take precedence) name a Proof archive: every Proof is uploaded
+there before it is committed ("Store, then commit" above). `max_local_servers` and
+`local_server_grace_seconds` (optional) bound the local servers of the grants file.
 
 `lenient_hosts` (or `ATP_CONSTRUCT_LENIENT_HOSTS`) names the lenient address's hostnames;
 `serve` itself accepts only ML-KEM, so a lenient hostname needs a TLS terminator in front
@@ -529,7 +630,10 @@ with `openapi` — a URL, or a file path relative to the grants file — the HTT
 OpenAPI document describes, `url` then optional as its base URL), `mcp` (an MCP server:
 `tool`, or without `tool` the whole server), or `link` (an ATP-compliant Toolbox or Agent,
 `did` and `transport` `http`, `mcp`, or `a2a`; over `mcp` without `tool`, the whole
-Toolbox). `pol` and `max_depth` are the defaults access to the server is given with. Each
+Toolbox), `stdio` (a local server: an MCP server started as a child process, one per Task,
+with `command`, `args`, `cwd`, `env`, `timeout`), or `local` (`"shell"` or `"files"`, a
+built-in local server, with `cwd`, `env`, `timeout` beside it; see "Local servers" above).
+`pol` and `max_depth` are the defaults access to the server is given with. Each
 entry of `agents` is either an ATP agent, `{"did": …}`, or an agent that is not
 ATP-compliant, `{"token": {"label": …, "lenient": false}}` (never both), with optional
 `url` and `transport`.

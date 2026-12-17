@@ -207,7 +207,7 @@ digits of its SHA-256, `atp.construct.aws.kms_kid`); `ATP_API_KEY_PARAMETER` is
 | `ExchangeUrl` | — | Organization output `ExchangeUrl` |
 | `ChallengeProbability` | `0` | Probability of challenging the agent at each close, `0`–`1` |
 | `MemorySize` | `512` | Function memory (MB), 128–10240 |
-| `Routes` | `[]` | JSON list of routes, as in `atp.construct.routes_from_config` (a CloudFormation parameter holds at most 4 KB): each route is one attached server at one command, served at the MCP endpoint `https://<Hostname>/<ConstructId>/mcp<cmd>`; a route's `secret` names a parameter under `/atp/<UserId>/<ConstructId>/`; a proxied API's `openapi` document is given by URL |
+| `Routes` | `[]` | JSON list of routes, as in `atp.construct.routes_from_config` (a CloudFormation parameter holds at most 4 KB): each route is one attached server at one command, served at the MCP endpoint `https://<Hostname>/<ConstructId>/mcp<cmd>`; a route's `secret` names a parameter under `/atp/<UserId>/<ConstructId>/`; a proxied API's `openapi` document is given by URL; a local server (`stdio`, `local`) is refused when the function starts, since it needs a process on the member's computer |
 | `ProofTtlSeconds` | `2592000` | The registered `proof_ttl_seconds` (30 days). Integer, 86400–315273600; at most `(ProofRetentionDays − 1) × 86400` of the organization stack (below) |
 | `LenientHostname` | `""` | Organization output `LenientHostname`: serve the Construct on the lenient address too. Empty: strict address only. |
 | `RegistrarArn` | `""` | IAM principal (for example a role in the Exchange account) allowed `lambda:InvokeFunction`, for the registration and key change below. Empty: invoke from inside the account (for example through `OrganizationAccountAccessRole`). |
@@ -743,6 +743,72 @@ Caveats: the public address is protected only by the secret; one shell serves ev
 Task (state carries over, nothing is cleaned up when a Task closes); the tunnel provider
 terminates TLS and sees commands and output; the shell keeps no record of its own (the
 Construct's uses are the record).
+
+## Proof archive for local Constructs (client contract)
+
+A Construct that runs on a member's computer (`atp-construct serve`, with local servers)
+cannot answer Challenges while the computer sleeps. Its Proofs are stored in the
+organization's hosting account, and a responder there answers `atp.challenge` for it.
+This section states what such a Construct sends; the store and the responder are not part
+of these templates yet. A hosted Construct does not use an archive, and refuses routes of
+kind `stdio` and `local` (`ATP_ROUTES` with one fails at start with a validation error
+naming the route): local servers need a process on the member's computer.
+
+**Store, then commit.** For every Task it records — each use, and `R` — the Construct
+writes the Proof to its own store, uploads it, and only then commits the Proof Sketch to
+the Exchange. If the upload does not succeed, it commits nothing for that Task and fails
+the call; it retries the upload, then commits. A committed Task therefore always has an
+archived Proof. The archive must answer success only once the Proof is stored durably.
+
+**Request.**
+
+```
+PUT {archive_url}/proofs/{task_id}
+Content-Type: application/json
+ATP-Invocation: <base64url UCAN invocation envelope>
+
+<the Proof>
+```
+
+| Part | Value |
+|---|---|
+| `archive_url` | The Construct's setting (`archive_url`, or `ATP_CONSTRUCT_ARCHIVE_URL`); a trailing `/` is dropped. Reached with ATP transport security (TLS 1.3, X25519MLKEM768, §7.7). |
+| `task_id` | The Task whose Proof this is: a use Task, or `R`. |
+| Body | The Proof exactly as the Construct stored it: the UTF-8 JSON bytes of the Proof (§5.1), the same bytes the Construct's own Challenge handler reads and returns as the `result` of `atp.challenge` (§12.2). The archive stores the bytes unchanged and the responder returns the JSON they hold, never re-derived. |
+| `ATP-Invocation` | A signed request in the HTTP binding (§7.5), signed with the Construct's registered ML-DSA-65 key. No `ATP-Proofs` header: there are no delegations. |
+
+The invocation's members:
+
+| Member | Value |
+|---|---|
+| `iss` | The Construct's DID. |
+| `aud`, `sub` | The archive's DID: the Construct's setting `archive_did` (`ATP_CONSTRUCT_ARCHIVE_DID`). |
+| `cmd` | `/atp/proofs/put` |
+| `args` | `{"digest": "sha256:<64 lowercase hex digits>"}`, the SHA-256 of the body's bytes (the HTTP binding's digest form). |
+| `meta.atp.caller_task_id` | The `task_id` of the path. |
+| `nonce`, `iat`, `exp` | A fresh nonce; `exp` at most 300 seconds after `iat`. |
+| `prf` | Empty. |
+
+**Checks the archive makes** before storing: the receiver checks of §7.5 (signature with a
+key of `iss` valid at `iat`, from `iss`'s published keys; `aud` is the archive; the time
+window; the nonce not seen before; `args` equal to the digest of the body received);
+`cmd` is `/atp/proofs/put`; the `task_id` of the path, `meta.atp.caller_task_id`, and the
+body's `atp_metadata.task_id` are equal; and the body's `atp_metadata.system_uri` is the
+system of `iss`. A Construct can store Proofs only as itself.
+
+**Responses.**
+
+| Status | Meaning | The Construct then |
+|---|---|---|
+| any `2xx` | Stored durably (a repeat with the same bytes is also `2xx`). | commits |
+| `408`, `429`, `5xx`, or no response | Not stored. | retries for `hold_seconds` (default 5), then fails the call and keeps retrying in the background with backoff |
+| `409` | Other bytes are already stored for this `task_id`. | does not commit; fails the call at once; retries in the background with backoff |
+| other `4xx` | Refused. | does not commit; fails the call at once; retries in the background with backoff |
+
+The response body is not read. A Proof is uploaded once: after a `2xx` the Construct
+notes it and a later commit retry does not upload again. Uploads for different Tasks may
+arrive concurrently and in any order relative to one another; for one Task, the upload
+always precedes its commit at the Exchange.
 
 ## Known limits
 
