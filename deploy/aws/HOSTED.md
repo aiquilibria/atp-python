@@ -1,4 +1,4 @@
-# Hosted Constructs on AWS: Template contract v4
+# Hosted Constructs on AWS: Template contract v5
 
 The Constructs of one aqlbr organization run in that organization's AWS member account
 (created by the Exchange in its AWS Organization). They are deployed from three plain
@@ -9,17 +9,19 @@ Every input is a template parameter; the runtime image is pulled by digest from 
 Exchange's ECR repository.
 
 Everything is pay-per-use: API Gateway, Lambda, DynamoDB on demand, S3, KMS (one key
-per member who hosts Constructs), EventBridge Scheduler; SSM Parameter Store standard
+per member who hosts Constructs, and one for the organization's Proof archive),
+EventBridge Scheduler; SSM Parameter Store standard
 parameters are free. There is no load balancer and no container service.
 
 ```
 client ──TLS (X25519MLKEM768)──▶ Exchange Caddy ──TLS passthrough, by SNI──▶
   API Gateway REGIONAL custom domain <org>.<parent> (TLS terminates here)
-    └─ base path <construct-id> ──▶ REST API of the Construct ──Lambda proxy──▶ atp-<construct-id>
+    ├─ base path <construct-id> ──▶ REST API of the Construct ──Lambda proxy──▶ atp-<construct-id>
+    └─ base path archive ──▶ REST API of the Proof archive ──Lambda proxy──▶ atp-archive
 
 non-ATP client ──TLS (any group)──▶ Exchange Caddy ──TLS passthrough, by SNI──▶
   API Gateway REGIONAL custom domain <org>.compat.<parent>     (only with LenientAccess)
-    └─ base path <construct-id> ──▶ the same REST API and function
+    └─ base path <construct-id> ──▶ the same REST API and function   (never the archive)
 ```
 
 Caddy never decrypts: it checks that the ClientHello offers X25519MLKEM768 and
@@ -54,14 +56,14 @@ and every other token (HTTP 403, JSON-RPC `-32007`).
 
 | File | Stack | One per | Capabilities |
 |---|---|---|---|
-| `atp-org.template.json` | organization | member account | none |
+| `atp-org.template.json` | organization | member account | `CAPABILITY_IAM` (from contract v5: the archive's role) |
 | `atp-user.template.json` | user | organization member who hosts Constructs | none |
 | `atp-construct.template.json` | Construct | Construct (same account and region) | `CAPABILITY_IAM` |
 
 Suggested stack names: `atp-org`, `atp-user-<user-id>`, and `atp-construct-<construct-id>`.
 A Construct stack takes the organization stack's and its member's user stack's outputs
 as parameters (no exports, so every stack can be updated independently). Each
-template's `Description` names its release and `template contract v4`; each has the
+template's `Description` names its release and `template contract v5`; each has the
 output `TemplateVersion`.
 
 ### Path layout
@@ -77,6 +79,9 @@ id at the Exchange, a lowercase UUID):
 | Credentials of a Construct's proxied services | `SecureString` `/atp/<user-id>/<construct-id>/<credential-name>` |
 | A Construct's items in the shared table | `pk` `<construct-id>#…` |
 | A Construct's Proofs in the shared bucket | `proofs/<construct-id>/<task-id>` |
+| The Proof archive's role | IAM path `/atp-construct-runtime/archive/` |
+| The Proof archive's items in the shared table | `pk` `archive#…` |
+| An archived Proof (a local Construct's, or its agent's) in the archive bucket | `proofs/<system-id>/<task-id>` |
 
 A *key owner* is a member for now. Shared Constructs (not in this contract) will each
 have a dedicated key each, under an owner segment that is never a UUID (for example
@@ -97,6 +102,22 @@ With `LenientAccess` `true`, also the REGIONAL custom domain
 certificate; logical id `LenientDomain`, condition `LenientOn`); a rule refuses
 `LenientAccess` `true` without `LenientCertificateArn`.
 
+Always, with no parameter to turn it on, the [Proof archive of local
+Constructs](#proof-archive-for-local-constructs): its bucket (`Archive`: not versioned,
+no Object Lock, SSE-KMS with `ArchiveKey` and a bucket key, all public access blocked,
+lifecycle expiration of `proofs/` after `ProofRetentionDays`, retained on deletion) and
+bucket policy (`ArchivePolicy`: TLS only; every `PutObject` must carry `If-None-Match`),
+its KMS key and alias (`ArchiveKey`, symmetric, rotated yearly, retained on deletion;
+`ArchiveKeyAlias` `alias/atp/<OrganizationSlug>/archive`), its function `atp-archive`
+(`ArchiveFunction`: `ImageUri` with the entry point `python -m atp.construct.archive_aws`,
+arm64, 512 MB, 29 s), role and policy (`ArchiveRole`, `ArchiveRolePolicy`) and log group
+(`ArchiveLogs`, 90 days), and its REST API (`ArchiveApi`: REGIONAL, default endpoint
+disabled, PQ policy, `STRICT`, binary media `*/*`; `ArchiveRootMethod`,
+`ArchiveProxyMethod`, `ArchiveProxyResource`, `ArchiveDeployment<hash of the release>`,
+`ArchiveStage` with throttling, `ArchiveApiInvokes`) mapped at the base path `archive`
+of `Domain` (`ArchiveMapping`), and on no other domain. Because the template creates a
+role, the organization stack needs `Capabilities=[CAPABILITY_IAM]`.
+
 | Parameter | Default | Meaning |
 |---|---|---|
 | `OrganizationSlug` | — | The organization's slug, a DNS label (`a-z`, `0-9`, inner `-`) |
@@ -106,6 +127,9 @@ certificate; logical id `LenientDomain`, condition `LenientOn`); a rule refuses
 | `ProofRetentionDays` | `31` | Days Proofs are kept: Object Lock's default retention (`COMPLIANCE`) and the lifecycle expiration of `proofs/`. Integer, 2–3650. The platform's setting (below); never change it on an existing stack. |
 | `LenientAccess` | `"false"` | `"true"` or `"false"`: whether the organization's Constructs also have the lenient address `<OrganizationSlug>.compat.<ParentDomain>` (see the caveat above). An org admin's setting. |
 | `LenientCertificateArn` | `""` | ACM certificate for the lenient hostname, in this member account and region (requested and validated as `CertificateArn` is). Required when `LenientAccess` is `"true"`. |
+| `ImageUri` | the release's image | The runtime image, by digest (as the Construct template's): the archive's function runs it with another entry point. Pass the release's `image_uri` on every change. |
+| `ArchiveRateLimit` | `50` | Requests per second API Gateway lets through to the archive (uploads and Challenges together); the rest are answered `429`. 1–10000. |
+| `ArchiveBurstLimit` | `100` | The burst it lets through. 1–5000. |
 
 | Output | Value |
 |---|---|
@@ -120,6 +144,10 @@ certificate; logical id `LenientDomain`, condition `LenientOn`); a rule refuses
 | `LenientHostname` | `<OrganizationSlug>.compat.<ParentDomain>`, or `""` when `LenientAccess` is `"false"` (pass to Construct stacks as `LenientHostname`) |
 | `LenientRegionalDomainName` | The lenient domain's API Gateway regional domain: Caddy's upstream for SNI `<OrganizationSlug>.compat.<ParentDomain>`. Present only when `LenientAccess` is `"true"`. |
 | `LenientRegionalHostedZoneId` | Its hosted zone id. Present only when `LenientAccess` is `"true"`. |
+| `ArchiveUrl` | `https://<OrganizationSlug>.<ParentDomain>/archive`: where local Constructs and their agents upload Proofs, and the `url` they register (where they are challenged) |
+| `ArchiveDid` | `did:web:<OrganizationSlug>.<ParentDomain>:archive`: the `aud` of uploads |
+| `ArchiveBucketName`, `ArchiveKeyArn` | The archive's bucket and the KMS key that encrypts it |
+| `ArchiveFunctionArn`, `ArchiveRestApiId` | The archive's function and REST API |
 
 ### User template
 
@@ -196,7 +224,7 @@ digits of its SHA-256, `atp.construct.aws.kms_kid`); `ATP_API_KEY_PARAMETER` is
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `ConstructId` | — | 1–40 of `a-z`, `0-9`, inner `-`: the path `/<id>`, the function `atp-<id>`. Never change it on an existing stack (it replaces every resource). |
+| `ConstructId` | — | 1–40 of `a-z`, `0-9`, inner `-`: the path `/<id>`, the function `atp-<id>`. Never change it on an existing stack (it replaces every resource). `archive` is refused (rule `ArchiveIsReserved`): that path, function name, and table prefix are the Proof archive's. |
 | `UserId` | — | User stack output `UserId`: the member who hosts the Construct |
 | `UserKeyArn` | — | User stack output `KeyArn` of the same member |
 | `ConstructName` | `""` | The registered system name (empty: the id) |
@@ -313,14 +341,14 @@ publishes:
 
 | Key | Content |
 |---|---|
-| `atp-python/X.Y.Z/atp-org.template.json` | Organization template |
+| `atp-python/X.Y.Z/atp-org.template.json` | Organization template; `ImageUri` defaults to the release's image |
 | `atp-python/X.Y.Z/atp-user.template.json` | User template |
 | `atp-python/X.Y.Z/atp-construct.template.json` | Construct template; `ImageUri` defaults to the release's image |
 | `atp-python/X.Y.Z/manifest.json` | Written last; its presence marks a complete release |
 
 ```json
 {
-  "template_contract": "3",
+  "template_contract": "5",
   "version": "X.Y.Z",
   "image_uri": "<account>.dkr.ecr.<region>.amazonaws.com/atp-construct-runtime@sha256:…",
   "image_digest": "sha256:…",
@@ -400,10 +428,13 @@ must not expire images a deployed release still names).
 
 ## Provisioning an organization
 
-1. `CreateStack` `atp-org` from `atp-org.template.json` with `OrganizationSlug`,
-   `ParentDomain`, `CertificateArn`, `ExchangeUrl`, and `ProofRetentionDays` (the
-   platform's setting), and, for lenient access, `LenientAccess=true` with
-   `LenientCertificateArn`. Read its outputs.
+1. `CreateStack` `atp-org` from `atp-org.template.json` with
+   `Capabilities=[CAPABILITY_IAM]`, `OrganizationSlug`, `ParentDomain`,
+   `CertificateArn`, `ExchangeUrl`, and `ProofRetentionDays` (the platform's setting),
+   and, for lenient access, `LenientAccess=true` with `LenientCertificateArn`. Leave
+   `ImageUri` at its default. Read its outputs. The Proof archive is then ready
+   (`ArchiveUrl`, `ArchiveDid`): an organization with only local Constructs needs
+   steps 1 and 4 and nothing else.
 2. For each member who hosts Constructs (once per member), `CreateStack`
    `atp-user-<user-id>` from `atp-user.template.json` with `UserId` and
    `OrganizationSlug`. Read its outputs; then write the member's Exchange API key to
@@ -491,22 +522,45 @@ change set:
    `TemplateURL=…/atp-python/<N+1>/<file>` and every parameter
    `UsePreviousValue=true` — **except `ImageUri`**: pass the `image_uri` of the
    release's `manifest.json` (or omit `ImageUri` so the new default applies;
-   `UsePreviousValue` would keep release N's image). Construct stacks need
+   `UsePreviousValue` would keep release N's image). The organization stack takes
+   `ImageUri` too (its archive function). Organization and Construct stacks need
    `Capabilities=[CAPABILITY_IAM]`. A parameter new in N+1 takes its default unless
    given. `ProofRetentionDays` and `ProofTtlSeconds` always keep their previous
    values.
 2. `DescribeChangeSet`: refuse to execute if any change has `Replacement` `True` or
-   `Conditional` for `Domain`, `State`, `Proofs` (organization), `Key` (user), or
-   `RuntimeRole` (Construct, outside a reassignment): a replaced key means a new
-   registered key, a replaced bucket or table loses Proofs. Within contract v4 logical
-   ids are stable; a release only replaces `Deployment<hash>` (so that the stage is
-   redeployed).
+   `Conditional` for `Domain`, `State`, `Proofs`, `Archive`, `ArchiveKey`
+   (organization), `Key` (user), or `RuntimeRole` (Construct, outside a reassignment):
+   a replaced key means a new registered key, a replaced bucket or table loses Proofs,
+   and without `ArchiveKey` the archived Proofs cannot be read. Within contract v5
+   logical ids are stable; a release only replaces `Deployment<hash>` and
+   `ArchiveDeployment<hash>` (so that the stages are redeployed).
 3. `ExecuteChangeSet` and wait for `UPDATE_COMPLETE`. On failure CloudFormation rolls
    back to release N. To go back later, run the same steps with release N's template
    and image.
 
-A template contract other than `4` (manifest `template_contract`) is not an in-place
+A template contract other than `5` (manifest `template_contract`) is not an in-place
 upgrade; its release notes describe the migration.
+
+## Upgrade notes from contract v4
+
+Contract v5 adds the [Proof archive](#proof-archive-for-local-constructs) to the
+organization template: resources (every logical id beginning `Archive`), parameters
+with defaults (`ImageUri`, `ArchiveRateLimit`, `ArchiveBurstLimit`), and outputs
+(`ArchiveUrl`, `ArchiveDid`, `ArchiveBucketName`, `ArchiveKeyArn`, `ArchiveFunctionArn`,
+`ArchiveRestApiId`). Every v4 logical id is kept, and the user and Construct templates
+change only by the Construct template's rule `ArchiveIsReserved`, so a v4 organization
+updates in place as in [Upgrading](#upgrading-to-release-n1), with two differences the
+deployer must make:
+
+- the organization stack's change set needs `Capabilities=[CAPABILITY_IAM]` (it creates
+  `ArchiveRole`; before v5 the organization template needed none);
+- the organization stack takes `ImageUri`: pass the release's `image_uri`, as for a
+  Construct stack.
+
+A Construct whose id is `archive` cannot be updated to v5 (the Exchange has never
+accepted that id). The archive's role is under `/atp-construct-runtime/archive/`, so the
+guardrail policy that reserves roles under `/atp-construct-runtime/` to the deploying
+roles covers it unchanged.
 
 ## Upgrade notes from contract v3
 
@@ -615,8 +669,7 @@ lenient domain, where only the MCP endpoints answer, and only to lenient tokens.
 The Construct streams a response to a caller that accepts one (spec v0.3 §7.8: an MCP
 `tools/call` whose `Accept` includes `text/event-stream`, A2A `message/stream`, an HTTP
 call with `Accept: text/event-stream`); every other caller gets one complete response.
-The template wires this end to end without a parameter or output (the contract stays
-v4):
+The template wires this end to end without a parameter or output:
 
 - **API Gateway.** Both methods' Lambda proxy integration has `ResponseTransferMode:
   STREAM` and the URI of `InvokeWithResponseStream`
@@ -744,21 +797,77 @@ Task (state carries over, nothing is cleaned up when a Task closes); the tunnel 
 terminates TLS and sees commands and output; the shell keeps no record of its own (the
 Construct's uses are the record).
 
-## Proof archive for local Constructs (client contract)
+## Proof archive for local Constructs
 
-A Construct that runs on a member's computer (`atp-construct serve`, with local servers)
-cannot answer Challenges while the computer sleeps. Its Proofs are stored in the
-organization's hosting account, and a responder there answers `atp.challenge` for it.
-This section states what such a Construct sends; the store and the responder are not part
-of these templates yet. A hosted Construct does not use an archive, and refuses routes of
-kind `stdio` and `local` (`ATP_ROUTES` with one fails at start with a validation error
-naming the route): local servers need a process on the member's computer.
+A Construct that runs on a member's computer (`atp-construct serve`, or the desktop
+app's runner, with local servers) cannot answer Challenges while the computer sleeps,
+and neither can an agent it runs there. Their Proofs are stored in the organization's
+hosting account, and the archive there answers `atp.challenge` for them. The archive is
+part of every organization stack (contract v5): one function, `atp-archive`
+(`atp.construct.archive_service`, bound to AWS in `atp.construct.archive_aws`), at the
+base path `archive` of the organization's strict address, and never on the lenient one.
+A hosted Construct does not use it, and refuses routes of kind `stdio` and `local`
+(`ATP_ROUTES` with one fails at start with a validation error naming the route): local
+servers need a process on the member's computer.
+
+| | Value |
+|---|---|
+| Archive URL (`ArchiveUrl`) | `https://<slug>.<parent>/archive` |
+| Archive DID (`ArchiveDid`) | `did:web:<slug>.<parent>:archive` |
+
+| Request | Does |
+|---|---|
+| `PUT {archive_url}/proofs/{task_id}` | Stores a Proof (below) |
+| `POST {archive_url}` | JSON-RPC `atp.challenge` for any system whose Proofs are stored here |
+| `GET {archive_url}/did.json` | The archive's DID document |
+
+Another method on these paths is answered `405`; another path under `/archive`, `404`;
+a request that arrived on another hostname, `404`.
+
+### Who uploads, and where a system is challenged
+
+**The registered `url`.** A local Construct, and each agent it runs, registers
+`{archive_url}` as its `url` at the Exchange (spec §4.5: where it is challenged). One
+address serves every system: a Challenge names its target in the signed invocation
+(`aud` and `sub`, §10), and the archive answers from that system's Proofs. No
+per-system path exists, since a system does not know its `system_id` before it
+registers.
+
+**Whose uploads are accepted.** The uploader is the `iss` of the signed request. It is
+a system of this organization when
+
+1. its DID is a system of the organization's Exchange (`ExchangeUrl`);
+2. that system's public record (`GET /systems/{id}`, served without authentication,
+   spec §12.1) has `status` `active`; and
+3. the record's `url` is `{archive_url}`.
+
+The archive therefore needs no Exchange API key and no list of the organization's
+systems, and a system uploads from its first Task, before the Exchange has recorded
+which Construct it is. A removed Construct (its system deprecated, its keys retired)
+stops uploading within a minute (the record is cached for 60 seconds; a key history for
+five minutes).
+
+> **What the Exchange must guarantee.** Rule 3 identifies the organization only if no
+> other organization can register a `url` under `<slug>.<parent>`. The public record
+> carries no organization, so the archive cannot check this itself: the Exchange must
+> refuse a registration (and a re-registration) whose `url` is under an organization's
+> hosted hostname unless the API key belongs to that organization. Until it does, a
+> system of another organization at the same Exchange could name this archive as its
+> `url` and store its own Proofs here, under its own system id: it could not read,
+> replace, or answer for another system's Proofs, and its volume is bounded by the
+> archive's throttling.
+
+A system stores Proofs only as itself: Construct or agent, the body's
+`atp_metadata.system_uri` must be the system of `iss`.
+
+### Uploads
 
 **Store, then commit.** For every Task it records — each use, and `R` — the Construct
 writes the Proof to its own store, uploads it, and only then commits the Proof Sketch to
 the Exchange. If the upload does not succeed, it commits nothing for that Task and fails
 the call; it retries the upload, then commits. A committed Task therefore always has an
-archived Proof. The archive must answer success only once the Proof is stored durably.
+archived Proof. The archive answers success only once the Proof is stored durably (S3
+has accepted the object).
 
 **Request.**
 
@@ -772,43 +881,157 @@ ATP-Invocation: <base64url UCAN invocation envelope>
 
 | Part | Value |
 |---|---|
-| `archive_url` | The Construct's setting (`archive_url`, or `ATP_CONSTRUCT_ARCHIVE_URL`); a trailing `/` is dropped. Reached with ATP transport security (TLS 1.3, X25519MLKEM768, §7.7). |
-| `task_id` | The Task whose Proof this is: a use Task, or `R`. |
-| Body | The Proof exactly as the Construct stored it: the UTF-8 JSON bytes of the Proof (§5.1), the same bytes the Construct's own Challenge handler reads and returns as the `result` of `atp.challenge` (§12.2). The archive stores the bytes unchanged and the responder returns the JSON they hold, never re-derived. |
-| `ATP-Invocation` | A signed request in the HTTP binding (§7.5), signed with the Construct's registered ML-DSA-65 key. No `ATP-Proofs` header: there are no delegations. |
+| `archive_url` | The uploader's setting (`archive_url`, or `ATP_CONSTRUCT_ARCHIVE_URL`); a trailing `/` is dropped. Reached with ATP transport security (TLS 1.3, X25519MLKEM768, §7.7). |
+| `task_id` | The Task whose Proof this is: a use Task, `R`, or an agent's Task. A version 4 UUID. |
+| Body | The Proof exactly as the uploader stored it: the UTF-8 JSON bytes of the Proof (§5.1), the same bytes its own Challenge handler would return as the `result` of `atp.challenge` (§12.2). At most 4 MiB (4194304 bytes). The archive stores the bytes unchanged and returns them unchanged. |
+| `ATP-Invocation` | A signed request in the HTTP binding (§7.5), signed with the uploader's registered ML-DSA-65 key. No `ATP-Proofs` header: there are no delegations. |
 
 The invocation's members:
 
 | Member | Value |
 |---|---|
-| `iss` | The Construct's DID. |
-| `aud`, `sub` | The archive's DID: the Construct's setting `archive_did` (`ATP_CONSTRUCT_ARCHIVE_DID`). |
+| `iss` | The uploader's DID. |
+| `aud`, `sub` | The archive's DID: the uploader's setting `archive_did` (`ATP_CONSTRUCT_ARCHIVE_DID`). |
 | `cmd` | `/atp/proofs/put` |
 | `args` | `{"digest": "sha256:<64 lowercase hex digits>"}`, the SHA-256 of the body's bytes (the HTTP binding's digest form). |
 | `meta.atp.caller_task_id` | The `task_id` of the path. |
 | `nonce`, `iat`, `exp` | A fresh nonce; `exp` at most 300 seconds after `iat`. |
 | `prf` | Empty. |
 
-**Checks the archive makes** before storing: the receiver checks of §7.5 (signature with a
-key of `iss` valid at `iat`, from `iss`'s published keys; `aud` is the archive; the time
-window; the nonce not seen before; `args` equal to the digest of the body received);
-`cmd` is `/atp/proofs/put`; the `task_id` of the path, `meta.atp.caller_task_id`, and the
-body's `atp_metadata.task_id` are equal; and the body's `atp_metadata.system_uri` is the
-system of `iss`. A Construct can store Proofs only as itself.
+**Checks the archive makes** before storing, in this order: the `task_id` of the path is
+a version 4 UUID; the body is within the size limit; the receiver checks of §7.5
+(signature with a key of `iss` valid at `iat`, from `iss`'s published keys; `aud` is the
+archive; the time window; the nonce not seen before, recorded in the organization's
+table so that every instance refuses a replay; `args` equal to the digest of the body
+received; `cmd` is `/atp/proofs/put`); no delegations, and `sub` is the archive;
+`meta.atp.caller_task_id` is the `task_id` of the path; `iss` is a system of this
+organization (above); the body is a JSON object whose `atp_metadata.task_id` is the
+`task_id` of the path and whose `atp_metadata.system_uri` is the system of `iss`; and
+the Proof's `storage.expires_at` is no later than `ProofRetentionDays` from now (a
+Proof without one is kept for the whole retention).
 
-**Responses.**
+**Responses.** The body is JSON: `{"stored": true, "created": <bool>, "system_id",
+"task_id", "digest": "sha256:…"}` on success, and `{"error": {"code", "message"}}`
+otherwise (`code` is the JSON-RPC code of a failed §7.5 check, or a word).
 
-| Status | Meaning | The Construct then |
-|---|---|---|
-| any `2xx` | Stored durably (a repeat with the same bytes is also `2xx`). | commits |
-| `408`, `429`, `5xx`, or no response | Not stored. | retries for `hold_seconds` (default 5), then fails the call and keeps retrying in the background with backoff |
-| `409` | Other bytes are already stored for this `task_id`. | does not commit; fails the call at once; retries in the background with backoff |
-| other `4xx` | Refused. | does not commit; fails the call at once; retries in the background with backoff |
+| Status | `error.code` | Meaning | The uploader then |
+|---|---|---|---|
+| `201` | — | Stored durably. | commits |
+| `200` | — | The same bytes were stored before. | commits |
+| `400` | `bad_request` | The path's `task_id` is not a UUID; it differs from `caller_task_id` or from the body's `atp_metadata.task_id`; the body is not a Proof. | does not commit (refused) |
+| `401` | `-32006` | Unsigned, or a §7.5 check failed: signature, `aud`, `sub`, time window, replayed nonce, digest, `cmd`, delegations present. | does not commit (refused) |
+| `403` | `-32003`, `-32004` | `iss` is not registered, or not at the organization's Exchange. | does not commit (refused) |
+| `403` | `not_a_system_of_this_organization` | `iss` is deprecated, or its registered `url` is not this archive. | does not commit (refused) |
+| `403` | `not_the_uploader` | The Proof's `system_uri` is not the system of `iss`. | does not commit (refused) |
+| `409` | `conflict` | Other bytes are stored for this `task_id` of this system, or its Proof has expired. | does not commit; fails the call at once |
+| `413` | `proof_too_large` | The body exceeds 4 MiB. | does not commit (refused) |
+| `422` | `beyond_retention` | `storage.expires_at` lies beyond the archive's retention. | does not commit (refused) |
+| `429` | — | Throttled by API Gateway (`ArchiveRateLimit`, `ArchiveBurstLimit`). | retries |
+| `503` | `-32005`, `unavailable` | The Exchange could not be reached to resolve `iss`, or the store failed. Not stored. | retries |
 
-The response body is not read. A Proof is uploaded once: after a `2xx` the Construct
-notes it and a later commit retry does not upload again. Uploads for different Tasks may
-arrive concurrently and in any order relative to one another; for one Task, the upload
-always precedes its commit at the Exchange.
+A client reads only the status: any `2xx` is stored; `408`, `429`, `5xx`, or no response
+is retried for `hold_seconds` (default 5), then the call fails and the upload is retried
+in the background with backoff; any other `4xx` fails the call at once (and is retried
+in the background). A Proof is uploaded once: after a `2xx` the uploader notes it and a
+later commit retry does not upload again. Each retry is signed anew (a fresh nonce).
+Uploads for different Tasks may arrive concurrently and in any order; for one Task, the
+upload always precedes its commit at the Exchange.
+
+### Challenges
+
+`POST {archive_url}` with the JSON-RPC request of spec §12.2, unchanged: the challenger
+signs for the target system (`aud` and `sub` its DID, `cmd` `/atp/challenge`, `args`
+`{"task_id"}`), exactly as if the target answered itself. The archive
+
+- validates the challenger as a Construct's own handler does: `iss` is a registered
+  system of the organization's Exchange (or of one named in
+  `ATP_ARCHIVE_RECOGNIZED_EXCHANGES`; none by default), its key valid at `iat` verifies
+  the signature, and the nonce was not seen before; all before it looks for the Proof;
+- applies the challenge policy: by default every such challenger is answered, as for a
+  hosted Construct (`ArchiveService(policy=…)` bars challengers in a custom build;
+  the templates have no per-Construct policy);
+- answers `{"jsonrpc":"2.0","result":<the stored bytes>,"id":<id>}`: the Proof is
+  spliced into the answer byte for byte, never parsed and written again. The answer is
+  not signed: the challenger verifies it against the committed Proof Sketch.
+
+Errors are the codes of §12.2, with HTTP `200`. `-32002` (expired) is told from `-32001`
+(never existed) by the archive's own record of each Proof it stored, which outlives the
+Proof by 90 days; after that, and for a Task it holds no record of, by the target's
+commit at the Exchange (sketch `timestamp` plus the registered `proof_ttl_seconds`),
+for systems registered with this archive as their `url`. The Exchange serves commits
+only with credentials today, and the archive has none, so this second lookup answers
+only where the Exchange serves `GET /systems/{id}/tasks/{task_id}/commit` without
+authentication; otherwise such a Task is reported as `-32001`. A Challenge addressed to
+no system of the organization's Exchange is refused with `-32006` (audience); one
+addressed to a system with nothing stored here, `-32001`.
+
+**Rate limiting** (§12.2, §13.2) is API Gateway's: the stage lets through
+`ArchiveRateLimit` requests per second with a burst of `ArchiveBurstLimit`, for uploads
+and Challenges together, and answers `429` beyond it.
+
+### The DID document
+
+`did:web:<slug>.<parent>:archive` resolves at `{archive_url}/did.json`. Neither the SDK
+nor atp-go resolves it: a receiver compares `aud` with its own DID as a string, and a
+sender takes the DID from its configuration. It is served for other resolvers, with no
+verification method (the archive holds no key and signs nothing) and two services:
+`ATPChallenge` (`{archive_url}`) and `ATPProofArchive` (`{archive_url}/proofs`).
+
+### Storage, encryption, and permissions
+
+| What | Where |
+|---|---|
+| A Proof | `s3://<ArchiveBucketName>/proofs/<system-id>/<task-id>`, the uploaded bytes, written once (`If-None-Match: *`; the bucket policy denies any `PutObject` without it), SSE-KMS with `ArchiveKey` |
+| Its record | `archive#proof:<system-id>:<task-id>` in the shared table: its `expires_at` and SHA-256; removed 90 days after the Proof expires |
+| A nonce | `archive#nonce:<iss>:<nonce>` in the shared table, until the request expires |
+
+The bucket's lifecycle removes a Proof `ProofRetentionDays` after it was written, the
+retention of hosted Constructs' Proofs; a local Construct registers a
+`proof_ttl_seconds` within it (the Exchange's `run-config` gives the value). The bucket
+has no Object Lock: nothing but the lifecycle deletes (no role has `s3:DeleteObject`
+through these templates), but the account's administrators are not prevented from
+deleting, as they are for hosted Constructs' Proofs.
+
+**One key for the archive, not one per member.** The design asks that archived Proofs be
+encrypted "with the user's key". The member's key in the user stack is an ML-DSA key
+(`SIGN_VERIFY`); S3 encrypts with a symmetric key, so a per-member choice would mean a
+second key per member, a user stack for members who host nothing (an organization with
+only local Constructs deploys none), and a way for the archive to learn which member a
+system belongs to, which the public record does not say. The organization template
+therefore has one symmetric key, `ArchiveKey`, used by the archive's role alone and only
+through S3 (`kms:ViaService`); the account administers the key but cannot decrypt with
+it, so no other principal of the account reads a stored Proof. What is given up: members
+of one organization are not separated from each other at rest. They are separated on
+the way in and out (a system stores only its own Proofs; every challenger is validated),
+and the organization's owners can read every Construct's Proofs by Challenge in any
+case.
+
+The archive's role (`ArchiveRole`, under `/atp-construct-runtime/archive/`, a segment
+that is no member's id, so the guardrail policy reserves it to the deploying roles and
+no member's key admits it) may:
+
+- `s3:GetObject`, `s3:PutObject` on `proofs/*` of the archive bucket, and no
+  `s3:ListBucket` or `s3:DeleteObject`;
+- `kms:Decrypt`, `kms:GenerateDataKey` on `ArchiveKey`, through S3 only;
+- `dynamodb:GetItem`, `PutItem` on the shared table, only for keys `archive#…`
+  (`dynamodb:LeadingKeys`; no Construct is named `archive`);
+- write its logs.
+
+It has no signing key, no parameter, and no Exchange API key: it reads the Exchange's
+public records only.
+
+**Limits.** A Proof of at most 4 MiB: it passes through API Gateway into a Lambda
+event (6 MB, base64) and back in a Challenge's answer. The function answers `413` up to
+the size its event can carry (about 4.4 MB); a larger body is refused by Lambda or API
+Gateway before the function runs, with their own status (`413` above 10 MB). A use that
+records more than 4 MiB (a model call with a very large context) cannot be archived and
+so is not committed; raising the limit needs uploads that go to S3 directly. The function answers within API Gateway's
+29 seconds.
+
+**Check on the first deployment.** That the bucket policy's condition key
+`s3:if-none-match` is accepted in the deployment's partition and region (the bucket
+policy fails to create otherwise), and that an upload through
+`https://<slug>.<parent>/archive` with a client offering only X25519MLKEM768 succeeds.
 
 ## Known limits
 

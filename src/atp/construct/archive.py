@@ -16,8 +16,9 @@ default, and always when hosted) nothing changes.
 ``DirectoryProofArchive``  one file per Proof in a folder (tests, single-host use)
 ======================  ==========================================================
 
-**The request** (the client contract; the store and the Challenge responder that
-answer it are part of the hosting templates):
+**The request** (the archive that answers it is ``atp.construct.archive_service``,
+deployed by the organization template of ``deploy/aws``; it accepts uploads from
+systems that registered the archive's address as their ``url``):
 
 - ``PUT {archive_url}/proofs/{task_id}``; ``Content-Type: application/json``. The
   body is the Proof exactly as the Construct stored it (``ObjectProofStore``: the

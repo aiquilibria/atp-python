@@ -32,8 +32,8 @@ written to the config file. The config file (default ``atp-construct.json``, or
       "registration": {"system_id": …, "system_uri": …, "did": …, "registered_at": …},
       "previous_keys": [{"kind": "file", "kid": …, "path": …, "valid_until": …}],
       "lenient_hosts": ["gateway-compat.example.com"],
-      "archive_url": "https://archive.example.com",
-      "archive_did": "did:web:exchange.example.com:systems:archive",
+      "archive_url": "https://acme.aiquilibria.net/archive",
+      "archive_did": "did:web:acme.aiquilibria.net:archive",
       "max_local_servers": 8,
       "local_server_grace_seconds": 5
     }

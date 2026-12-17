@@ -439,7 +439,10 @@ use's and `R`'s — is uploaded to the archive after it is written to the Constr
 store and before its Proof Sketch is committed, so no committed Task lacks an archived
 Proof. The upload is `PUT {archive_url}/proofs/{task_id}` with the Proof exactly as stored
 and a signed request (`ATP-Invocation`, `cmd` `/atp/proofs/put`, `args` binding the body by
-digest, `aud` the archive's DID); `deploy/aws/HOSTED.md` states the contract. An upload
+digest, `aud` the archive's DID); `deploy/aws/HOSTED.md` states the contract. The archive
+of an organization's hosting (`https://<slug>.<parent>/archive`, part of its organization
+template) accepts uploads from systems that registered it as their `url`, and answers
+their Challenges there: set the Construct's `url` to `archive_url`. An upload
 that fails is retried for `hold_seconds`; if it still fails, nothing is committed and the
 call fails with a retryable error (`ProofNotArchivedError`: JSON-RPC `-32603`, HTTP 503).
 For a use, the result is not returned; for a streamed use, the stream ends with the error
@@ -511,8 +514,8 @@ resources); `atp.construct.aws.lambda_handler` is the function's entry point. Ho
 Constructs (one organization account, N Constructs behind an API Gateway custom domain
 with post-quantum TLS, one signing key per member who hosts Constructs) are deployed
 instead from three CloudFormation templates released with each version
-(`scripts/release_templates.py`; Template contract v4 in `deploy/aws/HOSTED.md`, which
-also describes the optional lenient address).
+(`scripts/release_templates.py`; Template contract v5 in `deploy/aws/HOSTED.md`, which
+also describes the optional lenient address and the Proof archive of local Constructs).
 
 ```bash
 # The image: Debian 13 (OpenSSL 3.5) with the Lambda runtime interface client, from uv.lock.
@@ -603,8 +606,8 @@ given. Errors print one line and exit with status 1.
                    "did": "did:web:exchange.example.com:systems:a1b2b3", "registered_at": "…"},
   "previous_keys": [],
   "lenient_hosts": [],
-  "archive_url": "https://archive.example.com",
-  "archive_did": "did:web:exchange.example.com:systems:archive",
+  "archive_url": "https://acme.aiquilibria.net/archive",
+  "archive_did": "did:web:acme.aiquilibria.net:archive",
   "max_local_servers": 8,
   "local_server_grace_seconds": 5
 }
