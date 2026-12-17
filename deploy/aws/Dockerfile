@@ -7,7 +7,8 @@
 # by default. Lambda streams responses only from Node.js managed runtimes and custom
 # runtimes: the entry point is the SDK's own Runtime API client
 # (atp.construct.lambda_runtime), which streams HTTP responses (spec v0.3 §7.8) and
-# answers other events whole.
+# answers other events whole. The organization's Proof archive runs the same image with
+# another entry point (atp.construct.archive_aws, set by the organization template).
 #
 # Every dependency is pinned by uv.lock (extra "lambda"); both images are pinned by digest.
 

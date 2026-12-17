@@ -1,10 +1,11 @@
 """
 Synthesize the CloudFormation templates of hosted Constructs for a release
-(template contract v4, ``deploy/aws/HOSTED.md``).
+(template contract v5, ``deploy/aws/HOSTED.md``).
 
 Writes ``<out>/<version>/``:
 
-- ``atp-org.template.json``: the organization template;
+- ``atp-org.template.json``: the organization template, whose ``ImageUri`` parameter
+  (the Proof archive's function) defaults to ``--image-uri`` too;
 - ``atp-user.template.json``: the user template (a member's signing key);
 - ``atp-construct.template.json``: the Construct template, whose ``ImageUri``
   parameter defaults to ``--image-uri`` (the release's runtime image, by digest);

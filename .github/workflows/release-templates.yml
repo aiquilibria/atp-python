@@ -1,4 +1,4 @@
-# Release the hosted Construct templates (template contract v4, deploy/aws/HOSTED.md).
+# Release the hosted Construct templates (template contract v5, deploy/aws/HOSTED.md).
 #
 # On a version tag vX.Y.Z: build the arm64 runtime image (deploy/aws/Dockerfile) and
 # push it to the Exchange's ECR repository, record its digest, synthesize the three

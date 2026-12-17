@@ -1,5 +1,5 @@
 """
-Release-time CloudFormation templates of hosted Constructs (template contract v4).
+Release-time CloudFormation templates of hosted Constructs (template contract v5).
 
 Three templates, synthesized once per release (``scripts/release_templates.py``) and
 deployed by the Exchange through the CloudFormation API alone: every input is a
@@ -33,6 +33,16 @@ asset or bootstrap stack is referenced (the runtime image comes from ``ImageUri`
   Lock's default retention and the lifecycle expiry are ``ProofRetentionDays``
   (default 31), chosen by the Exchange for the whole platform and never changed on a
   provisioned organization.
+
+- The Proof archive of local Constructs (``atp.construct.archive_service``), always:
+  a bucket encrypted with the archive's own KMS key (not versioned, no Object Lock,
+  written once, lifecycle ``ProofRetentionDays``), and one function, ``atp-archive``,
+  at the base path ``archive`` of the strict domain only, throttled by API Gateway.
+  It stores the Proofs that local Constructs and their agents upload before they
+  commit, and answers ``atp.challenge`` for them. Its role (the one role of this
+  template, hence ``CAPABILITY_IAM``) may get and put objects of that bucket, use that
+  key through S3, and get and put items ``archive#…`` of the table; it holds no
+  signing key and no Exchange API key.
 
 ``UserStack`` (``atp-user.template.json``), one per member who hosts Constructs:
 
@@ -90,7 +100,7 @@ from aws_cdk import aws_s3 as s3
 from aws_cdk import aws_scheduler as scheduler
 from constructs import Construct
 
-TEMPLATE_CONTRACT = "4"
+TEMPLATE_CONTRACT = "5"
 ORG_TEMPLATE = "atp-org.template.json"
 USER_TEMPLATE = "atp-user.template.json"
 CONSTRUCT_TEMPLATE = "atp-construct.template.json"
@@ -159,6 +169,47 @@ KEY_ADMIN_ACTIONS = [
     "kms:Verify",
 ]
 
+# The Proof archive of local Constructs (organization template): served at the base
+# path "archive" of the strict domain, so no Construct may have that id. Its function
+# answers within API Gateway's integration timeout; nothing is streamed.
+ARCHIVE = "archive"
+ARCHIVE_FUNCTION_NAME = "atp-archive"
+ARCHIVE_TIMEOUT_SECONDS = 29
+ARCHIVE_MEMORY_MB = 512
+ARCHIVE_ENTRY_POINT = ["/opt/venv/bin/python", "-m", "atp.construct.archive_aws"]
+ARCHIVE_TABLE_PREFIX = "archive#"  # atp.construct.archive_aws.TABLE_PREFIX
+# Requests per second, and burst, that API Gateway lets through to the archive (uploads
+# and Challenges together); beyond it callers are answered 429, which uploaders retry.
+ARCHIVE_RATE_LIMIT = 50
+ARCHIVE_BURST_LIMIT = 100
+# The archive's key encrypts and decrypts for S3 only; the account administers it
+# without using it.
+ARCHIVE_KEY_ADMIN_ACTIONS = [
+    "kms:CancelKeyDeletion",
+    "kms:CreateAlias",
+    "kms:DeleteAlias",
+    "kms:DescribeKey",
+    "kms:DisableKey",
+    "kms:DisableKeyRotation",
+    "kms:EnableKey",
+    "kms:EnableKeyRotation",
+    "kms:GetKeyPolicy",
+    "kms:GetKeyRotationStatus",
+    "kms:ListAliases",
+    "kms:ListGrants",
+    "kms:ListKeyPolicies",
+    "kms:ListResourceTags",
+    "kms:PutKeyPolicy",
+    "kms:RetireGrant",
+    "kms:RevokeGrant",
+    "kms:ScheduleKeyDeletion",
+    "kms:TagResource",
+    "kms:UntagResource",
+    "kms:UpdateAlias",
+    "kms:UpdateKeyDescription",
+]
+ARCHIVE_KEY_USE_ACTIONS = ["kms:Decrypt", "kms:GenerateDataKey"]
+
 # IAM path of Construct runtime roles; the Exchange's guardrail SCP matches
 # arn:aws:iam::*:role/atp-construct-runtime/* (aqlbr HOSTED_RUNTIME_ROLE_PATTERN). Each
 # key owner has a path below it: /atp-construct-runtime/<owner>/.
@@ -209,6 +260,23 @@ def _output(
     outputs = stack.node.try_find_child("Outputs") or Construct(stack, "Outputs")
     output = cdk.CfnOutput(outputs, name, value=value, description=description, condition=condition)
     output.override_logical_id(name)
+
+
+def _image_parameter(stack: Stack, image_uri: str | None) -> CfnParameter:
+    """``ImageUri``: the runtime image by digest, defaulting to the release's."""
+    default: dict[str, Any] = {}
+    if image_uri is not None:
+        if not re.match(IMAGE_URI, image_uri):
+            raise ValueError(f"image_uri {image_uri!r} is not an ECR image pinned by digest")
+        default["default"] = image_uri
+    return CfnParameter(
+        stack,
+        "ImageUri",
+        type="String",
+        allowed_pattern=IMAGE_URI,
+        description="The runtime image, pinned by digest (default: this release's image)",
+        **default,
+    )
 
 
 def owner_role_path(owner: str) -> str:
@@ -362,9 +430,18 @@ class UserStack(Stack):
 
 
 class OrganizationStack(Stack):
-    """The organization template: the domain, table, and bucket its Constructs share."""
+    """The organization template: the domain, table, and bucket its Constructs share,
+    and the Proof archive of its local Constructs."""
 
-    def __init__(self, scope: Construct, construct_id: str, *, version: str, **kwargs: Any):
+    def __init__(
+        self,
+        scope: Construct,
+        construct_id: str,
+        *,
+        version: str,
+        image_uri: str | None = None,
+        **kwargs: Any,
+    ):
         super().__init__(scope, construct_id, **_stack_props(version, "organization"), **kwargs)
         slug = CfnParameter(
             self,
@@ -428,6 +505,25 @@ class OrganizationStack(Stack):
                 "ACM certificate of the lenient hostname, in this account and region "
                 "(required when LenientAccess is true)"
             ),
+        )
+        image = _image_parameter(self, image_uri)
+        rate_limit = CfnParameter(
+            self,
+            "ArchiveRateLimit",
+            type="Number",
+            default=ARCHIVE_RATE_LIMIT,
+            min_value=1,
+            max_value=10000,
+            description="Requests per second API Gateway lets through to the Proof archive",
+        )
+        burst_limit = CfnParameter(
+            self,
+            "ArchiveBurstLimit",
+            type="Number",
+            default=ARCHIVE_BURST_LIMIT,
+            min_value=1,
+            max_value=5000,
+            description="Burst of requests API Gateway lets through to the Proof archive",
         )
         lenient_on = cdk.CfnCondition(
             self, "LenientOn", expression=Fn.condition_equals(lenient_access, "true")
@@ -560,6 +656,17 @@ class OrganizationStack(Stack):
             },
         )
 
+        archive = self._archive(
+            version=version,
+            domain=domain,
+            table=table,
+            image=image,
+            exchange=exchange,
+            retention=retention,
+            rate_limit=rate_limit,
+            burst_limit=burst_limit,
+        )
+
         _output(self, "TemplateVersion", version, "atp-python release of this template")
         _output(self, "OrganizationSlug", slug.value_as_string, "The organization's slug")
         _output(self, "Hostname", hostname, "Hostname of the Constructs (pass to Constructs)")
@@ -602,6 +709,327 @@ class OrganizationStack(Stack):
         _output(self, "ProofBucketName", proofs.ref, "Shared Proof bucket (pass to Constructs)")
         _output(self, "ProofBucketArn", proofs.attr_arn, "Shared Proof bucket ARN")
         _output(self, "ExchangeUrl", exchange.value_as_string, "The Exchange (pass to Constructs)")
+        for name, (value, description) in archive.items():
+            _output(self, name, value, description)
+
+    def _archive(
+        self,
+        *,
+        version: str,
+        domain: apigw.CfnDomainName,
+        table: dynamodb.Table,
+        image: CfnParameter,
+        exchange: CfnParameter,
+        retention: CfnParameter,
+        rate_limit: CfnParameter,
+        burst_limit: CfnParameter,
+    ) -> dict[str, tuple[str, str]]:
+        """
+        The Proof archive of local Constructs (``atp.construct.archive_service``): a
+        bucket encrypted with its own KMS key, and one function at the base path
+        ``archive`` of the strict domain that stores uploads and answers Challenges.
+        Always part of the organization: a local Construct needs nothing else here.
+        Returns the outputs (name → value, description).
+        """
+        arn = "arn:${AWS::Partition}:%s:${AWS::Region}:${AWS::AccountId}:%s"
+        url = Fn.sub("https://${OrganizationSlug}.${ParentDomain}/" + ARCHIVE)
+        did = Fn.sub("did:web:${OrganizationSlug}.${ParentDomain}:" + ARCHIVE)
+        account = Fn.sub("arn:${AWS::Partition}:iam::${AWS::AccountId}:root")
+
+        # Under the runtime role path, in a segment that is no member's id: the
+        # Exchange's guardrail policy lets only its deploying roles create or change
+        # roles under that path. The role signs with no key (no member's key policy
+        # admits this segment, and the role has no kms:Sign) and reads no parameter.
+        role = iam.Role(
+            self,
+            "ArchiveRole",
+            assumed_by=iam.ServicePrincipal("lambda.amazonaws.com"),
+            description="The Proof archive of local Constructs",
+            path=owner_role_path(ARCHIVE),
+            managed_policies=[
+                iam.ManagedPolicy.from_aws_managed_policy_name(
+                    "service-role/AWSLambdaBasicExecutionRole"
+                )
+            ],
+        )
+        _logical_id(role, "ArchiveRole")
+
+        # One key for the archive, not one per member: S3 encrypts with a symmetric
+        # key (a member's key is ML-DSA, for signing only), a member with only local
+        # Constructs has no user stack, and the archive does not know which member a
+        # system belongs to. Only the archive's role may use it, and only through S3:
+        # no other principal of the account reads a stored Proof.
+        via_s3 = {"StringEquals": {"kms:ViaService": Fn.sub("s3.${AWS::Region}.amazonaws.com")}}
+        key = kms.CfnKey(
+            self,
+            "ArchiveKey",
+            description=Fn.sub("ATP Proof archive of ${OrganizationSlug} (S3 encryption)"),
+            key_spec="SYMMETRIC_DEFAULT",
+            key_usage="ENCRYPT_DECRYPT",
+            enable_key_rotation=True,
+            key_policy={
+                "Version": "2012-10-17",
+                "Statement": [
+                    {
+                        "Sid": "AccountAdministers",
+                        "Effect": "Allow",
+                        "Principal": {"AWS": account},
+                        "Action": ARCHIVE_KEY_ADMIN_ACTIONS,
+                        "Resource": "*",
+                    },
+                    {
+                        "Sid": "ArchiveEncryptsAndDecryptsThroughS3",
+                        "Effect": "Allow",
+                        "Principal": {"AWS": role.role_arn},
+                        "Action": ARCHIVE_KEY_USE_ACTIONS,
+                        "Resource": "*",
+                        "Condition": via_s3,
+                    },
+                ],
+            },
+        )
+        # Without the key the stored Proofs cannot be read: kept with the bucket.
+        key.apply_removal_policy(RemovalPolicy.RETAIN)
+        kms.CfnAlias(
+            self,
+            "ArchiveKeyAlias",
+            alias_name=Fn.sub("alias/atp/${OrganizationSlug}/" + ARCHIVE),
+            target_key_id=key.ref,
+        )
+
+        bucket = s3.CfnBucket
+        proofs = bucket(
+            self,
+            "Archive",
+            # Not versioned and without Object Lock: a Proof is written once (the
+            # bucket policy refuses any other write) and removed by the lifecycle.
+            bucket_encryption=bucket.BucketEncryptionProperty(
+                server_side_encryption_configuration=[
+                    bucket.ServerSideEncryptionRuleProperty(
+                        server_side_encryption_by_default=bucket.ServerSideEncryptionByDefaultProperty(
+                            sse_algorithm="aws:kms", kms_master_key_id=key.attr_arn
+                        ),
+                        bucket_key_enabled=True,
+                    )
+                ]
+            ),
+            public_access_block_configuration=bucket.PublicAccessBlockConfigurationProperty(
+                block_public_acls=True,
+                block_public_policy=True,
+                ignore_public_acls=True,
+                restrict_public_buckets=True,
+            ),
+            ownership_controls=bucket.OwnershipControlsProperty(
+                rules=[bucket.OwnershipControlsRuleProperty(object_ownership="BucketOwnerEnforced")]
+            ),
+            lifecycle_configuration=bucket.LifecycleConfigurationProperty(
+                rules=[
+                    # The deployment's retention, as for hosted Constructs: the
+                    # archive refuses a Proof whose expires_at lies beyond it, and
+                    # answers -32002 from its record once a Proof has expired.
+                    bucket.RuleProperty(
+                        id="ExpireProofs",
+                        status="Enabled",
+                        prefix="proofs/",
+                        expiration_in_days=retention.value_as_number,
+                        abort_incomplete_multipart_upload=bucket.AbortIncompleteMultipartUploadProperty(
+                            days_after_initiation=1
+                        ),
+                    )
+                ]
+            ),
+        )
+        proofs.apply_removal_policy(RemovalPolicy.RETAIN)
+        objects = Fn.join("", [proofs.attr_arn, "/*"])
+        s3.CfnBucketPolicy(
+            self,
+            "ArchivePolicy",
+            bucket=proofs.ref,
+            policy_document={
+                "Version": "2012-10-17",
+                "Statement": [
+                    {
+                        "Sid": "TlsOnly",
+                        "Effect": "Deny",
+                        "Principal": {"AWS": "*"},
+                        "Action": "s3:*",
+                        "Resource": [proofs.attr_arn, objects],
+                        "Condition": {"Bool": {"aws:SecureTransport": "false"}},
+                    },
+                    {
+                        # A stored Proof is never overwritten: every write carries
+                        # If-None-Match (S3ObjectStore.put), whoever makes it.
+                        "Sid": "WriteOnce",
+                        "Effect": "Deny",
+                        "Principal": {"AWS": "*"},
+                        "Action": "s3:PutObject",
+                        "Resource": objects,
+                        "Condition": {"Null": {"s3:if-none-match": "true"}},
+                    },
+                ],
+            },
+        )
+
+        log_group = logs.CfnLogGroup(
+            self,
+            "ArchiveLogs",
+            log_group_name="/aws/lambda/" + ARCHIVE_FUNCTION_NAME,
+            retention_in_days=90,
+        )
+
+        # Least privilege: its objects, its key through S3, and its own items of the
+        # shared table (the record of each Proof, and nonces). No s3:ListBucket (the
+        # table says whether a Proof exists), no s3:DeleteObject, no signing key, no
+        # parameter.
+        policy = iam.Policy(self, "ArchiveRolePolicy", roles=[role])
+        _logical_id(policy, "ArchiveRolePolicy")
+        policy.add_statements(
+            iam.PolicyStatement(
+                actions=["dynamodb:GetItem", "dynamodb:PutItem"],
+                resources=[table.table_arn],
+                conditions={
+                    "ForAllValues:StringLike": {
+                        "dynamodb:LeadingKeys": [ARCHIVE_TABLE_PREFIX + "*"]
+                    }
+                },
+            ),
+            iam.PolicyStatement(
+                actions=["s3:GetObject", "s3:PutObject"],
+                resources=[Fn.join("", [proofs.attr_arn, "/proofs/*"])],
+            ),
+            iam.PolicyStatement(
+                actions=ARCHIVE_KEY_USE_ACTIONS, resources=[key.attr_arn], conditions=via_s3
+            ),
+        )
+
+        function = lambda_.CfnFunction(
+            self,
+            "ArchiveFunction",
+            function_name=ARCHIVE_FUNCTION_NAME,
+            description="ATP Proof archive of local Constructs: uploads and Challenges",
+            package_type="Image",
+            code=lambda_.CfnFunction.CodeProperty(image_uri=image.value_as_string),
+            # The Construct runtime's image, started as the archive.
+            image_config=lambda_.CfnFunction.ImageConfigProperty(entry_point=ARCHIVE_ENTRY_POINT),
+            architectures=["arm64"],
+            role=role.role_arn,
+            memory_size=ARCHIVE_MEMORY_MB,
+            timeout=ARCHIVE_TIMEOUT_SECONDS,
+            logging_config=lambda_.CfnFunction.LoggingConfigProperty(
+                log_group=log_group.ref, log_format="Text"
+            ),
+            environment=lambda_.CfnFunction.EnvironmentProperty(
+                variables={
+                    "ATP_EXCHANGE_URL": exchange.value_as_string,
+                    "ATP_ARCHIVE_URL": url,
+                    "ATP_ARCHIVE_DID": did,
+                    "ATP_TABLE": table.table_name,
+                    "ATP_TABLE_PREFIX": ARCHIVE_TABLE_PREFIX,
+                    "ATP_BUCKET": proofs.ref,
+                    "ATP_ARCHIVE_KMS_KEY_ID": key.attr_arn,
+                    "ATP_ARCHIVE_RETENTION_DAYS": retention.value_as_string,
+                }
+            ),
+        )
+        function.node.add_dependency(policy)
+
+        # The archive's REST API, served only through the strict domain at the base
+        # path "archive", and never mapped on the lenient domain: uploads and
+        # Challenges are signed requests of ATP systems.
+        api = apigw.CfnRestApi(
+            self,
+            "ArchiveApi",
+            name=ARCHIVE_FUNCTION_NAME,
+            description="ATP Proof archive of local Constructs",
+            endpoint_configuration=apigw.CfnRestApi.EndpointConfigurationProperty(
+                types=["REGIONAL"]
+            ),
+            disable_execute_api_endpoint=True,
+            security_policy=SECURITY_POLICY_NAME,
+            endpoint_access_mode="STRICT",
+            # A Proof reaches the function as its exact bytes (base64), and comes back so.
+            binary_media_types=["*/*"],
+        )
+        integration = apigw.CfnMethod.IntegrationProperty(
+            type="AWS_PROXY",
+            integration_http_method="POST",
+            uri=Fn.sub(
+                "arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/"
+                "functions/${Function}/invocations",
+                {"Function": function.attr_arn},
+            ),
+        )
+        proxy = apigw.CfnResource(
+            self,
+            "ArchiveProxyResource",
+            rest_api_id=api.ref,
+            parent_id=api.attr_root_resource_id,
+            path_part="{proxy+}",
+        )
+        methods = [
+            apigw.CfnMethod(
+                self,
+                logical,
+                rest_api_id=api.ref,
+                resource_id=resource_id,
+                http_method="ANY",
+                authorization_type="NONE",  # every call is a signed request (§7.5)
+                integration=integration,
+            )
+            for logical, resource_id in (
+                ("ArchiveRootMethod", api.attr_root_resource_id),  # /archive
+                ("ArchiveProxyMethod", proxy.ref),  # /archive/…
+            )
+        ]
+        deployment = apigw.CfnDeployment(
+            self,
+            "ArchiveDeployment" + hashlib.sha256(version.encode()).hexdigest()[:10],
+            rest_api_id=api.ref,
+            description=f"atp-python {version}",
+        )
+        deployment.node.add_dependency(*methods)
+        stage = apigw.CfnStage(
+            self,
+            "ArchiveStage",
+            rest_api_id=api.ref,
+            deployment_id=deployment.ref,
+            stage_name=STAGE,
+            # Rate limiting (spec §12.2, §13.2): beyond it API Gateway answers 429
+            # before the function runs.
+            method_settings=[
+                apigw.CfnStage.MethodSettingProperty(
+                    resource_path="/*",
+                    http_method="*",
+                    throttling_rate_limit=rate_limit.value_as_number,
+                    throttling_burst_limit=burst_limit.value_as_number,
+                )
+            ],
+        )
+        mapping = apigw.CfnBasePathMapping(
+            self,
+            "ArchiveMapping",
+            domain_name=domain.ref,
+            base_path=ARCHIVE,
+            rest_api_id=api.ref,
+            stage=STAGE,
+        )
+        mapping.node.add_dependency(stage)
+        lambda_.CfnPermission(
+            self,
+            "ArchiveApiInvokes",
+            action="lambda:InvokeFunction",
+            function_name=function.attr_arn,
+            principal="apigateway.amazonaws.com",
+            source_arn=Fn.sub(arn % ("execute-api", "${Api}/" + STAGE + "/*/*"), {"Api": api.ref}),
+        )
+        return {
+            "ArchiveUrl": (url, "The Proof archive of local Constructs: uploads, Challenges"),
+            "ArchiveDid": (did, "The archive's DID: the aud of uploads"),
+            "ArchiveBucketName": (proofs.ref, "The archive's bucket"),
+            "ArchiveKeyArn": (key.attr_arn, "The KMS key of the archive's bucket"),
+            "ArchiveFunctionArn": (function.attr_arn, "The archive's function"),
+            "ArchiveRestApiId": (api.ref, "The archive's REST API"),
+        }
 
 
 class ConstructStack(Stack):
@@ -646,19 +1074,7 @@ class ConstructStack(Stack):
             max_length=256,
             description="The registered system name (default: the ConstructId)",
         )
-        image_default: dict[str, Any] = {}
-        if image_uri is not None:
-            if not re.match(IMAGE_URI, image_uri):
-                raise ValueError(f"image_uri {image_uri!r} is not an ECR image pinned by digest")
-            image_default["default"] = image_uri
-        image = CfnParameter(
-            self,
-            "ImageUri",
-            type="String",
-            allowed_pattern=IMAGE_URI,
-            description="The runtime image, pinned by digest (default: this release's image)",
-            **image_default,
-        )
+        image = _image_parameter(self, image_uri)
         hostname = CfnParameter(
             self,
             "Hostname",
@@ -741,6 +1157,17 @@ class ConstructStack(Stack):
             default="",
             allowed_pattern=REGISTRAR_ARN,
             description="IAM principal allowed to invoke the function (registration); optional",
+        )
+        # /archive of the organization's hostname is its Proof archive.
+        cdk.CfnRule(
+            self,
+            "ArchiveIsReserved",
+            assertions=[
+                cdk.CfnRuleAssertion(
+                    assert_=Fn.condition_not(Fn.condition_equals(cid.value_as_string, ARCHIVE)),
+                    assert_description="ConstructId archive is reserved for the Proof archive",
+                )
+            ],
         )
         has_name = cdk.CfnCondition(
             self, "HasName", expression=Fn.condition_not(Fn.condition_equals(name, ""))
@@ -1084,7 +1511,7 @@ def synthesize(version: str, image_uri: str | None, outdir: str) -> dict[str, di
     ``ValueError`` if a template references a CDK asset or the bootstrap stack.
     """
     app = cdk.App(outdir=outdir, context=SYNTH_CONTEXT)
-    org = OrganizationStack(app, "AtpOrganization", version=version)
+    org = OrganizationStack(app, "AtpOrganization", version=version, image_uri=image_uri)
     user = UserStack(app, "AtpUser", version=version)
     construct = ConstructStack(app, "AtpConstruct", version=version, image_uri=image_uri)
     assembly = app.synth()

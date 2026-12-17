@@ -1,6 +1,6 @@
 """
 Synthesize the release-time templates of hosted Constructs (deploy/aws/hosted.py,
-template contract v4) and check them.
+template contract v5) and check them.
 
 Skipped unless the CDK libraries are importable, for example:
 
@@ -104,12 +104,13 @@ def test_templates_need_neither_cdk_assets_nor_a_bootstrap_stack(
         text = json.dumps(template)
         assert "BootstrapVersion" not in text and "AssetParameters" not in text
         assert "cdk-" not in text and "Metadata" not in text
-        # The one rule: lenient access needs its certificate (organization template).
-        assert set(template.get("Rules", {})) <= {"LenientNeedsCertificate"}
+        # The rules: lenient access needs its certificate (organization template), and
+        # no Construct takes the archive's path (Construct template).
+        assert set(template.get("Rules", {})) <= {"LenientNeedsCertificate", "ArchiveIsReserved"}
         assert not any(
             p.get("Type", "").startswith("AWS::SSM") for p in template["Parameters"].values()
         )
-        assert "template contract v4" in template["Description"]
+        assert "template contract v5" in template["Description"]
         assert f"atp-python {VERSION}" in template["Description"]
         assert template["Outputs"]["TemplateVersion"]["Value"] == VERSION
 
@@ -133,7 +134,12 @@ def test_parameters(org: dict[str, Any], user: dict[str, Any], construct: dict[s
         "ProofRetentionDays",
         "LenientAccess",
         "LenientCertificateArn",
+        # the Proof archive of local Constructs: its function's image and throttling
+        "ImageUri",
+        "ArchiveRateLimit",
+        "ArchiveBurstLimit",
     }
+    assert org["Parameters"]["ImageUri"]["Default"] == IMAGE
     assert org["Parameters"]["ParentDomain"]["Default"] == "aiquilibria.net"
     assert set(user["Parameters"]) == {"UserId", "OrganizationSlug", "ReassignedRoleArns"}
     assert user["Parameters"]["ReassignedRoleArns"]["Default"] == ""
@@ -206,6 +212,12 @@ def test_proof_retention_parameters(org: dict[str, Any], construct: dict[str, An
             [IMAGE],
             [IMAGE.split("@")[0] + ":latest", "docker.io/x@sha256:" + "a" * 64],
         ),
+        (
+            "org",
+            "ImageUri",
+            [IMAGE],
+            [IMAGE.split("@")[0] + ":latest", "docker.io/x@sha256:" + "a" * 64],
+        ),
         ("construct", "ChallengeProbability", ["0", "0.1", "1"], ["1.5", "-0.1", "x"]),
         (
             "construct",
@@ -227,6 +239,7 @@ def test_parameter_patterns(
 def test_image_uri_without_a_release_image_is_required(hosted: Any, tmp_path: Path) -> None:
     templates = hosted.synthesize(VERSION, None, str(tmp_path))
     assert "Default" not in templates["atp-construct.template.json"]["Parameters"]["ImageUri"]
+    assert "Default" not in templates["atp-org.template.json"]["Parameters"]["ImageUri"]
     with pytest.raises(ValueError, match="digest"):
         hosted.synthesize(VERSION, IMAGE.split("@")[0] + ":latest", str(tmp_path / "x"))
 
@@ -333,7 +346,7 @@ def test_lenient_access_on_and_off_changes_no_other_resource(templates: dict[str
 
 
 def test_shared_bucket_has_object_lock_and_grants_nothing(org: dict[str, Any]) -> None:
-    _, bucket = _one(org, "AWS::S3::Bucket")
+    bucket = _of(org, "AWS::S3::Bucket")["Proofs"]
     assert bucket["ObjectLockEnabled"] is True
     assert bucket["VersioningConfiguration"] == {"Status": "Enabled"}
     lock = bucket["ObjectLockConfiguration"]
@@ -349,7 +362,8 @@ def test_shared_bucket_has_object_lock_and_grants_nothing(org: dict[str, Any]) -
     assert rule["ExpirationInDays"] == {"Ref": "ProofRetentionDays"}
     assert org["Resources"]["Proofs"]["DeletionPolicy"] == "Retain"
     # The bucket policy only refuses plain HTTP.
-    _, policy = _one(org, "AWS::S3::BucketPolicy")
+    policy = _of(org, "AWS::S3::BucketPolicy")["ProofsPolicy"]
+    assert policy["Bucket"] == {"Ref": "Proofs"}
     assert [s["Effect"] for s in policy["PolicyDocument"]["Statement"]] == ["Deny"]
 
 
@@ -377,6 +391,12 @@ def test_organization_outputs(org: dict[str, Any]) -> None:
         "LenientHostname",
         "LenientRegionalDomainName",
         "LenientRegionalHostedZoneId",
+        "ArchiveUrl",
+        "ArchiveDid",
+        "ArchiveBucketName",
+        "ArchiveKeyArn",
+        "ArchiveFunctionArn",
+        "ArchiveRestApiId",
     }
     assert outputs["RegionalDomainName"]["Value"] == {
         "Fn::GetAtt": ["Domain", "RegionalDomainName"]
@@ -391,6 +411,326 @@ def test_nothing_is_always_on(templates: dict[str, Any]) -> None:
         kinds = {r["Type"] for r in template["Resources"].values()}
         assert not {k for k in kinds if k.startswith(("AWS::ElasticLoadBalancing", "AWS::ECS::"))}
         assert not {k for k in kinds if k.startswith(("AWS::EC2::", "AWS::RDS::"))}
+
+
+# ---------------------------------------------------------------------------
+# The Proof archive of local Constructs (organization template)
+# ---------------------------------------------------------------------------
+
+ARCHIVE_RESOURCES = {
+    "Archive": "AWS::S3::Bucket",
+    "ArchivePolicy": "AWS::S3::BucketPolicy",
+    "ArchiveKey": "AWS::KMS::Key",
+    "ArchiveKeyAlias": "AWS::KMS::Alias",
+    "ArchiveRole": "AWS::IAM::Role",
+    "ArchiveRolePolicy": "AWS::IAM::Policy",
+    "ArchiveLogs": "AWS::Logs::LogGroup",
+    "ArchiveFunction": "AWS::Lambda::Function",
+    "ArchiveApi": "AWS::ApiGateway::RestApi",
+    "ArchiveProxyResource": "AWS::ApiGateway::Resource",
+    "ArchiveRootMethod": "AWS::ApiGateway::Method",
+    "ArchiveProxyMethod": "AWS::ApiGateway::Method",
+    "ArchiveStage": "AWS::ApiGateway::Stage",
+    "ArchiveMapping": "AWS::ApiGateway::BasePathMapping",
+    "ArchiveApiInvokes": "AWS::Lambda::Permission",
+}
+
+
+def test_archive_is_always_part_of_the_organization(org: dict[str, Any]) -> None:
+    """No flag: a local Construct works once the organization stack exists."""
+    resources = org["Resources"]
+    for name, kind in ARCHIVE_RESOURCES.items():
+        assert resources[name]["Type"] == kind
+        assert "Condition" not in resources[name], name
+    (deployment,) = [k for k in resources if k.startswith("ArchiveDeployment")]
+    assert set(resources) == {
+        "Domain",
+        "LenientDomain",
+        "State",
+        "Proofs",
+        "ProofsPolicy",
+        deployment,
+        *ARCHIVE_RESOURCES,
+    }
+
+
+def test_archive_bucket(org: dict[str, Any]) -> None:
+    bucket = _of(org, "AWS::S3::Bucket")["Archive"]
+    # Not versioned, no Object Lock: written once, removed by the lifecycle.
+    assert "VersioningConfiguration" not in bucket
+    assert "ObjectLockEnabled" not in bucket and "ObjectLockConfiguration" not in bucket
+    assert all(bucket["PublicAccessBlockConfiguration"].values())
+    assert len(bucket["PublicAccessBlockConfiguration"]) == 4
+    assert bucket["OwnershipControls"] == {"Rules": [{"ObjectOwnership": "BucketOwnerEnforced"}]}
+    # SSE-KMS with the archive's key.
+    (rule,) = bucket["BucketEncryption"]["ServerSideEncryptionConfiguration"]
+    assert rule == {
+        "ServerSideEncryptionByDefault": {
+            "SSEAlgorithm": "aws:kms",
+            "KMSMasterKeyID": {"Fn::GetAtt": ["ArchiveKey", "Arn"]},
+        },
+        "BucketKeyEnabled": True,
+    }
+    # The lifecycle is the deployment's retention, as for hosted Constructs.
+    (rule,) = bucket["LifecycleConfiguration"]["Rules"]
+    assert rule["Status"] == "Enabled" and rule["Prefix"] == "proofs/"
+    assert rule["ExpirationInDays"] == {"Ref": "ProofRetentionDays"}
+    assert org["Resources"]["Archive"]["DeletionPolicy"] == "Retain"
+    assert org["Resources"]["Archive"]["UpdateReplacePolicy"] == "Retain"
+
+
+def test_archive_bucket_policy_is_tls_only_and_write_once(org: dict[str, Any]) -> None:
+    policy = _of(org, "AWS::S3::BucketPolicy")["ArchivePolicy"]
+    assert policy["Bucket"] == {"Ref": "Archive"}
+    statements = {s["Sid"]: s for s in policy["PolicyDocument"]["Statement"]}
+    assert set(statements) == {"TlsOnly", "WriteOnce"}
+    assert all(s["Effect"] == "Deny" for s in statements.values())  # it grants nothing
+    tls = statements["TlsOnly"]
+    assert tls["Action"] == "s3:*" and tls["Principal"] == {"AWS": "*"}
+    assert tls["Condition"] == {"Bool": {"aws:SecureTransport": "false"}}
+    arn = {"Fn::GetAtt": ["Archive", "Arn"]}
+    assert tls["Resource"] == [arn, {"Fn::Join": ["", [arn, "/*"]]}]
+    once = statements["WriteOnce"]
+    assert once["Action"] == "s3:PutObject" and once["Principal"] == {"AWS": "*"}
+    assert once["Condition"] == {"Null": {"s3:if-none-match": "true"}}
+
+
+def test_archive_key_is_used_by_the_archive_alone(org: dict[str, Any]) -> None:
+    key = _of(org, "AWS::KMS::Key")["ArchiveKey"]
+    assert key["KeySpec"] == "SYMMETRIC_DEFAULT" and key["KeyUsage"] == "ENCRYPT_DECRYPT"
+    assert key["EnableKeyRotation"] is True
+    assert org["Resources"]["ArchiveKey"]["DeletionPolicy"] == "Retain"
+    statements = {s["Sid"]: s for s in key["KeyPolicy"]["Statement"]}
+    assert set(statements) == {"AccountAdministers", "ArchiveEncryptsAndDecryptsThroughS3"}
+    admin = statements["AccountAdministers"]
+    root = {"Fn::Sub": "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"}
+    assert admin["Principal"] == {"AWS": root}
+    # The account administers the key and cannot read a Proof with it.
+    use = {"kms:Decrypt", "kms:Encrypt", "kms:GenerateDataKey", "kms:ReEncryptFrom", "kms:Sign"}
+    assert not use & set(admin["Action"])
+    assert not any("*" in a or a.startswith("kms:GenerateDataKey") for a in admin["Action"])
+    assert "kms:CreateGrant" not in admin["Action"]
+    uses = statements["ArchiveEncryptsAndDecryptsThroughS3"]
+    assert uses["Principal"] == {"AWS": {"Fn::GetAtt": ["ArchiveRole", "Arn"]}}
+    assert sorted(uses["Action"]) == ["kms:Decrypt", "kms:GenerateDataKey"]
+    assert uses["Condition"] == {
+        "StringEquals": {"kms:ViaService": {"Fn::Sub": "s3.${AWS::Region}.amazonaws.com"}}
+    }
+    alias = _of(org, "AWS::KMS::Alias")["ArchiveKeyAlias"]
+    assert alias["AliasName"] == {"Fn::Sub": "alias/atp/${OrganizationSlug}/archive"}
+    # No signing key in the organization template: the archive signs nothing.
+    assert [k["KeyUsage"] for k in _of(org, "AWS::KMS::Key").values()] == ["ENCRYPT_DECRYPT"]
+
+
+def test_archive_role_is_least_privilege(org: dict[str, Any]) -> None:
+    role = _of(org, "AWS::IAM::Role")["ArchiveRole"]
+    # Under the runtime path (only the Exchange's deployers change such roles), in a
+    # segment that is no member's id: no member's key policy admits it.
+    assert role["Path"] == "/atp-construct-runtime/archive/"
+    assert not re.match(_load("hosted", DEPLOY / "hosted.py").USER_ID, "archive")
+    assert "RoleName" not in role and "Policies" not in role
+    (managed,) = role["ManagedPolicyArns"]
+    assert "service-role/AWSLambdaBasicExecutionRole" in json.dumps(managed)
+    trust = role["AssumeRolePolicyDocument"]["Statement"]
+    assert [s["Principal"] for s in trust] == [{"Service": "lambda.amazonaws.com"}]
+
+    by_action: dict[str, dict[str, Any]] = {}
+    for s in _policy(org, "ArchiveRole"):
+        assert s["Effect"] == "Allow"
+        assert s["Resource"] != "*", s
+        for a in _actions(s):
+            assert "*" not in a, s
+            assert a not in by_action, a
+            by_action[a] = s
+    # Its bucket, its key for that bucket, and its items of the table: nothing else.
+    assert set(by_action) == {
+        "dynamodb:GetItem",
+        "dynamodb:PutItem",
+        "s3:GetObject",
+        "s3:PutObject",
+        "kms:Decrypt",
+        "kms:GenerateDataKey",
+    }
+    dynamo = by_action["dynamodb:PutItem"]
+    assert dynamo["Resource"] == {"Fn::GetAtt": ["State", "Arn"]}
+    assert dynamo["Condition"] == {
+        "ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["archive#*"]}
+    }
+    for action in ("s3:GetObject", "s3:PutObject"):
+        assert by_action[action]["Resource"] == {
+            "Fn::Join": ["", [{"Fn::GetAtt": ["Archive", "Arn"]}, "/proofs/*"]]
+        }
+    for action in ("kms:Decrypt", "kms:GenerateDataKey"):
+        assert by_action[action]["Resource"] == {"Fn::GetAtt": ["ArchiveKey", "Arn"]}
+        assert by_action[action]["Condition"] == {
+            "StringEquals": {"kms:ViaService": {"Fn::Sub": "s3.${AWS::Region}.amazonaws.com"}}
+        }
+    # Neither the hosted Constructs' bucket, nor a signature, a parameter, or a delete.
+    text = json.dumps(_policy(org, "ArchiveRole"))
+    assert '"Proofs"' not in text
+    for absent in ("kms:Sign", "ssm:", "s3:Delete", "s3:ListBucket", "dynamodb:Query", "iam:"):
+        assert absent not in text, absent
+
+
+def test_a_constructs_keys_never_meet_the_archives(construct: dict[str, Any]) -> None:
+    """A Construct's keys of the shared table are <ConstructId>#…, and no Construct is
+    named archive, so archive#… is the archive's alone."""
+    rule = construct["Rules"]["ArchiveIsReserved"]
+    assert "RuleCondition" not in rule
+    assert rule["Assertions"][0]["Assert"] == {
+        "Fn::Not": [{"Fn::Equals": [{"Ref": "ConstructId"}, "archive"]}]
+    }
+
+
+def test_archive_function(org: dict[str, Any]) -> None:
+    function = org["Resources"]["ArchiveFunction"]["Properties"]
+    assert function["FunctionName"] == "atp-archive"
+    assert function["PackageType"] == "Image"
+    assert function["Code"] == {"ImageUri": {"Ref": "ImageUri"}}  # the runtime's image
+    assert function["ImageConfig"] == {
+        "EntryPoint": ["/opt/venv/bin/python", "-m", "atp.construct.archive_aws"]
+    }
+    assert function["Architectures"] == ["arm64"]
+    assert function["Role"] == {"Fn::GetAtt": ["ArchiveRole", "Arn"]}
+    assert function["Timeout"] == 29  # API Gateway's integration timeout; no streaming
+    assert org["Resources"]["ArchiveFunction"]["DependsOn"] == ["ArchiveRolePolicy"]
+    assert function["LoggingConfig"]["LogGroup"] == {"Ref": "ArchiveLogs"}
+    logs = _of(org, "AWS::Logs::LogGroup")["ArchiveLogs"]
+    assert logs == {"LogGroupName": "/aws/lambda/atp-archive", "RetentionInDays": 90}
+    assert function["Environment"]["Variables"] == {
+        "ATP_EXCHANGE_URL": {"Ref": "ExchangeUrl"},
+        "ATP_ARCHIVE_URL": {"Fn::Sub": "https://${OrganizationSlug}.${ParentDomain}/archive"},
+        "ATP_ARCHIVE_DID": {"Fn::Sub": "did:web:${OrganizationSlug}.${ParentDomain}:archive"},
+        "ATP_TABLE": {"Ref": "State"},
+        "ATP_TABLE_PREFIX": "archive#",
+        "ATP_BUCKET": {"Ref": "Archive"},
+        "ATP_ARCHIVE_KMS_KEY_ID": {"Fn::GetAtt": ["ArchiveKey", "Arn"]},
+        "ATP_ARCHIVE_RETENTION_DAYS": {"Ref": "ProofRetentionDays"},
+    }
+    # No signing key, no API key, no parameter path.
+    text = json.dumps(function)
+    for absent in ("ATP_KMS_KEY_ID", "ATP_API_KEY", "ATP_PARAMETER", "ATP_KID"):
+        assert absent not in text
+
+
+def test_archive_entry_point_and_prefix_match_the_sdk(hosted: Any) -> None:
+    from atp.construct import archive_aws
+
+    assert hosted.ARCHIVE_ENTRY_POINT[-1] == archive_aws.__name__
+    assert callable(archive_aws.main)
+    assert hosted.ARCHIVE_TABLE_PREFIX == archive_aws.TABLE_PREFIX
+    assert hosted.ARCHIVE_TIMEOUT_SECONDS <= 29
+
+
+def test_archive_is_served_at_the_strict_domain_only(org: dict[str, Any]) -> None:
+    api = _of(org, "AWS::ApiGateway::RestApi")["ArchiveApi"]
+    assert api["DisableExecuteApiEndpoint"] is True
+    assert api["EndpointConfiguration"] == {"Types": ["REGIONAL"]}
+    assert api["SecurityPolicy"] == PQ_POLICY
+    assert api["EndpointAccessMode"] == "STRICT"
+    assert api["BinaryMediaTypes"] == ["*/*"]  # a Proof's exact bytes
+    # One mapping in the organization template: base path archive on the strict domain.
+    name, mapping = _one(org, "AWS::ApiGateway::BasePathMapping")
+    assert name == "ArchiveMapping"
+    assert mapping == {
+        "DomainName": {"Ref": "Domain"},
+        "BasePath": "archive",
+        "RestApiId": {"Ref": "ArchiveApi"},
+        "Stage": "live",
+    }
+    assert org["Resources"]["ArchiveMapping"]["DependsOn"] == ["ArchiveStage"]
+    # Nothing of the archive names the lenient domain.
+    for name in [*ARCHIVE_RESOURCES, *[k for k in org["Outputs"] if k.startswith("Archive")]]:
+        section = org["Resources"].get(name) or org["Outputs"][name]
+        text = json.dumps(section)
+        assert "LenientDomain" not in text and "compat" not in text, name
+
+
+def test_every_archive_path_reaches_its_function(org: dict[str, Any]) -> None:
+    (proxy,) = _of(org, "AWS::ApiGateway::Resource").values()
+    assert proxy["PathPart"] == "{proxy+}"
+    methods = _of(org, "AWS::ApiGateway::Method")
+    assert {json.dumps(m["ResourceId"]) for m in methods.values()} == {
+        json.dumps({"Fn::GetAtt": ["ArchiveApi", "RootResourceId"]}),
+        json.dumps({"Ref": "ArchiveProxyResource"}),
+    }
+    for method in methods.values():
+        assert method["HttpMethod"] == "ANY"
+        assert method["AuthorizationType"] == "NONE"  # signed requests (§7.5)
+        integration = method["Integration"]
+        assert integration["Type"] == "AWS_PROXY"
+        assert integration["IntegrationHttpMethod"] == "POST"
+        assert "ResponseTransferMode" not in integration  # answered whole
+        uri = json.dumps(integration["Uri"])
+        assert "lambda:path/2015-03-31/functions/${Function}/invocations" in uri
+        assert '"ArchiveFunction", "Arn"' in uri
+    invokes = _of(org, "AWS::Lambda::Permission")["ArchiveApiInvokes"]
+    assert invokes["Principal"] == "apigateway.amazonaws.com"
+    assert invokes["FunctionName"] == {"Fn::GetAtt": ["ArchiveFunction", "Arn"]}
+    assert "${Api}/live/*/*" in json.dumps(invokes["SourceArn"])
+
+
+def test_archive_is_throttled_by_api_gateway(org: dict[str, Any]) -> None:
+    stage = _of(org, "AWS::ApiGateway::Stage")["ArchiveStage"]
+    assert stage["StageName"] == "live"
+    assert stage["MethodSettings"] == [
+        {
+            "ResourcePath": "/*",
+            "HttpMethod": "*",
+            "ThrottlingRateLimit": {"Ref": "ArchiveRateLimit"},
+            "ThrottlingBurstLimit": {"Ref": "ArchiveBurstLimit"},
+        }
+    ]
+    rate, burst = org["Parameters"]["ArchiveRateLimit"], org["Parameters"]["ArchiveBurstLimit"]
+    assert (rate["Type"], rate["Default"], rate["MinValue"]) == ("Number", 50, 1)
+    assert (burst["Type"], burst["Default"], burst["MinValue"]) == ("Number", 100, 1)
+
+
+def test_each_release_redeploys_the_archive_stage(
+    hosted: Any, org: dict[str, Any], tmp_path: Path
+) -> None:
+    other = hosted.synthesize("0.3.1", IMAGE, str(tmp_path))["atp-org.template.json"]
+    first = [k for k in org["Resources"] if k.startswith("ArchiveDeployment")]
+    second = [k for k in other["Resources"] if k.startswith("ArchiveDeployment")]
+    assert len(first) == len(second) == 1 and first != second
+    assert other["Resources"]["ArchiveStage"]["Properties"]["DeploymentId"] == {"Ref": second[0]}
+    assert set(org["Resources"]) - set(first) == set(other["Resources"]) - set(second)
+
+
+def test_archive_outputs(org: dict[str, Any]) -> None:
+    """What the Exchange hands a local Construct: the archive's address and DID, the
+    values it derives from its own configuration."""
+    outputs = org["Outputs"]
+    assert outputs["ArchiveUrl"]["Value"] == {
+        "Fn::Sub": "https://${OrganizationSlug}.${ParentDomain}/archive"
+    }
+    assert outputs["ArchiveDid"]["Value"] == {
+        "Fn::Sub": "did:web:${OrganizationSlug}.${ParentDomain}:archive"
+    }
+    assert outputs["ArchiveBucketName"]["Value"] == {"Ref": "Archive"}
+    assert outputs["ArchiveKeyArn"]["Value"] == {"Fn::GetAtt": ["ArchiveKey", "Arn"]}
+    assert outputs["ArchiveFunctionArn"]["Value"] == {"Fn::GetAtt": ["ArchiveFunction", "Arn"]}
+    assert outputs["ArchiveRestApiId"]["Value"] == {"Ref": "ArchiveApi"}
+
+
+def test_archive_url_and_did_agree_with_the_sdk() -> None:
+    from atp.construct.archive_service import ArchiveSettings, archive_did
+
+    url = "https://acme.aiquilibria.net/archive"
+    assert archive_did(url) == "did:web:acme.aiquilibria.net:archive"
+    assert ArchiveSettings(url=url + "/").path == "/archive"
+
+
+def test_organization_template_now_creates_a_role(
+    org: dict[str, Any], user: dict[str, Any]
+) -> None:
+    """The organization stack needs CAPABILITY_IAM from contract v5 on; the user stack
+    still needs none."""
+    assert [k for k, r in org["Resources"].items() if r["Type"].startswith("AWS::IAM::")] == [
+        "ArchiveRole",
+        "ArchiveRolePolicy",
+    ]
+    assert not any(r["Type"].startswith("AWS::IAM::") for r in user["Resources"].values())
 
 
 # ---------------------------------------------------------------------------
@@ -695,7 +1035,7 @@ def test_release_script_writes_templates_and_manifest(tmp_path: Path) -> None:
         "manifest.json",
     ]
     manifest = json.loads((target / "manifest.json").read_text())
-    assert manifest["template_contract"] == "4"
+    assert manifest["template_contract"] == "5"
     assert manifest["templates"] == {
         "organization": "atp-org.template.json",
         "user": "atp-user.template.json",
@@ -706,8 +1046,9 @@ def test_release_script_writes_templates_and_manifest(tmp_path: Path) -> None:
     assert manifest["image_digest"] == "sha256:" + "ab" * 32
     for name, digest in manifest["sha256"].items():
         assert hashlib.sha256((target / name).read_bytes()).hexdigest() == digest
-    construct = json.loads((target / "atp-construct.template.json").read_text())
-    assert construct["Parameters"]["ImageUri"]["Default"] == IMAGE
+    for name in ("atp-construct.template.json", "atp-org.template.json"):
+        template = json.loads((target / name).read_text())
+        assert template["Parameters"]["ImageUri"]["Default"] == IMAGE
     with pytest.raises(ValueError):
         script.release("latest", IMAGE, tmp_path)
 
