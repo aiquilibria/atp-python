@@ -147,6 +147,13 @@ class ObjectProofStore(ProofStore):
         except ConditionFailedError as e:
             raise ATPStorageError(f"Proof {proof.task_id} is already stored") from e
 
+    def stored_bytes(self, task_id: str) -> bytes | None:
+        """
+        The Proof of ``task_id`` exactly as stored: the bytes ``get_record`` parses
+        and a Challenge is answered from (§12.2). ``None`` when absent.
+        """
+        return self.objects.get(self.key(task_id))
+
     def _indexed_expiry(self, task_id: str) -> float | None:
         if self.index is None:
             return None

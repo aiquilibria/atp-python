@@ -408,7 +408,10 @@ def construct_from_env(
                                     shared bucket)
     ``ATP_KMS_KEY_ID``, ``ATP_KID``  the ML-DSA-65 key and its registered ``kid``
                                     (unset: derived from the key, ``kms_kid``)
-    ``ATP_ROUTES``                  JSON list of routes (``routes_from_config``)
+    ``ATP_ROUTES``                  JSON list of routes (``routes_from_config``);
+                                    a local server (``stdio``, ``local``) is
+                                    refused with ``ValueError``: it runs only on
+                                    its principal's computer
     ``ATP_PARAMETER_PREFIX``        Parameter Store prefix of the credentials of
                                     proxied services (``SecureString`` parameters)
     ``ATP_PARAMETER_CACHE_SECONDS`` how long a parameter value is cached (300)
@@ -478,7 +481,8 @@ def construct_from_env(
         objects=S3ObjectStore(env["ATP_BUCKET"], client=client("s3")),
         secrets=secrets,
         scheduler=scheduler,
-        routes=routes_from_config(json.loads(env.get("ATP_ROUTES", "[]"))),
+        # Local servers need a process on the principal's computer: refused here.
+        routes=routes_from_config(json.loads(env.get("ATP_ROUTES", "[]")), local_servers=False),
         settings=settings,
         proof_prefix=env.get("ATP_PROOF_PREFIX", PROOF_PREFIX),
     )

@@ -389,6 +389,75 @@ def test_harden_server_tls() -> None:
     assert context.minimum_version == ssl.TLSVersion.TLSv1_3
 
 
+# -- local servers ----------------------------------------------------------------
+
+
+def _with_local_server(workdir: Path) -> None:
+    (workdir / "project").mkdir()
+    grants = json.loads((workdir / "grants.json").read_text())
+    grants["capabilities"].append({"cmd": "/shell", "local": "shell", "cwd": "project"})
+    (workdir / "grants.json").write_text(json.dumps(grants))
+
+
+def test_serve_app_runs_local_servers_and_ends_them_on_shutdown(workdir, exchange) -> None:
+    assert init("--url", "https://gateway.example/") == 0
+    assert run("register") == 0
+    _with_local_server(workdir)
+    data = config(workdir)
+    data.update(max_local_servers=3, local_server_grace_seconds=1.5)
+    (workdir / "atp-construct.json").write_text(json.dumps(data))
+    conf = cli.ConstructConfig.load(workdir / "atp-construct.json")
+    assert conf.to_json()["max_local_servers"] == 3
+    construct = cli.build_construct(conf, "test-key")
+    assert construct.settings.max_local_servers == 3
+    assert construct.local_servers.limit == 3 and construct.local_servers.grace == 1.5
+    app = cli.serve_app(construct, conf)
+    pids: list[int] = []
+
+    async def scenario() -> None:
+        sent: list[dict[str, Any]] = []
+        events: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+        async def send(message: dict[str, Any]) -> None:
+            sent.append(message)
+
+        lifespan = asyncio.ensure_future(app({"type": "lifespan"}, events.get, send))
+        await events.put({"type": "lifespan.startup"})
+        while not sent:
+            await asyncio.sleep(0.01)
+        from atp.construct import AgentTarget, Grant, TokenAccess
+
+        opened = await construct.open_task(
+            AgentTarget(token=TokenAccess("bot")),
+            "work",
+            [Grant("/shell")],
+            deadline=datetime.fromtimestamp(datetime.now(UTC).timestamp() + 60, tz=UTC),
+        )
+        session = construct.local_session(opened.task_id, "/shell")
+        assert session is not None
+        assert [t["name"] for t in await session.list_tools()][0] == "run"
+        assert session.process is not None
+        pids.append(session.process.pid)
+        await events.put({"type": "lifespan.shutdown"})
+        await lifespan
+        assert sent[-1] == {"type": "lifespan.shutdown.complete"}
+        assert session.process is None and construct.local_servers.live == 0
+
+    asyncio.run(scenario())
+    with pytest.raises(ProcessLookupError):
+        import os
+
+        os.kill(pids[0], 0)
+
+
+def test_deploy_info_refuses_local_servers(workdir, capsys) -> None:
+    assert init() == 0
+    _with_local_server(workdir)
+    assert run("deploy-info") == 1
+    err = capsys.readouterr().err
+    assert "/shell" in err and "local server" in err and "atp-construct serve" in err
+
+
 # -- deploy-info --------------------------------------------------------------
 
 

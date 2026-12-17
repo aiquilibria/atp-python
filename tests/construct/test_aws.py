@@ -890,3 +890,26 @@ async def test_hosted_mcp_endpoints_and_the_lenient_domain(
     assert access["token"] not in json.dumps(items)
     digest = "sha256:" + hashlib.sha256(access["token"].encode()).hexdigest()
     assert any(i["pk"]["S"] == f"gateway#token:{digest}" for i in items)
+
+
+# ---------------------------------------------------------------------------
+# Local servers are refused: they need a process on the principal's computer
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
+        {"cmd": "/shell", "local": "shell", "cwd": "/tmp"},
+        {"cmd": "/git", "stdio": {"command": "git-mcp", "cwd": "/tmp"}},
+    ],
+)
+def test_hosted_construct_refuses_local_servers(aws_env, route):
+    routes = json.dumps([{"cmd": "/m", "mcp": {"url": "https://m.test/"}}, route])
+    with pytest.raises(ValueError, match="hosted Construct cannot serve") as raised:
+        aws.construct_from_env(
+            hosted_env(ATP_ROUTES=routes),
+            clients=aws_clients(aws_env, FakeKms()),
+            function_arn=FUNCTION_ARN,
+        )
+    assert route["cmd"] in str(raised.value) and "local server" in str(raised.value)

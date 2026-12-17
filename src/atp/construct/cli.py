@@ -31,7 +31,9 @@ written to the config file. The config file (default ``atp-construct.json``, or
       "challenge_probability": 0.1,
       "registration": {"system_id": …, "system_uri": …, "did": …, "registered_at": …},
       "previous_keys": [{"kind": "file", "kid": …, "path": …, "valid_until": …}],
-      "lenient_hosts": ["gateway-compat.example.com"]
+      "lenient_hosts": ["gateway-compat.example.com"],
+      "max_local_servers": 8,
+      "local_server_grace_seconds": 5
     }
 
 ``lenient_hosts`` (optional; ``ATP_CONSTRUCT_LENIENT_HOSTS``, comma-separated, takes
@@ -42,6 +44,11 @@ terminator in front that also accepts classical key exchange. Caveat: on the len
 address, a client that does not offer ML-KEM sends its token, requests, and responses
 under classical key exchange, and recorded traffic could be decrypted later by a
 quantum-capable adversary; records are unaffected (ML-DSA signatures and commits).
+
+``max_local_servers`` and ``local_server_grace_seconds`` (optional) bound the local
+servers of the grants file (``stdio`` and ``local`` entries, ``atp.construct.stdio``):
+how many processes are held at once, and how long one is given after ``SIGTERM``.
+``serve`` runs local servers; ``deploy-info`` refuses a grants file that has one.
 
 ``key`` is ``{"kind": "kms", "kid": "kms-1", "arn": …}`` for a key in AWS KMS (extra
 ``aws``). Relative paths are resolved against the directory of the config file. The
@@ -117,6 +124,8 @@ class ConstructConfig:
     registration: dict[str, Any] | None = None
     previous_keys: list[dict[str, Any]] = field(default_factory=list)
     lenient_hosts: list[str] = field(default_factory=list)
+    max_local_servers: int | None = None
+    local_server_grace_seconds: float | None = None
 
     def resolve(self, value: str) -> Path:
         """A path of the config file, relative to its directory."""
@@ -144,6 +153,9 @@ class ConstructConfig:
         }
         if self.lenient_hosts:
             data["lenient_hosts"] = self.lenient_hosts
+        for name in ("max_local_servers", "local_server_grace_seconds"):
+            if getattr(self, name) is not None:
+                data[name] = getattr(self, name)
         return data
 
     def save(self) -> None:
@@ -182,6 +194,16 @@ class ConstructConfig:
                 registration=data.get("registration"),
                 previous_keys=list(data.get("previous_keys") or []),
                 lenient_hosts=[str(h) for h in data.get("lenient_hosts") or []],
+                max_local_servers=(
+                    int(data["max_local_servers"])
+                    if data.get("max_local_servers") is not None
+                    else None
+                ),
+                local_server_grace_seconds=(
+                    float(data["local_server_grace_seconds"])
+                    if data.get("local_server_grace_seconds") is not None
+                    else None
+                ),
             )
         except (TypeError, ValueError) as e:
             raise CLIError(f"{path}: {e}") from None
@@ -641,8 +663,14 @@ def build_construct(
     grants = grants or load_grants(config.resolve(config.grants))
     state = config.resolve(config.state_dir)
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    client = make_client(config, key, signer)
+    local: dict[str, Any] = {}
+    if config.max_local_servers is not None:
+        local["max_local_servers"] = config.max_local_servers
+    if config.local_server_grace_seconds is not None:
+        local["local_server_grace_seconds"] = config.local_server_grace_seconds
     return Construct(
-        client=make_client(config, key, signer),
+        client=client,
         signer=signer,
         kv=SQLiteKeyValueStore(state / "construct.db"),
         objects=FileObjectStore(state / "proofs"),
@@ -652,6 +680,7 @@ def build_construct(
         settings=Settings(
             challenge_probability=config.challenge_probability,
             lenient_hosts=configured_lenient_hosts(config),
+            **local,
         ),
     )
 
@@ -694,6 +723,7 @@ def serve_app(construct: Construct, config: ConstructConfig) -> Any:
                     return
                 await send({"type": "lifespan.startup.complete"})
             elif event["type"] == "lifespan.shutdown":
+                await construct.close()  # ends the local server processes
                 await construct.drain()
                 await construct.client.close()
                 await send({"type": "lifespan.shutdown.complete"})
@@ -750,6 +780,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
     routes = ", ".join(r.endpoint for r in construct.routes) or "none"
     scheme = "https" if tls else "http"
     print(f"Serving {config.name} at {scheme}://{args.host}:{args.port}/ (MCP endpoints: {routes})")
+    if grants.local_servers():
+        print(
+            f"Local servers: {', '.join(grants.local_servers())} (one process per Task, in the "
+            "configured folder, with only the configured environment)."
+        )
     if construct.settings.lenient_hosts:
         print(
             f"Lenient address: {', '.join(construct.settings.lenient_hosts)}. Its TLS must also "
@@ -768,6 +803,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 def deploy_steps(config: ConstructConfig, grants: GrantsFile, account: str, region: str) -> str:
     """The AWS deployment of ``config``, as commands to run (none is run here)."""
+    if grants.local_servers():
+        raise CLIError(
+            f"{', '.join(grants.local_servers())}: a local server (stdio) runs on its "
+            f"principal's computer with `{PROG} serve`; a deployed Construct cannot serve it"
+        )
     q = shlex.quote
     routes = json.dumps(grants.route_entries(), separators=(",", ":"))
     cdk = 'PATH="$PWD/.venv/bin:$PATH" .cdk-cli/node_modules/.bin/cdk'

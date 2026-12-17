@@ -59,6 +59,12 @@ def routes_context(value: object) -> list:
     routes = json.loads(value) if isinstance(value, str) else value
     if not isinstance(routes, list):
         raise ValueError("The context value atp:routes is a list of routes (or its JSON)")
+    local = [r.get("cmd") for r in routes if isinstance(r, dict) and ("stdio" in r or "local" in r)]
+    if local:
+        raise ValueError(
+            f"atp:routes: {', '.join(map(str, local))}: a local server (stdio) runs on its "
+            "principal's computer; a deployed Construct cannot serve it"
+        )
     return routes
 
 

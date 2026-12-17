@@ -19,6 +19,9 @@ A small declarative file, JSON (``.json``) or TOML (``.toml``), validated on loa
         },
         {"cmd": "/notes", "mcp": {"url": "https://notes.internal/mcp", "tool": "add_note"}},
         {"cmd": "/pets", "proxy": {"openapi": "https://pets.example/openapi.json", "secret": "pets"}},
+        {"cmd": "/shell", "local": "shell", "cwd": "~/work/project", "env": {"PATH": "/usr/bin:/bin"}},
+        {"cmd": "/git", "stdio": {"command": "/usr/local/bin/git-mcp", "args": ["--stdio"],
+                                  "cwd": "~/work/project", "env": {}, "timeout": 60}},
         {
           "cmd": "/kb",
           "link": {"url": "https://kb.example.com/mcp", "did": "did:web:exchange.example.com:systems:kb1",
@@ -49,7 +52,25 @@ is ``/mcp/crm``) and exactly one way of serving it (spec §4.3):
 ``link``     an ATP-compliant Toolbox or Agent (``url``, ``did``; ``transport``
              ``http``, ``mcp``, or ``a2a``; ``tool``, without which, over ``mcp``,
              each of the Toolbox's tools; ``timeout``)
+``stdio``    a local server: an MCP server the Construct starts as a child
+             process and speaks to over stdio, one process per Task
+             (``atp.construct.stdio``): ``command`` (a path, or a name on the
+             ``PATH`` given in ``env``), ``args`` (a list of strings), ``cwd``
+             (the folder it starts in: it must exist; ``~`` is expanded, and a
+             relative path is taken from the grants file's folder), ``env``
+             (name: value; the process gets exactly these variables and nothing
+             of the Construct's environment), ``timeout``; each of the server's
+             tools under its exact name
+``local``    a built-in local server, ``"shell"`` or ``"files"``
+             (``atp.construct.servers``), with ``cwd``, ``env``, and ``timeout``
+             beside it in the entry: shorthand for the ``stdio`` server that runs
+             it with the current Python interpreter
 ===========  ===================================================================
+
+Local servers (``stdio``, ``local``) run on the principal's computer with
+``atp-construct serve``; a hosted Construct refuses a grants file that has one. A local
+server can do whatever its ``command`` can do in ``cwd`` with ``env``: give it only the
+folder and the variables it needs.
 
 Every server reaches the agent the same way, as the tools of its MCP endpoint, under
 the backend's exact tool names. ``description`` describes a single-tool server's tool
@@ -80,7 +101,15 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from atp.construct.forward import LINK_TRANSPORTS
-from atp.construct.runtime import AgentTarget, Grant, Route, TokenAccess, routes_from_config
+from atp.construct.runtime import (
+    LOCAL_KINDS,
+    AgentTarget,
+    Grant,
+    Route,
+    TokenAccess,
+    routes_from_config,
+)
+from atp.construct.stdio import LOCAL_SERVERS
 from atp.core.exceptions import ATPError
 from atp.core.policy import PolicyError, validate_policy
 from atp.core.ucan import UCANError, validate_command
@@ -95,8 +124,12 @@ _SERVED_BY = {
     "proxy": (set(), {"url", "method", "secret", "timeout", "openapi", "name"}),
     "mcp": ({"url"}, {"tool", "secret", "timeout"}),
     "link": ({"url", "did"}, {"transport", "tool", "timeout"}),
+    "stdio": ({"command", "cwd"}, {"args", "env", "timeout"}),
 }
-_ENTRY_MEMBERS = {"cmd", "description", "pol", "max_depth", *_SERVED_BY}
+_LOCAL_MEMBERS = {"cwd", "env", "timeout"}  # beside "local" in an entry
+_KINDS = (*_SERVED_BY, "local")
+_ENTRY_MEMBERS = {"cmd", "description", "pol", "max_depth", *_KINDS, *_LOCAL_MEMBERS}
+ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 class GrantsError(ATPError, ValueError):
@@ -113,11 +146,17 @@ class Capability:
 
     @property
     def served_by(self) -> str:
-        return next(k for k in _SERVED_BY if k in self.entry)
+        return next(k for k in _KINDS if k in self.entry)
+
+    @property
+    def local(self) -> bool:
+        """Whether the server is a local server (``stdio`` or ``local``)."""
+        return self.served_by in LOCAL_KINDS
 
     @property
     def secret(self) -> str | None:
-        value = self.entry[self.served_by].get("secret")
+        served = self.entry[self.served_by]
+        value = served.get("secret") if isinstance(served, dict) else None
         return value if isinstance(value, str) else None
 
 
@@ -134,6 +173,10 @@ class GrantsFile:
 
     def routes(self) -> list[Route]:
         return routes_from_config(self.route_entries())
+
+    def local_servers(self) -> list[str]:
+        """The commands of the local servers (which a hosted Construct cannot serve)."""
+        return [c.cmd for c in self.capabilities if c.local]
 
     def grants(self) -> list[Grant]:
         """Access to each server with its default policy and depth."""
@@ -177,12 +220,16 @@ def _served_by(where: str, kind: str, spec: Any, base: Path | None = None) -> di
         raise GrantsError(
             f"{where}.{kind}.secret: a name of letters, digits, '-' and '_', got {spec['secret']!r}"
         )
-    if "timeout" in spec and (
-        isinstance(spec["timeout"], bool)
-        or not isinstance(spec["timeout"], int | float)
-        or spec["timeout"] <= 0
-    ):
-        raise GrantsError(f"{where}.{kind}.timeout: a positive number of seconds")
+    _timeout(f"{where}.{kind}", spec)
+    if kind == "stdio":
+        command = spec["command"]
+        if not isinstance(command, str) or not command:
+            raise GrantsError(f"{where}.stdio.command: the program to run")
+        args = spec.get("args", [])
+        if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+            raise GrantsError(f"{where}.stdio.args: a list of strings")
+        served["cwd"] = _folder(f"{where}.stdio.cwd", spec["cwd"], base)
+        served["env"] = _env(f"{where}.stdio.env", spec.get("env", {}))
     if kind == "proxy" and "openapi" in spec:
         served["openapi"] = _openapi(f"{where}.proxy.openapi", spec["openapi"], base)
         if "method" in spec:
@@ -210,6 +257,60 @@ def _served_by(where: str, kind: str, spec: Any, base: Path | None = None) -> di
         if "tool" in spec and (not isinstance(spec["tool"], str) or not spec["tool"]):
             raise GrantsError(f"{where}.link.tool: a tool name")
     return served
+
+
+def _timeout(where: str, spec: dict[str, Any]) -> None:
+    if "timeout" in spec and (
+        isinstance(spec["timeout"], bool)
+        or not isinstance(spec["timeout"], int | float)
+        or spec["timeout"] <= 0
+    ):
+        raise GrantsError(f"{where}.timeout: a positive number of seconds")
+
+
+def _folder(where: str, value: Any, base: Path | None) -> str:
+    """
+    The folder a local server starts in: ``~`` expanded, a relative path taken from
+    ``base`` (the grants file's folder); with ``base``, it must exist.
+    """
+    if not isinstance(value, str) or not value:
+        raise GrantsError(f"{where}: the folder the server starts in")
+    path = Path(value).expanduser()
+    if base is None:
+        return str(path)
+    path = path if path.is_absolute() else base / path
+    if not path.is_dir():
+        raise GrantsError(f"{where}: no folder {str(path)!r}")
+    return str(path.resolve())
+
+
+def _env(where: str, value: Any) -> dict[str, str]:
+    if not isinstance(value, dict):
+        raise GrantsError(f"{where}: an object of variable names and values")
+    for name, text in value.items():
+        if not isinstance(name, str) or not ENV_NAME.fullmatch(name):
+            raise GrantsError(f"{where}: {name!r} is not a variable name")
+        if not isinstance(text, str):
+            raise GrantsError(f"{where}.{name}: a string")
+    return dict(value)
+
+
+def _local(where: str, entry: dict[str, Any], base: Path | None) -> dict[str, Any]:
+    """The members of a built-in local server's entry: ``local``, ``cwd``, ``env``, ``timeout``."""
+    name = entry["local"]
+    if name not in LOCAL_SERVERS:
+        raise GrantsError(f"{where}.local: one of {', '.join(LOCAL_SERVERS)}, got {name!r}")
+    if "cwd" not in entry:
+        raise GrantsError(f"{where}: a local server names the folder it starts in (cwd)")
+    _timeout(where, entry)
+    members: dict[str, Any] = {
+        "local": name,
+        "cwd": _folder(f"{where}.cwd", entry["cwd"], base),
+        "env": _env(f"{where}.env", entry.get("env", {})),
+    }
+    if "timeout" in entry:
+        members["timeout"] = entry["timeout"]
+    return members
 
 
 def _openapi(where: str, value: Any, base: Path | None) -> str:
@@ -242,13 +343,20 @@ def _capability(index: int, entry: Any, base: Path | None = None) -> Capability:
     if cmd == "/":
         raise GrantsError(f"{where}.cmd: '/' names every server; name this one")
     where = f"capabilities[{index}] ({cmd})"
-    kinds = [k for k in _SERVED_BY if k in entry]
+    kinds = [k for k in _KINDS if k in entry]
     if len(kinds) != 1:
-        raise GrantsError(f"{where}: name exactly one of proxy, mcp, link")
-    route: dict[str, Any] = {
-        "cmd": cmd,
-        kinds[0]: _served_by(where, kinds[0], entry[kinds[0]], base),
-    }
+        raise GrantsError(f"{where}: name exactly one of {', '.join(_KINDS)}")
+    route: dict[str, Any] = {"cmd": cmd}
+    if kinds[0] == "local":
+        route.update(_local(where, entry, base))
+    else:
+        beside = sorted(_LOCAL_MEMBERS & set(entry))
+        if beside:
+            raise GrantsError(
+                f"{where}: {', '.join(beside)} beside 'local' only (a stdio server's are "
+                "inside 'stdio')"
+            )
+        route[kinds[0]] = _served_by(where, kinds[0], entry[kinds[0]], base)
     if "description" in entry:
         if not isinstance(entry["description"], str):
             raise GrantsError(f"{where}.description: a string")

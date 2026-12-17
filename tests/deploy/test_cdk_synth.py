@@ -175,3 +175,18 @@ def test_the_function_url_streams_responses(template: Any) -> None:
     assert url["InvokeMode"] == "RESPONSE_STREAM"
     _, function = _one(template, "AWS::Lambda::Function")
     assert function["Timeout"] == 900
+
+
+def test_routes_context_refuses_local_servers() -> None:
+    spec = importlib.util.spec_from_file_location("atp_cdk_app_routes", DEPLOY / "app.py")
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    proxied = {"cmd": "/crm", "mcp": {"url": "https://crm.example/mcp"}}
+    assert module.routes_context(json.dumps([proxied])) == [proxied]
+    for local in (
+        {"cmd": "/shell", "local": "shell", "cwd": "/tmp"},
+        {"cmd": "/git", "stdio": {"command": "git-mcp", "cwd": "/tmp"}},
+    ):
+        with pytest.raises(ValueError, match="local server"):
+            module.routes_context([proxied, local])

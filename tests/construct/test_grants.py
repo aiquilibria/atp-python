@@ -204,3 +204,114 @@ def test_proxy_name_names_the_single_tool() -> None:
         parse_grants(_one(cmd="/a", proxy={"openapi": "https://a.example/o.json", "name": "x"}))
     with pytest.raises(GrantsError, match="a tool name"):
         parse_grants(_one(cmd="/a", proxy={"url": "https://a.example", "name": ""}))
+
+
+# -- local servers (stdio) ----------------------------------------------------
+
+
+def test_local_servers_in_a_grants_file(tmp_path, monkeypatch) -> None:
+    import sys
+
+    from atp.construct import StdioServer
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "work").mkdir()
+    (tmp_path / "conf" / "repo").mkdir(parents=True)
+    path = tmp_path / "conf" / "grants.json"
+    path.write_text(
+        json.dumps(
+            {
+                "capabilities": [
+                    {
+                        "cmd": "/shell",
+                        "description": "A shell in the project",
+                        "local": "shell",
+                        "cwd": "~/work",
+                        "env": {"PATH": "/usr/bin:/bin"},
+                        "pol": [["==", ".name", "run"]],
+                    },
+                    {"cmd": "/files", "local": "files", "cwd": "repo", "timeout": 5},
+                    {
+                        "cmd": "/git",
+                        "stdio": {
+                            "command": "git-mcp",
+                            "args": ["--stdio"],
+                            "cwd": "repo",
+                            "env": {"GIT_TERMINAL_PROMPT": "0"},
+                            "timeout": 60,
+                        },
+                    },
+                    {"cmd": "/crm", "mcp": {"url": "https://crm.example/mcp", "secret": "crm"}},
+                ]
+            }
+        )
+    )
+    grants = load_grants(path)
+
+    assert grants.local_servers() == ["/shell", "/files", "/git"]
+    assert [c.served_by for c in grants.capabilities] == ["local", "local", "stdio", "mcp"]
+    assert grants.secrets() == ["crm"]
+    assert grants.grants()[0].pol == [["==", ".name", "run"]]
+    work, repo = str((tmp_path / "work").resolve()), str((tmp_path / "conf" / "repo").resolve())
+    # ~ is expanded, and a relative folder is taken from the grants file's folder.
+    assert grants.route_entries()[:3] == [
+        {
+            "cmd": "/shell",
+            "local": "shell",
+            "cwd": work,
+            "env": {"PATH": "/usr/bin:/bin"},
+            "description": "A shell in the project",
+        },
+        {"cmd": "/files", "local": "files", "cwd": repo, "env": {}, "timeout": 5},
+        {
+            "cmd": "/git",
+            "stdio": {
+                "command": "git-mcp",
+                "args": ["--stdio"],
+                "cwd": repo,
+                "env": {"GIT_TERMINAL_PROMPT": "0"},
+                "timeout": 60,
+            },
+        },
+    ]
+    shell, files, git, _ = grants.routes()
+    assert shell.forward == StdioServer(
+        sys.executable, work, ("-I", "-m", "atp.construct.servers.shell"), {"PATH": "/usr/bin:/bin"}
+    )
+    assert files.forward.timeout == 5 and files.forward.cwd == repo
+    assert git.forward == StdioServer(
+        "git-mcp", repo, ("--stdio",), {"GIT_TERMINAL_PROMPT": "0"}, 60
+    )
+
+
+@pytest.mark.parametrize(
+    "entry, message",
+    [
+        ({"local": "python", "cwd": "."}, "local: one of shell, files"),
+        ({"local": "shell"}, "names the folder it starts in"),
+        ({"local": "shell", "cwd": "missing"}, "no folder"),
+        ({"local": "shell", "cwd": "."}, None),
+        ({"local": "shell", "cwd": ".", "env": {"A B": "c"}}, "not a variable name"),
+        ({"local": "shell", "cwd": ".", "env": {"A": 1}}, "env.A: a string"),
+        ({"local": "shell", "cwd": ".", "env": ["A=b"]}, "env: an object"),
+        ({"local": "shell", "cwd": ".", "timeout": 0}, "timeout: a positive number"),
+        ({"local": "shell", "cwd": ".", "mcp": {"url": "https://a.example"}}, "exactly one of"),
+        ({"mcp": {"url": "https://a.example"}, "cwd": "."}, "beside 'local' only"),
+        ({"stdio": {"cwd": "."}}, "stdio: missing command"),
+        ({"stdio": {"command": "a"}}, "stdio: missing cwd"),
+        ({"stdio": {"command": "", "cwd": "."}}, "stdio.command"),
+        ({"stdio": {"command": "a", "cwd": ".", "args": "x"}}, "stdio.args: a list of strings"),
+        ({"stdio": {"command": "a", "cwd": ".", "args": [1]}}, "stdio.args: a list of strings"),
+        ({"stdio": {"command": "a", "cwd": "missing"}}, "stdio.cwd: no folder"),
+        ({"stdio": {"command": "a", "cwd": ".", "env": {"1A": "b"}}}, "not a variable name"),
+        ({"stdio": {"command": "a", "cwd": ".", "timeout": -1}}, "stdio.timeout"),
+        ({"stdio": {"command": "a", "cwd": ".", "secret": "x"}}, "unknown member secret"),
+    ],
+)
+def test_local_server_entries_are_validated(tmp_path, entry, message) -> None:
+    data = {"capabilities": [{"cmd": "/x", **entry}]}
+    if message is None:
+        assert parse_grants(data, tmp_path).local_servers() == ["/x"]
+        return
+    with pytest.raises(GrantsError, match=message):
+        parse_grants(data, tmp_path)

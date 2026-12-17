@@ -61,6 +61,10 @@ retried for ``hold_seconds``; then the response is released with
 ``atp_metadata.commit_pending: true`` and the commit is retried in the background until
 the Exchange accepts it.
 
+**Local servers.** A route of kind ``stdio`` is an MCP server the Construct starts as
+a child process, one per Task ``R`` and route, with only the environment configured for
+it, and ends with its whole process group when ``R`` closes (``atp.construct.stdio``).
+
 The Construct's Tasks use the methods of §5.4: ``R``'s invocation has
 ``trigger.source: "construct"`` and carries the UCAN delegations (or the token's label
 and permitted ``cmd``/``pol``) and the request to the agent as content parts; each use
@@ -102,6 +106,12 @@ from atp.construct.ports import (
     ObjectStore,
     Scheduler,
     SecretStore,
+)
+from atp.construct.stdio import (
+    LocalServerLimit,
+    LocalServers,
+    StdioServer,
+    StdioSession,
 )
 from atp.construct.stores import (
     PROOF_PREFIX,
@@ -301,7 +311,9 @@ class Route:
 MCP_PATH = "/mcp"
 
 
-def routes_from_config(entries: Iterable[dict[str, Any]]) -> list[Route]:
+def routes_from_config(
+    entries: Iterable[dict[str, Any]], *, local_servers: bool = True
+) -> list[Route]:
     """
     Routes from configuration, each ``{"cmd": …}`` (and optionally
     ``"description"``) with one of:
@@ -322,7 +334,18 @@ def routes_from_config(entries: Iterable[dict[str, Any]]) -> list[Route]:
     "tool"}``                                   Agent; ``transport`` ``http``, ``mcp``, or
                                                 ``a2a``; over ``mcp`` without ``tool``, the
                                                 whole Toolbox, as for ``mcp``
+    ``"stdio": {"command", "args", "cwd",       ``StdioServer``: a local MCP server over
+    "env", "timeout"}``                         stdio, one process per Task, started in
+                                                ``cwd`` with exactly the variables of
+                                                ``env``; the whole server, as for ``mcp``
+    ``"local": "shell"`` or ``"files"``, with   a built-in local server
+    ``"cwd"``, ``"env"``, ``"timeout"`` beside  (``atp.construct.servers``), run with the
+    it                                          current Python interpreter
     ==========================================  ==========================================
+
+    Local servers (``stdio``, ``local``) run only where the Construct's principal
+    works: with ``local_servers=False`` (the hosted runtime) such a route is refused
+    with ``ValueError``.
 
     Every route takes ``timeout`` (seconds). However the backend is reached, the agent
     sees one interface: the server's MCP endpoint ``/mcp<cmd>``, whose ``tools/list``
@@ -331,15 +354,40 @@ def routes_from_config(entries: Iterable[dict[str, Any]]) -> list[Route]:
     """
     routes = []
     for entry in entries:
-        kinds = {"proxy": HttpProxy, "mcp": McpProxy, "link": Link}
-        found = [k for k in kinds if k in entry]
+        kinds = {"proxy": HttpProxy, "mcp": McpProxy, "link": Link, "stdio": StdioServer}
+        found = [k for k in (*kinds, "local") if k in entry]
         if len(found) != 1:
-            raise ValueError(f"a route names one of proxy, mcp, link: {entry!r}")
-        spec = entry[found[0]]
-        kind: Any = OpenApiProxy if found[0] == "proxy" and "openapi" in spec else kinds[found[0]]
-        forwarder: Forwarder = kind(**spec)
-        routes.append(Route(validate_command(entry["cmd"]), forwarder, entry.get("description")))
+            raise ValueError(f"a route names one of proxy, mcp, link, stdio, local: {entry!r}")
+        cmd = validate_command(entry["cmd"])
+        forwarder: Forwarder
+        if found[0] in LOCAL_KINDS:
+            if not local_servers:
+                raise ValueError(
+                    f"{cmd}: a local server ({found[0]}) runs on its principal's computer; "
+                    "a hosted Construct cannot serve it"
+                )
+            if found[0] == "local":
+                options = {k: entry[k] for k in ("cwd", "env", "timeout") if k in entry}
+                if "cwd" not in options:
+                    raise ValueError(f"{cmd}: a local server names the folder it starts in (cwd)")
+                forwarder = StdioServer.local(entry["local"], **options)
+            else:
+                forwarder = StdioServer(**entry["stdio"])
+        else:
+            spec = entry[found[0]]
+            proxied = found[0] == "proxy" and "openapi" in spec
+            kind: Any = OpenApiProxy if proxied else kinds[found[0]]
+            forwarder = kind(**spec)
+        routes.append(Route(cmd, forwarder, entry.get("description")))
     return routes
+
+
+LOCAL_KINDS = ("stdio", "local")
+
+
+def local_server_entries(entries: Iterable[dict[str, Any]]) -> list[str]:
+    """The commands of the route entries that are local servers (``stdio``, ``local``)."""
+    return [str(e.get("cmd")) for e in entries if any(k in e for k in LOCAL_KINDS)]
 
 
 def normalize_host(host: str | None) -> str:
@@ -383,6 +431,11 @@ class Settings:
             streamed response sends an SSE comment (``: keep-alive``), which is not a
             message: a platform may close a response that stays silent (API Gateway
             after five minutes); ``0``: none.
+        max_local_servers: The most local server processes (``atp.construct.stdio``)
+            held at once, over all open Tasks; a call that would need one more is
+            refused (``LocalServerLimitError``).
+        local_server_grace_seconds: How long a local server's process group is given
+            after ``SIGTERM`` before it is sent ``SIGKILL``.
     """
 
     challenge_probability: float = 0.0
@@ -396,6 +449,8 @@ class Settings:
     lenient_hosts: tuple[str, ...] = ()
     stream_lease_seconds: float = 900.0
     stream_heartbeat_seconds: float = 30.0
+    max_local_servers: int = 8
+    local_server_grace_seconds: float = 5.0
 
     def __post_init__(self) -> None:
         hosts = self.lenient_hosts
@@ -424,6 +479,14 @@ class ServeBusyError(ServeError):
 
     code = BUSY
     http_status = 503
+
+
+class LocalServerLimitError(ServeBusyError):
+    """
+    A call or listing that would start one local server more than
+    ``Settings.max_local_servers``; nothing is recorded, and it may be tried again
+    when a Task has closed.
+    """
 
 
 class UnknownToolError(ServeError):
@@ -649,6 +712,10 @@ class Construct:
         self.replay_cache = KVReplayCache(kv)
         self.tokens = TokenStore(kv, clock=clock)
         self.streams = StreamStore(kv, clock=clock)
+        self.local_servers = LocalServers(
+            limit=self.settings.max_local_servers,
+            grace=self.settings.local_server_grace_seconds,
+        )
         self.url: str | None = None
         self._clock = clock
         self._rng = rng or random.SystemRandom()
@@ -731,6 +798,35 @@ class Construct:
         """Wait for background commits started without a scheduler."""
         while self._background:
             await asyncio.gather(*list(self._background), return_exceptions=True)
+
+    async def close(self) -> None:
+        """
+        Shut down: end every local server process (their Tasks stay as they are; a
+        Task still open is closed by its deadline when the Construct runs again).
+        """
+        await self.local_servers.close()
+
+    def local_session(self, task_id: str, cmd: str) -> StdioSession | None:
+        """
+        The local server session of ``(task_id, cmd)``, reserved if new: ``None``
+        when the route is not a local server or ``R`` is not open and unexpired (the
+        call is then refused for that).
+
+        Raises:
+            LocalServerLimitError: the Construct already holds
+                ``Settings.max_local_servers`` processes.
+        """
+        route = self.route_for(cmd)
+        if route is None or not isinstance(route.forward, StdioServer):
+            return None
+        record = self.task_record(task_id)
+        now = self._clock()
+        if record is None or record["state"] != OPEN or now >= record["deadline"]:
+            return None
+        try:
+            return self.local_servers.reserve(task_id, cmd, route.forward, record["deadline"] - now)
+        except LocalServerLimit as e:
+            raise LocalServerLimitError(str(e)) from None
 
     # -- task records ----------------------------------------------------
 
@@ -1211,6 +1307,7 @@ class Construct:
             "used_at": self._clock(),
         }
         task_id = verified.root_task_id or ""
+        self.local_session(task_id, served.cmd)  # a local server: within the limit
         previous = self._claim(task_id, caller, root=chain[0])
         recorded_invocation = {
             "method": "query",
@@ -1237,6 +1334,7 @@ class Construct:
             body=body,
             content_type=content_type,
             progress_token=progress_token,
+            root_task_id=task_id,
         )
         return await self._use(task_id, previous, served, context, recorded_invocation, sink)
 
@@ -1313,6 +1411,7 @@ class Construct:
         use_id = new_task_id()
         use = {"task_id": use_id, "token": record["label"], "used_at": self._clock()}
         task_id = record["task_id"]
+        self.local_session(task_id, route.cmd)  # a local server: within the limit
         previous = self._claim(task_id, use, token=digest)
         recorded_invocation = {
             "method": "query",
@@ -1324,7 +1423,13 @@ class Construct:
             },
         }
         context = ForwardContext(
-            self, route.cmd, tool, arguments, use_id, progress_token=progress_token
+            self,
+            route.cmd,
+            tool,
+            arguments,
+            use_id,
+            progress_token=progress_token,
+            root_task_id=task_id,
         )
         return await self._use(task_id, previous, route, context, recorded_invocation, sink)
 
@@ -1369,14 +1474,12 @@ class Construct:
         if previous is not None:
             dependencies.append(Dependency(system_uri=self.system_uri, task_id=previous))
         dependencies.extend(forwarded.dependencies)
-        proof = self._build(
-            use_id,
-            recorded_invocation,
-            context.recorder.outcome(
-                build_outcome(forwarded.response, status=forwarded.status, error=forwarded.error)
-            ),
-            dependencies,
+        outcome = context.recorder.outcome(
+            build_outcome(forwarded.response, status=forwarded.status, error=forwarded.error)
         )
+        if forwarded.session is not None:
+            outcome = {**outcome, "session": forwarded.session}
+        proof = self._build(use_id, recorded_invocation, outcome, dependencies)
         await self.proofs.save(proof)
         committed = await self._commit_held(proof)
         meta: dict[str, Any] = {
@@ -1543,17 +1646,20 @@ class Construct:
         invocation, is not a use, and is not recorded.
         """
         alternatives: list[list[list[Any]]] = []
+        task_id: str | None = None  # the caller's Task R (a local server runs per Task)
         if token is not None:
             _, record = self._token(token, lenient=lenient)
             alternatives = [[pol] for pol in self._permitted(record, route.cmd)]
+            task_id = record["task_id"]
         else:
             for chain in await self._permitting_chains(proofs):
                 if command_covers(chain[-1].cmd, route.cmd):
                     alternatives.append([list(d.pol) for d in chain])
+                    task_id = task_id or chain[0].atp_meta.get("root_task_id")
         if not alternatives:
             return []
         listed = []
-        for tool in await self._route_tools(route):
+        for tool in await self._route_tools(route, task_id):
             name = tool["name"]
             try:
                 if any(
@@ -1588,15 +1694,26 @@ class Construct:
             and await self._chain_permits(chain, holder)
         ]
 
-    async def _route_tools(self, route: Route) -> list[dict[str, Any]]:
+    async def _route_tools(self, route: Route, task_id: str | None = None) -> list[dict[str, Any]]:
         """
         The server's tools, kept for ``Settings.listing_ttl_seconds``: a whole
         server's as its backend lists them (none when the listing fails: one backend
         that cannot be listed does not keep the others from being listed); a single
-        tool as its backend lists it, else named and described by the route.
+        tool as its backend lists it, else named and described by the route. A local
+        server's are listed by the process of the caller's Task ``task_id`` (started
+        if need be) and kept for that Task.
         """
         single = route.single_tool
         list_tools = getattr(route.forward, "list_tools", None)
+        key: Any = ("tools", id(route))
+        if isinstance(route.forward, StdioServer):
+            if task_id is None:
+                return []
+            server, task, key = route.forward, task_id, ("tools", id(route), task_id)
+
+            async def list_tools(construct: "Construct") -> list[dict[str, Any]]:
+                return await server.list_tools_in(construct, task, route.cmd)
+
         listed: list[dict[str, Any]] = []
         if list_tools is not None:
 
@@ -1605,7 +1722,7 @@ class Construct:
                 return [t for t in found if t is not None]
 
             try:
-                listed = await self.cached(("tools", id(route)), load)
+                listed = await self.cached(key, load)
             except Exception as e:  # a listing never fails the others
                 logger.warning(f"Listing the tools of {route.cmd} failed: {e}")
                 listed = []
@@ -1664,7 +1781,29 @@ class Construct:
         agent's stream is checked against its committed record, and a mismatch marks
         its dependency entry ``compromised``, is reported with a signed assessment, and
         is told to the principal (``ClosedTask.stream_mismatch``).
+
+        The local server processes of ``R`` are ended before ``R`` is committed
+        (``atp.construct.stdio``).
         """
+        try:
+            return await self._close_task(task_id, response, error=error, stream=stream)
+        finally:
+            await self._end_local_servers(task_id)
+
+    async def _end_local_servers(self, task_id: str) -> None:
+        """End the local server processes of a Task that closed (idempotent)."""
+        for key in [k for k in self._cache if isinstance(k, tuple) and k[-1] == task_id]:
+            self._cache.pop(key, None)
+        await self.local_servers.close_task(task_id)
+
+    async def _close_task(
+        self,
+        task_id: str,
+        response: Any,
+        *,
+        error: dict[str, str] | None = None,
+        stream: UseStream | None = None,
+    ) -> ClosedTask:
         closed_at = self._clock()
         if stream is None and task_id in self.streams.open():
             stream = UseStream.restored(task_id, self.streams.entries(task_id))
@@ -1729,6 +1868,7 @@ class Construct:
             challenged = await self._challenge(agent.did, agent_dependency, task_id)
 
         await self._await_uses_committed(record["uses"])
+        await self._end_local_servers(task_id)
         dependencies = [agent_dependency] if agent_dependency is not None else []
         if record["head"] is not None:
             dependencies.append(Dependency(system_uri=self.system_uri, task_id=record["head"]))
@@ -2198,7 +2338,9 @@ __all__ = [
     "Construct",
     "Grant",
     "IssuedToken",
+    "LOCAL_KINDS",
     "LenientAddressError",
+    "LocalServerLimitError",
     "MCP_PATH",
     "OmissionReport",
     "OpenedTask",
@@ -2211,6 +2353,7 @@ __all__ = [
     "TokenAccess",
     "TokenInvalidError",
     "UnknownToolError",
+    "local_server_entries",
     "normalize_host",
     "response_context",
     "routes_from_config",
