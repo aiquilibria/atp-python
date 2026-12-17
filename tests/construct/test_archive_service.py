@@ -1,0 +1,959 @@
+"""The Proof archive of local Constructs (desktop design §6), hosting side:
+``ArchiveService`` on S3 and DynamoDB (moto), with uploads made by the SDK's own
+client (``HttpProofArchive``) and Challenges by ``ATPClient.challenge``."""
+
+import asyncio
+import base64
+import hashlib
+import json
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import httpx
+import pytest
+
+boto3 = pytest.importorskip("boto3")
+moto = pytest.importorskip("moto")
+
+from atp.construct import HttpProofArchive, HttpRequest, archive_aws  # noqa: E402
+from atp.construct.archive import ARCHIVE_COMMAND  # noqa: E402
+from atp.construct.archive_service import (  # noqa: E402
+    ArchiveService,
+    ArchiveSettings,
+    PublicExchange,
+    archive_did,
+)
+from atp.construct.aws import DynamoKeyValueStore, S3ObjectStore  # noqa: E402
+from atp.construct.lambda_runtime import Invocation  # noqa: E402
+from atp.construct.ports import ConditionFailedError  # noqa: E402
+from atp.core.proof import (  # noqa: E402
+    build_invocation,
+    build_outcome,
+    build_proof,
+    new_task_id,
+)
+from atp.core.signed_requests import (  # noqa: E402
+    SignedEnvelopes,
+    body_digest,
+    challenge_invocation,
+    delegate,
+    http_headers,
+    invoke,
+    with_jsonrpc_params,
+)
+
+from ._world import EXCHANGE, FakeExchange, Participant  # noqa: E402
+
+REGION = "us-east-1"
+TABLE, BUCKET = "atp-org-state", "atp-org-archive"
+KMS_KEY = "arn:aws:kms:us-east-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab"
+HOST = "acme.hosted.test"
+LENIENT_HOST = "acme.compat.hosted.test"
+URL = f"https://{HOST}/archive"
+DID = f"did:web:{HOST}:archive"
+RETENTION_DAYS = 31
+TTL = 3600
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = datetime.now(UTC).timestamp()
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+@pytest.fixture
+def clock() -> Clock:
+    return Clock()
+
+
+@pytest.fixture
+def stores(monkeypatch):
+    for name, value in {
+        "AWS_ACCESS_KEY_ID": "testing",
+        "AWS_SECRET_ACCESS_KEY": "testing",
+        "AWS_SESSION_TOKEN": "testing",
+        "AWS_DEFAULT_REGION": REGION,
+    }.items():
+        monkeypatch.setenv(name, value)
+    with moto.mock_aws():
+        dynamodb = boto3.client("dynamodb", region_name=REGION)
+        dynamodb.create_table(
+            TableName=TABLE,
+            KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
+            AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}],
+            BillingMode="PAY_PER_REQUEST",
+        )
+        s3 = boto3.client("s3", region_name=REGION)
+        s3.create_bucket(Bucket=BUCKET)  # no Object Lock, no versioning
+        yield {"dynamodb": dynamodb, "s3": s3}
+
+
+class Archive:
+    """The archive under test, mounted on the test router at its hostname."""
+
+    def __init__(self, service: ArchiveService, stores: dict[str, Any], clock: Clock):
+        self.service = service
+        self.stores = stores
+        self.clock = clock
+        self.statuses: list[int] = []
+
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        response = await self.service.handle(
+            HttpRequest(
+                request.method,
+                request.url.path,
+                dict(request.headers),
+                request.content,
+                request.url.host,
+            )
+        )
+        self.statuses.append(response.status)
+        return httpx.Response(response.status, headers=response.headers, content=response.body)
+
+    async def request(
+        self,
+        method: str,
+        path: str,
+        headers: dict[str, str] | None = None,
+        body: bytes = b"",
+        host: str = HOST,
+    ) -> tuple[int, Any]:
+        response = await self.service.handle(HttpRequest(method, path, headers or {}, body, host))
+        return response.status, (json.loads(response.body) if response.body else None)
+
+    async def put(
+        self, who: Participant, task_id: str, proof: bytes, **changes: Any
+    ) -> tuple[int, Any]:
+        url, headers = upload(who, task_id, proof, self.clock, **changes)
+        return await self.request("PUT", httpx.URL(url).path, headers, proof)
+
+    async def challenge(
+        self, challenger: Participant, target: str, task_id: str, **kw: Any
+    ) -> dict[str, Any]:
+        status, answer = await self.request(
+            "POST", "/archive", {}, challenge(challenger, target, task_id, self.clock, **kw)
+        )
+        assert status == 200
+        return answer
+
+    def object(self, system_id: str, task_id: str) -> dict[str, Any]:
+        return self.stores["s3"].get_object(Bucket=BUCKET, Key=f"proofs/{system_id}/{task_id}")
+
+    def stored(self, system_id: str, task_id: str) -> bytes:
+        return self.object(system_id, task_id)["Body"].read()
+
+    def item(self, key: str) -> dict[str, Any] | None:
+        return (
+            self.stores["dynamodb"]
+            .get_item(TableName=TABLE, Key={"pk": {"S": "archive#" + key}})
+            .get("Item")
+        )
+
+
+def make_service(stores: dict[str, Any], clock: Clock, **kwargs: Any) -> ArchiveService:
+    return ArchiveService(
+        ArchiveSettings(url=URL, retention_seconds=RETENTION_DAYS * 86400),
+        PublicExchange(EXCHANGE),
+        S3ObjectStore(BUCKET, client=stores["s3"], mode=None, kms_key_id=KMS_KEY),
+        DynamoKeyValueStore(TABLE, client=stores["dynamodb"], clock=clock, prefix="archive#"),
+        clock=clock,
+        **kwargs,
+    )
+
+
+@pytest.fixture
+def archive(stores, router, exchange, clock) -> Archive:
+    archive = Archive(make_service(stores, clock), stores, clock)
+    router.mount(HOST, archive)
+    return archive
+
+
+@pytest.fixture
+async def construct(exchange) -> Participant:
+    """A local Construct: registered with the archive as its challenge address."""
+    return await Participant("laptop", "construct", url=URL).register()
+
+
+@pytest.fixture
+async def local_agent(exchange) -> Participant:
+    """An agent a local Construct runs: it stores its own Task Proofs in the archive."""
+    return await Participant("claude-code", "agent", url=URL).register()
+
+
+@pytest.fixture
+async def challenger(exchange) -> Participant:
+    return await Participant("reviewer", "agent", url="https://reviewer.test").register()
+
+
+def make_proof(who: Participant, task_id: str, *, ttl: int = TTL, text: str = "höchst — 東京"):
+    return build_proof(
+        system_uri=who.system_uri,
+        task_id=task_id,
+        invocation=build_invocation({"q": text}, source="agent"),
+        outcome=build_outcome({"answer": text}),
+        ttl_seconds=ttl,
+        system_type=who.system_type,
+    )
+
+
+def proof_bytes(who: Participant, task_id: str, **kw: Any) -> bytes:
+    """A Proof as its system stored it. Not canonical JSON (indented, non-ASCII kept):
+    the archive must return these bytes, not a re-serialization."""
+    record = make_proof(who, task_id, **kw).model_dump(mode="json")
+    return json.dumps(record, indent=1, ensure_ascii=False).encode("utf-8")
+
+
+def upload(
+    who: Participant,
+    task_id: str,
+    proof: bytes,
+    clock: Clock,
+    *,
+    aud: str = DID,
+    cmd: str = ARCHIVE_COMMAND,
+    args: dict[str, Any] | None = None,
+    caller_task_id: str | None = "",
+    key: Any = None,
+    iss: str | None = None,
+    path_task_id: str | None = None,
+) -> tuple[str, dict[str, str]]:
+    """The upload of ``proof`` as ``HttpProofArchive`` signs it, with ``changes``."""
+    signed = invoke(
+        key or who.key,
+        iss=iss or who.did,
+        aud=aud,
+        cmd=cmd,
+        args=body_digest(proof) if args is None else args,
+        caller_task_id=task_id if caller_task_id == "" else caller_task_id,
+        now=int(clock()),
+    )
+    headers = {"content-type": "application/json", **http_headers(SignedEnvelopes.of(signed))}
+    return f"{URL}/proofs/{path_task_id or task_id}", headers
+
+
+def challenge(
+    challenger: Participant,
+    target: str,
+    task_id: str,
+    clock: Clock,
+    *,
+    request_id: Any = 7,
+    key: Any = None,
+) -> bytes:
+    invocation = challenge_invocation(
+        key or challenger.key,
+        iss=challenger.did,
+        target=target,
+        task_id=task_id,
+        now=int(clock()),
+    )
+    params = with_jsonrpc_params({"task_id": task_id}, SignedEnvelopes.of(invocation))
+    return json.dumps(
+        {"jsonrpc": "2.0", "method": "atp.challenge", "params": params, "id": request_id}
+    ).encode()
+
+
+# ---------------------------------------------------------------------------
+# Uploads
+# ---------------------------------------------------------------------------
+
+
+async def test_upload_by_the_sdk_client_stores_the_exact_bytes(archive, construct):
+    task_id = new_task_id()
+    proof = proof_bytes(construct, task_id)
+    client = HttpProofArchive(URL, DID, client=construct.client, signer=construct.key)
+    await client.put(task_id, proof)
+    assert archive.statuses == [201]
+    # The bytes as uploaded, under the system and the Task, encrypted with the KMS key.
+    stored = archive.object(construct.system_id, task_id)
+    assert stored["Body"].read() == proof
+    assert stored["ServerSideEncryption"] == "aws:kms"
+    assert stored["SSEKMSKeyId"] == KMS_KEY
+    assert stored["ContentType"] == "application/json"
+    assert "ObjectLockMode" not in stored
+    # Its record: the expiry of the Proof and its digest, kept past the expiry.
+    item = archive.item(f"proof:{construct.system_id}:{task_id}")
+    record = json.loads(item["value"]["S"])
+    expires_at = datetime.fromisoformat(json.loads(proof)["storage"]["expires_at"])
+    assert record == {
+        "key": f"proofs/{construct.system_id}/{task_id}",
+        "expires_at": expires_at.timestamp(),
+        "sha256": hashlib.sha256(proof).hexdigest(),
+    }
+    assert int(item["expires_at"]["N"]) > expires_at.timestamp() + 89 * 86400
+
+
+async def test_upload_answer(archive, construct):
+    task_id = new_task_id()
+    proof = proof_bytes(construct, task_id)
+    status, answer = await archive.put(construct, task_id, proof)
+    assert status == 201
+    assert answer == {
+        "stored": True,
+        "created": True,
+        "system_id": construct.system_id,
+        "task_id": task_id,
+        "digest": "sha256:" + hashlib.sha256(proof).hexdigest(),
+    }
+
+
+async def test_the_same_bytes_again_are_accepted(archive, construct):
+    task_id = new_task_id()
+    proof = proof_bytes(construct, task_id)
+    assert (await archive.put(construct, task_id, proof))[0] == 201
+    status, answer = await archive.put(construct, task_id, proof)
+    assert status == 200 and answer["created"] is False
+    assert archive.stored(construct.system_id, task_id) == proof
+
+
+async def test_other_bytes_for_a_stored_task_conflict(archive, construct):
+    task_id = new_task_id()
+    proof = proof_bytes(construct, task_id)
+    other = proof_bytes(construct, task_id, text="something else")
+    assert (await archive.put(construct, task_id, proof))[0] == 201
+    status, answer = await archive.put(construct, task_id, other)
+    assert status == 409 and answer["error"]["code"] == "conflict"
+    assert archive.stored(construct.system_id, task_id) == proof
+
+
+async def test_an_upload_interrupted_before_its_record_is_completed_by_a_retry(archive, construct):
+    """The object was written and the instance stopped before recording it."""
+    task_id = new_task_id()
+    proof = proof_bytes(construct, task_id)
+    key = f"proofs/{construct.system_id}/{task_id}"
+    archive.service.objects.put(key, proof, retain_until=datetime.now(UTC))
+    other = proof_bytes(construct, task_id, text="something else")
+    assert (await archive.put(construct, task_id, other))[0] == 409
+    assert archive.item(f"proof:{construct.system_id}:{task_id}") is None
+    status, answer = await archive.put(construct, task_id, proof)
+    assert status == 200 and answer["created"] is False
+    assert archive.item(f"proof:{construct.system_id}:{task_id}") is not None
+
+
+async def test_an_agent_of_a_local_construct_stores_its_own_proofs(archive, construct, local_agent):
+    """Not only Constructs: any system of the organization, for its own Proofs."""
+    task_id = new_task_id()
+    proof = proof_bytes(local_agent, task_id)
+    assert (await archive.put(local_agent, task_id, proof))[0] == 201
+    assert archive.stored(local_agent.system_id, task_id) == proof
+    # Two systems may hold Proofs under one task id without meeting.
+    mine = proof_bytes(construct, task_id)
+    assert (await archive.put(construct, task_id, mine))[0] == 201
+    assert archive.stored(construct.system_id, task_id) == mine
+    assert archive.stored(local_agent.system_id, task_id) == proof
+
+
+async def test_unsigned_upload_is_refused(archive, construct):
+    task_id = new_task_id()
+    status, answer = await archive.request(
+        "PUT", f"/archive/proofs/{task_id}", {}, proof_bytes(construct, task_id)
+    )
+    assert status == 401 and answer["error"]["code"] == -32006
+
+
+async def test_bad_signature_is_refused(archive, construct, challenger):
+    task_id = new_task_id()
+    proof = proof_bytes(construct, task_id)
+    # Signed with another system's key in the Construct's name.
+    status, answer = await archive.put(construct, task_id, proof, key=challenger.key)
+    assert status == 401 and answer["error"]["code"] == -32006
+    # A tampered envelope.
+    url, headers = upload(construct, task_id, proof, archive.clock)
+    envelope = bytearray(base64.urlsafe_b64decode(headers["ATP-Invocation"] + "=="))
+    envelope[-20] ^= 1
+    headers["ATP-Invocation"] = base64.urlsafe_b64encode(bytes(envelope)).rstrip(b"=").decode()
+    status, answer = await archive.request("PUT", httpx.URL(url).path, headers, proof)
+    assert status == 401 and answer["error"]["code"] == -32006
+    assert archive.item(f"proof:{construct.system_id}:{task_id}") is None
+
+
+async def test_wrong_audience_is_refused(archive, construct, challenger):
+    task_id = new_task_id()
+    proof = proof_bytes(construct, task_id)
+    for aud in (challenger.did, construct.did, "did:web:other.hosted.test:archive"):
+        status, answer = await archive.put(construct, task_id, proof, aud=aud)
+        assert status == 401 and answer["error"]["code"] == -32006, aud
+        assert "addressed to" in answer["error"]["message"]
+
+
+async def test_replayed_upload_is_refused(archive, construct):
+    task_id = new_task_id()
+    proof = proof_bytes(construct, task_id)
+    url, headers = upload(construct, task_id, proof, archive.clock)
+    path = httpx.URL(url).path
+    assert (await archive.request("PUT", path, headers, proof))[0] == 201
+    status, answer = await archive.request("PUT", path, headers, proof)
+    assert status == 401 and "nonce" in answer["error"]["message"]
+    # Another instance of the function refuses it too: nonces are in the table.
+    again = Archive(make_service(archive.stores, archive.clock), archive.stores, archive.clock)
+    status, answer = await again.request("PUT", path, headers, proof)
+    assert status == 401 and "nonce" in answer["error"]["message"]
+
+
+async def test_expired_request_is_refused(archive, construct):
+    task_id = new_task_id()
+    proof = proof_bytes(construct, task_id)
+    url, headers = upload(construct, task_id, proof, archive.clock)
+    archive.clock.advance(400)
+    status, answer = await archive.request("PUT", httpx.URL(url).path, headers, proof)
+    assert status == 401 and answer["error"]["code"] == -32006
+
+
+async def test_digest_mismatch_is_refused(archive, construct):
+    task_id = new_task_id()
+    proof = proof_bytes(construct, task_id)
+    url, headers = upload(construct, task_id, proof, archive.clock)
+    status, answer = await archive.request("PUT", httpx.URL(url).path, headers, proof + b" ")
+    assert status == 401 and "args" in answer["error"]["message"]
+    status, _ = await archive.put(construct, task_id, proof, args={"task_id": task_id})
+    assert status == 401
+
+
+async def test_another_command_is_refused(archive, construct):
+    task_id = new_task_id()
+    proof = proof_bytes(construct, task_id)
+    status, answer = await archive.put(construct, task_id, proof, cmd="/atp/challenge")
+    assert status == 401 and answer["error"]["code"] == -32006
+
+
+async def test_delegations_are_refused(archive, construct, local_agent):
+    task_id = new_task_id()
+    proof = proof_bytes(local_agent, task_id)
+    root = new_task_id()
+    delegation = delegate(
+        construct.key,
+        iss=construct.did,
+        aud=local_agent.did,
+        cmd=ARCHIVE_COMMAND,
+        exp=int(archive.clock()) + 600,
+        root_task_id=root,
+        issuer_task_id=root,
+    )
+    url, headers = upload(local_agent, task_id, proof, archive.clock)
+    headers["ATP-Proofs"] = delegation.to_base64url()
+    status, answer = await archive.request("PUT", httpx.URL(url).path, headers, proof)
+    assert status == 401 and "delegations" in answer["error"]["message"]
+
+
+async def test_task_id_mismatch_is_refused(archive, construct):
+    task_id, other = new_task_id(), new_task_id()
+    proof = proof_bytes(construct, task_id)
+    # The path names another Task than the signed request and the body.
+    status, answer = await archive.put(construct, task_id, proof, path_task_id=other)
+    assert status == 400 and "caller_task_id" in answer["error"]["message"]
+    # The signed request names another Task.
+    status, answer = await archive.put(construct, task_id, proof, caller_task_id=other)
+    assert status == 400 and "caller_task_id" in answer["error"]["message"]
+    status, answer = await archive.put(construct, task_id, proof, caller_task_id=None)
+    assert status == 400
+    # The body is the Proof of another Task.
+    status, answer = await archive.put(construct, other, proof)
+    assert status == 400 and "atp_metadata.task_id" in answer["error"]["message"]
+    # Not a task id at all.
+    status, answer = await archive.request("PUT", "/archive/proofs/..%2Fx", {}, proof)
+    assert status == 400
+    assert archive.stores["s3"].list_objects_v2(Bucket=BUCKET)["KeyCount"] == 0
+
+
+async def test_a_system_stores_only_its_own_proofs(archive, construct, local_agent):
+    task_id = new_task_id()
+    # The agent uploads a Proof that names the Construct as its system.
+    status, answer = await archive.put(local_agent, task_id, proof_bytes(construct, task_id))
+    assert status == 403 and answer["error"]["code"] == "not_the_uploader"
+    assert archive.stores["s3"].list_objects_v2(Bucket=BUCKET)["KeyCount"] == 0
+
+
+async def test_a_body_that_is_no_proof_is_refused(archive, construct):
+    for body in (b"not json", b"[1]", b'{"atp_metadata": 1}', "é".encode("latin-1")):
+        task_id = new_task_id()
+        status, answer = await archive.put(construct, task_id, body)
+        assert status == 400 and answer["error"]["code"] == "bad_request", body
+
+
+async def test_a_system_of_another_organization_is_refused(
+    archive, construct, challenger, exchange
+):
+    """Registered at the same Exchange, signed correctly, but not of this
+    organization: its registered url is not this archive."""
+    task_id = new_task_id()
+    proof = proof_bytes(challenger, task_id)
+    status, answer = await archive.put(challenger, task_id, proof)
+    assert status == 403 and answer["error"]["code"] == "not_a_system_of_this_organization"
+    # Another organization's archive is another url.
+    other = await Participant(
+        "theirs", "construct", url="https://other.hosted.test/archive"
+    ).register()
+    status, answer = await archive.put(other, task_id, proof_bytes(other, task_id))
+    assert status == 403 and answer["error"]["code"] == "not_a_system_of_this_organization"
+    # A system with no url.
+    bare = await Participant("bare", "agent").register()
+    status, _ = await archive.put(bare, task_id, proof_bytes(bare, task_id))
+    assert status == 403
+    assert archive.stores["s3"].list_objects_v2(Bucket=BUCKET)["KeyCount"] == 0
+
+
+async def test_a_removed_construct_no_longer_uploads(archive, construct, exchange):
+    exchange.systems[construct.system_id]["status"] = "deprecated"
+    task_id = new_task_id()
+    status, answer = await archive.put(construct, task_id, proof_bytes(construct, task_id))
+    assert status == 403 and "deprecated" in answer["error"]["message"]
+
+
+async def test_a_system_of_another_exchange_is_refused(archive, router, construct):
+    router.mount("elsewhere.test", FakeExchange("https://elsewhere.test"))
+    foreign = await Participant(
+        "foreign", "construct", url=URL, base="https://elsewhere.test"
+    ).register()
+    task_id = new_task_id()
+    status, answer = await archive.put(foreign, task_id, proof_bytes(foreign, task_id))
+    assert status == 403 and answer["error"]["code"] == -32004
+
+
+async def test_an_unregistered_system_is_refused(archive, construct):
+    task_id = new_task_id()
+    ghost = construct.did.rsplit(":", 1)[0] + ":nobody"
+    status, answer = await archive.put(
+        construct, task_id, proof_bytes(construct, task_id), iss=ghost
+    )
+    assert status == 403 and answer["error"]["code"] == -32003
+
+
+async def test_exchange_unreachable_is_retryable(stores, router, clock, exchange, construct):
+    task_id = new_task_id()
+    proof = proof_bytes(construct, task_id)
+    archive = Archive(make_service(stores, clock), stores, clock)
+
+    async def down(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503)
+
+    router.mount("exchange.test", down)
+    status, answer = await archive.put(construct, task_id, proof)
+    assert status == 503 and answer["error"]["code"] == -32005
+    router.mount("exchange.test", exchange)
+    assert (await archive.put(construct, task_id, proof))[0] == 201
+
+
+async def test_a_failing_store_is_retryable(archive, construct, monkeypatch):
+    task_id = new_task_id()
+    proof = proof_bytes(construct, task_id)
+
+    def fail(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("S3 is down")
+
+    with monkeypatch.context() as m:
+        m.setattr(archive.service.objects, "put", fail)
+        status, answer = await archive.put(construct, task_id, proof)
+    assert status == 503 and answer["error"]["code"] == "unavailable"
+    assert (await archive.put(construct, task_id, proof))[0] == 201
+
+
+async def test_oversize_proof_is_refused_with_413(stores, router, clock, exchange, construct):
+    service = ArchiveService(
+        ArchiveSettings(url=URL, max_proof_bytes=2048),
+        PublicExchange(EXCHANGE),
+        S3ObjectStore(BUCKET, client=stores["s3"], mode=None),
+        DynamoKeyValueStore(TABLE, client=stores["dynamodb"], prefix="archive#"),
+        clock=clock,
+    )
+    archive = Archive(service, stores, clock)
+    task_id = new_task_id()
+    proof = proof_bytes(construct, task_id, text="x" * 4096)
+    status, answer = await archive.put(construct, task_id, proof)
+    assert status == 413 and answer["error"]["code"] == "proof_too_large"
+    assert "2048 bytes" in answer["error"]["message"]
+    assert stores["s3"].list_objects_v2(Bucket=BUCKET)["KeyCount"] == 0
+    small = proof_bytes(construct, task_id, text="x")
+    assert (await archive.put(construct, task_id, small))[0] == 201
+
+
+async def test_a_proof_that_outlives_the_retention_is_refused(archive, construct):
+    task_id = new_task_id()
+    proof = proof_bytes(construct, task_id, ttl=(RETENTION_DAYS + 1) * 86400)
+    status, answer = await archive.put(construct, task_id, proof)
+    assert status == 422 and answer["error"]["code"] == "beyond_retention"
+    within = proof_bytes(construct, task_id, ttl=(RETENTION_DAYS - 1) * 86400)
+    assert (await archive.put(construct, task_id, within))[0] == 201
+
+
+async def test_an_expired_proof_is_not_replaced(archive, construct):
+    task_id = new_task_id()
+    proof = proof_bytes(construct, task_id)
+    assert (await archive.put(construct, task_id, proof))[0] == 201
+    archive.clock.advance(TTL + 60)
+    status, answer = await archive.put(construct, task_id, proof)
+    assert status == 409 and "expired" in answer["error"]["message"]
+
+
+async def test_paths_methods_and_hosts(archive, construct):
+    task_id = new_task_id()
+    proof = proof_bytes(construct, task_id)
+    url, headers = upload(construct, task_id, proof, archive.clock)
+    path = httpx.URL(url).path
+    # Never on the lenient address, nor on any other hostname.
+    for host in (LENIENT_HOST, "other.hosted.test"):
+        assert (await archive.request("PUT", path, headers, proof, host=host))[0] == 404
+        assert (await archive.request("POST", "/archive", {}, b"{}", host=host))[0] == 404
+    assert (await archive.request("POST", path, headers, proof))[0] == 405
+    assert (await archive.request("GET", "/archive"))[0] == 405
+    assert (await archive.request("PUT", "/archive/proofs/a/b", headers, proof))[0] == 404
+    assert (await archive.request("PUT", "/archived", headers, proof))[0] == 404
+    assert (await archive.request("PUT", "/gateway/proofs/" + task_id, headers, proof))[0] == 404
+    assert (await archive.request("PUT", path, headers, proof))[0] == 201
+
+
+# ---------------------------------------------------------------------------
+# Challenges
+# ---------------------------------------------------------------------------
+
+
+async def test_challenge_returns_the_stored_bytes(archive, construct, challenger):
+    task_id = new_task_id()
+    proof = proof_bytes(construct, task_id)
+    assert (await archive.put(construct, task_id, proof))[0] == 201
+    response = await archive.service.handle(
+        HttpRequest(
+            "POST", "/archive", {}, challenge(challenger, construct.did, task_id, archive.clock)
+        )
+    )
+    assert response.status == 200
+    # The result is the stored bytes, not a re-serialization of them.
+    assert response.body == b'{"jsonrpc":"2.0","result":' + proof + b',"id":7}'
+    assert json.loads(response.body)["result"] == json.loads(proof)
+
+
+async def test_challenge_by_the_sdk_client_verifies_against_the_commit(
+    archive, construct, local_agent, challenger
+):
+    """Store, then commit, then a Challenge at the registered url (the archive)."""
+    for who in (construct, local_agent):
+        task_id = new_task_id()
+        proof = make_proof(who, task_id)
+        raw = proof.model_dump_json().encode()
+        await HttpProofArchive(URL, DID, client=who.client, signer=who.key).put(task_id, raw)
+        await who.client.create_commit(who.system_id, task_id, proof.to_sketch())
+        registered = await challenger.client.get_system(who.system_id)
+        assert registered.url == URL
+        answered, verified, message = await challenger.client.challenge(
+            registered.url, task_id, target_system_id=who.system_id
+        )
+        assert verified, message
+        assert answered.task_id == task_id
+
+
+async def test_unknown_task_is_not_found(archive, construct, challenger):
+    answer = await archive.challenge(challenger, construct.did, new_task_id())
+    assert answer["error"]["code"] == -32001
+    assert answer["id"] == 7
+    # A Proof of another system under the same task id is not this system's.
+    task_id = new_task_id()
+    assert (await archive.put(construct, task_id, proof_bytes(construct, task_id)))[0] == 201
+    other = await Participant("second", "construct", url=URL).register()
+    answer = await archive.challenge(challenger, other.did, task_id)
+    assert answer["error"]["code"] == -32001
+
+
+async def test_expired_proof_is_told_from_unknown_by_the_archives_record(
+    archive, construct, challenger
+):
+    task_id = new_task_id()
+    proof = proof_bytes(construct, task_id)
+    assert (await archive.put(construct, task_id, proof))[0] == 201
+    archive.clock.advance(TTL - 60)
+    assert "result" in await archive.challenge(challenger, construct.did, task_id)
+    archive.clock.advance(120)
+    answer = await archive.challenge(challenger, construct.did, task_id)
+    assert answer["error"]["code"] == -32002
+    # Also once the bucket's lifecycle removed the object: the record answers.
+    archive.stores["s3"].delete_object(Bucket=BUCKET, Key=f"proofs/{construct.system_id}/{task_id}")
+    answer = await archive.challenge(challenger, construct.did, task_id)
+    assert answer["error"]["code"] == -32002
+    assert (await archive.challenge(challenger, construct.did, new_task_id()))["error"][
+        "code"
+    ] == -32001
+
+
+async def test_expired_proof_is_told_from_unknown_by_the_commit(
+    archive, construct, challenger, exchange
+):
+    """Past the record's own lifetime, the commit at the Exchange answers: the sketch's
+    timestamp plus the system's registered proof_ttl_seconds."""
+    task_id = new_task_id()
+    proof = make_proof(construct, task_id)
+    await construct.client.create_commit(construct.system_id, task_id, proof.to_sketch())
+    assert exchange.systems[construct.system_id]["proof_ttl_seconds"] == TTL
+    # Committed and within its retention, but never uploaded: not found.
+    answer = await archive.challenge(challenger, construct.did, task_id)
+    assert answer["error"]["code"] == -32001
+    archive.clock.advance(TTL + 60)
+    answer = await archive.challenge(challenger, construct.did, task_id)
+    assert answer["error"]["code"] == -32002
+    answer = await archive.challenge(challenger, construct.did, new_task_id())
+    assert answer["error"]["code"] == -32001
+    # A system that does not use this archive is not answered for from its commits.
+    task_id = new_task_id()
+    await challenger.client.create_commit(
+        challenger.system_id, task_id, make_proof(challenger, task_id).to_sketch()
+    )
+    answer = await archive.challenge(construct, challenger.did, task_id)
+    assert answer["error"]["code"] == -32001
+
+
+async def test_an_exchange_that_keeps_commits_private_reads_as_not_found(
+    stores, router, clock, exchange, construct, challenger
+):
+    task_id = new_task_id()
+    await construct.client.create_commit(
+        construct.system_id, task_id, make_proof(construct, task_id).to_sketch()
+    )
+
+    async def private_commits(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/commit"):
+            assert "authorization" not in request.headers
+            return httpx.Response(401, json={"error": "unauthorized"})
+        return await exchange(request)
+
+    router.mount("exchange.test", private_commits)
+    archive = Archive(make_service(stores, clock), stores, clock)
+    clock.advance(TTL + 60)
+    answer = await archive.challenge(challenger, construct.did, task_id)
+    assert answer["error"]["code"] == -32001
+
+
+async def test_the_archive_sends_no_credentials(archive, router, construct, challenger):
+    task_id = new_task_id()
+    assert (await archive.put(construct, task_id, proof_bytes(construct, task_id)))[0] == 201
+    await archive.challenge(challenger, construct.did, task_id)
+    await archive.challenge(challenger, construct.did, new_task_id())
+    sent = [r for r in router.requests if r.url.host == "exchange.test" and r.method == "GET"]
+    assert sent and all("authorization" not in r.headers for r in sent)
+    assert archive.service.exchange.signing_key is None
+
+
+async def test_unsigned_challenge_is_denied(archive, construct):
+    body = json.dumps(
+        {"jsonrpc": "2.0", "method": "atp.challenge", "params": {"task_id": new_task_id()}, "id": 1}
+    ).encode()
+    status, answer = await archive.request("POST", "/archive", {}, body)
+    assert status == 200 and answer["error"]["code"] == -32003
+
+
+async def test_challenger_must_be_registered_and_its_signature_valid(
+    archive, router, construct, challenger
+):
+    task_id = new_task_id()
+    assert (await archive.put(construct, task_id, proof_bytes(construct, task_id)))[0] == 201
+    # Signed with a key that is not the challenger's.
+    answer = await archive.challenge(challenger, construct.did, task_id, key=construct.key)
+    assert answer["error"]["code"] == -32006
+    # A challenger of an Exchange the archive does not recognize.
+    router.mount("elsewhere.test", FakeExchange("https://elsewhere.test"))
+    foreign = await Participant("foreign", "agent", base="https://elsewhere.test").register()
+    answer = await archive.challenge(foreign, construct.did, task_id)
+    assert answer["error"]["code"] == -32004
+    # Recognized: answered.
+    recognizing = Archive(
+        make_service(
+            archive.stores, archive.clock, recognized_exchanges=["https://elsewhere.test"]
+        ),
+        archive.stores,
+        archive.clock,
+    )
+    assert "result" in await recognizing.challenge(foreign, construct.did, task_id)
+
+
+async def test_challenge_policy_may_bar_a_challenger(stores, router, clock, exchange, construct):
+    seen: list[tuple[str, str]] = []
+
+    def policy(system: Any, identity: dict[str, Any]) -> bool:
+        seen.append((system.name, identity["did"]))
+        return system.name != "barred"
+
+    archive = Archive(make_service(stores, clock, policy=policy), stores, clock)
+    task_id = new_task_id()
+    assert (await archive.put(construct, task_id, proof_bytes(construct, task_id)))[0] == 201
+    barred = await Participant("barred", "agent").register()
+    welcome = await Participant("welcome", "agent").register()
+    answer = await archive.challenge(barred, construct.did, task_id)
+    assert answer["error"]["code"] == -32003
+    assert "result" in await archive.challenge(welcome, construct.did, task_id)
+    assert seen == [("barred", barred.did), ("welcome", welcome.did)]
+
+
+async def test_replayed_challenge_is_refused(archive, construct, challenger):
+    task_id = new_task_id()
+    assert (await archive.put(construct, task_id, proof_bytes(construct, task_id)))[0] == 201
+    body = challenge(challenger, construct.did, task_id, archive.clock)
+    status, answer = await archive.request("POST", "/archive", {}, body)
+    assert "result" in answer
+    status, answer = await archive.request("POST", "/archive", {}, body)
+    assert answer["error"]["code"] == -32006
+
+
+async def test_challenge_names_its_target_in_the_signed_request(archive, construct, challenger):
+    """One address for every system: the invocation's aud and sub choose the Proofs."""
+    task_id = new_task_id()
+    assert (await archive.put(construct, task_id, proof_bytes(construct, task_id)))[0] == 201
+    # Addressed to the archive itself: it has no Proofs of its own.
+    answer = await archive.challenge(challenger, DID, task_id)
+    assert answer["error"]["code"] == -32001
+    # Addressed to something that is no system of the organization's Exchange.
+    answer = await archive.challenge(challenger, "did:web:elsewhere.test:systems:abc", task_id)
+    assert answer["error"]["code"] == -32006
+    # The task_id of the params must be the one signed.
+    body = json.loads(challenge(challenger, construct.did, task_id, archive.clock))
+    body["params"]["task_id"] = new_task_id()
+    _, answer = await archive.request("POST", "/archive", {}, json.dumps(body).encode())
+    assert answer["error"]["code"] == -32006
+
+
+async def test_malformed_challenges(archive):
+    status, answer = await archive.request("POST", "/archive", {}, b"{not json")
+    assert status == 200 and answer["error"]["code"] == -32700
+    _, answer = await archive.request(
+        "POST", "/archive/", {}, b'{"jsonrpc":"2.0","method":"tools/list","id":3}'
+    )
+    assert answer["error"]["code"] == -32601 and answer["id"] == 3
+    status, answer = await archive.request("POST", "/archive", {}, b" " * (65 * 1024))
+    assert status == 413
+    response = await archive.service.handle(
+        HttpRequest("POST", "/archive", {}, b'{"jsonrpc":"2.0","method":"atp.challenge"}', HOST)
+    )
+    assert response.status == 204  # a notification gets no answer
+
+
+async def test_did_document(archive):
+    assert archive_did(URL) == DID == archive.service.settings.did
+    response = await archive.service.handle(HttpRequest("GET", "/archive/did.json", {}, b"", HOST))
+    assert response.status == 200
+    assert response.headers["content-type"] == "application/did+json"
+    document = json.loads(response.body)
+    assert document["id"] == DID
+    assert "verificationMethod" not in document  # the archive holds no key
+    assert {s["type"]: s["serviceEndpoint"] for s in document["service"]} == {
+        "ATPChallenge": URL,
+        "ATPProofArchive": URL + "/proofs",
+    }
+
+
+# ---------------------------------------------------------------------------
+# AWS binding
+# ---------------------------------------------------------------------------
+
+
+def test_object_store_without_object_lock_writes_once(stores):
+    objects = S3ObjectStore(BUCKET, client=stores["s3"], mode=None)
+    objects.put("proofs/a/b", b"one", retain_until=datetime.now(UTC) + timedelta(days=1))
+    with pytest.raises(ConditionFailedError):
+        objects.put("proofs/a/b", b"two", retain_until=datetime.now(UTC) + timedelta(days=1))
+    assert objects.get("proofs/a/b") == b"one"
+    head = stores["s3"].head_object(Bucket=BUCKET, Key="proofs/a/b")
+    assert "ObjectLockMode" not in head and "ObjectLockRetainUntilDate" not in head
+
+
+ENV = {
+    "ATP_EXCHANGE_URL": EXCHANGE,
+    "ATP_ARCHIVE_URL": URL,
+    "ATP_TABLE": TABLE,
+    "ATP_BUCKET": BUCKET,
+    "ATP_ARCHIVE_KMS_KEY_ID": KMS_KEY,
+    "ATP_ARCHIVE_RETENTION_DAYS": "31",
+}
+
+
+def proxy_event(method: str, path: str, headers: dict[str, str], body: bytes, host: str = HOST):
+    """API Gateway's Lambda proxy event (payload 1.0), binary media types ``*/*``."""
+    return {
+        "httpMethod": method,
+        "path": path,
+        "headers": headers,
+        "multiValueHeaders": {k: [v] for k, v in headers.items()},
+        "body": base64.b64encode(body).decode(),
+        "isBase64Encoded": True,
+        "requestContext": {"domainName": host, "stage": "live"},
+    }
+
+
+async def test_function_from_its_environment(stores, router, exchange, construct, challenger):
+    service = archive_aws.service_from_env(ENV, clients=stores)
+    assert service.settings.did == DID
+    assert service.settings.retention_seconds == 31 * 86400
+    assert service.exchange.config.exchange_url == EXCHANGE
+    clock = Clock()
+    task_id = new_task_id()
+    proof = proof_bytes(construct, task_id)
+    url, headers = upload(construct, task_id, proof, clock)
+    answer = await archive_aws.handle_event(
+        proxy_event("PUT", httpx.URL(url).path, headers, proof), service
+    )
+    assert answer["statusCode"] == 201 and answer["isBase64Encoded"] is True
+    assert json.loads(base64.b64decode(answer["body"]))["created"] is True
+    item = stores["dynamodb"].get_item(
+        TableName=TABLE, Key={"pk": {"S": f"archive#proof:{construct.system_id}:{task_id}"}}
+    )
+    assert "Item" in item
+    # Every key the function writes is under archive#, which its role is confined to.
+    keys = [i["pk"]["S"] for i in stores["dynamodb"].scan(TableName=TABLE)["Items"]]
+    assert len(keys) == 2 and all(k.startswith("archive#") for k in keys)
+    answer = await archive_aws.handle_event(
+        proxy_event("POST", "/archive", {}, challenge(challenger, construct.did, task_id, clock)),
+        service,
+    )
+    assert answer["statusCode"] == 200
+    assert base64.b64decode(answer["body"]) == b'{"jsonrpc":"2.0","result":' + proof + b',"id":7}'
+    # The lenient domain reaches nothing.
+    answer = await archive_aws.handle_event(
+        proxy_event("PUT", httpx.URL(url).path, headers, proof, host=LENIENT_HOST), service
+    )
+    assert answer["statusCode"] == 404
+    with pytest.raises(ValueError):
+        await archive_aws.handle_event({"atp_construct": "register"}, service)
+
+
+class FakeRuntimeApi:
+    def __init__(self, events: list[Any]):
+        self.events = events
+        self.responses: list[tuple[str, Any]] = []
+        self.errors: list[tuple[str, BaseException]] = []
+
+    async def next(self) -> Invocation:
+        return Invocation(f"r{len(self.events)}", self.events.pop(0), None)
+
+    async def respond(self, request_id: str, body: bytes) -> None:
+        self.responses.append((request_id, json.loads(body)))
+
+    async def error(self, request_id: str, error: BaseException) -> None:
+        self.errors.append((request_id, error))
+
+
+async def test_runtime_loop_answers_each_invocation_whole(stores, router, exchange, construct):
+    service = archive_aws.service_from_env(ENV, clients=stores)
+    task_id = new_task_id()
+    proof = proof_bytes(construct, task_id)
+    url, headers = upload(construct, task_id, proof, Clock())
+    api = FakeRuntimeApi(
+        [
+            proxy_event("PUT", httpx.URL(url).path, headers, proof),
+            {"atp_construct": "run_task"},
+            proxy_event("GET", "/archive/did.json", {}, b""),
+        ]
+    )
+    await archive_aws.run(api, service=service, invocations=3)  # type: ignore[arg-type]
+    assert [r[1]["statusCode"] for r in api.responses] == [201, 200]
+    assert len(api.errors) == 1 and isinstance(api.errors[0][1], ValueError)
+
+
+async def test_concurrent_uploads_of_one_task(archive, construct):
+    task_id = new_task_id()
+    proof = proof_bytes(construct, task_id)
+    other = proof_bytes(construct, task_id, text="something else")
+    results = await asyncio.gather(
+        archive.put(construct, task_id, proof),
+        archive.put(construct, task_id, proof),
+        archive.put(construct, task_id, other),
+    )
+    assert sorted(r[0] for r in results) == [200, 201, 409]

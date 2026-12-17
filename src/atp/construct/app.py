@@ -65,7 +65,7 @@ import json
 import logging
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable
-from typing import Any
+from typing import Any, Protocol
 
 from atp.construct.ports import HttpRequest, HttpResponse
 from atp.construct.runtime import (
@@ -657,7 +657,13 @@ class ConstructApp:
         return reply
 
 
-def asgi(app: ConstructApp) -> Any:
+class HttpApp(Protocol):
+    """What ``asgi`` serves: ``ConstructApp``, or the Proof archive (``ArchiveService``)."""
+
+    async def handle(self, request: HttpRequest) -> HttpResponse: ...
+
+
+def asgi(app: HttpApp) -> Any:
     """An ASGI 3 application serving ``app`` (run it under any ASGI server)."""
 
     async def application(scope: dict[str, Any], receive: Any, send: Any) -> None:

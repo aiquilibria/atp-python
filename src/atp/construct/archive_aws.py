@@ -1,0 +1,177 @@
+"""
+The Proof archive on AWS (extra ``aws``): ``ArchiveService`` with S3 and DynamoDB,
+as one Lambda function behind API Gateway (``deploy/aws/HOSTED.md``, organization
+template).
+
+=========================  ==========================================================
+Proofs                     the archive bucket, ``proofs/<system_id>/<task_id>``:
+                           written once (``If-None-Match: *``), encrypted with the
+                           archive's KMS key (SSE-KMS), removed by the bucket's
+                           lifecycle; no Object Lock
+Records and nonces         the organization's table, under the keys ``archive#…``
+=========================  ==========================================================
+
+The function's role may get and put objects of that bucket, use that KMS key through
+S3, and get and put its own items of the table: nothing else. It holds no signing
+key and no Exchange API key (``PublicExchange``).
+
+The container image is the Construct's; this module is the archive function's entry
+point (``python -m atp.construct.archive_aws``), a client of the Lambda Runtime API
+that answers each API Gateway proxy event whole (nothing is streamed), with the body
+as base64 so that a stored Proof is returned byte for byte.
+"""
+
+import asyncio
+import base64
+import json
+import logging
+import os
+from collections.abc import Mapping
+from typing import Any
+
+import boto3
+import httpx
+
+from atp.construct.archive_service import (
+    MAX_PROOF_BYTES,
+    ArchiveService,
+    ArchiveSettings,
+    PublicExchange,
+)
+from atp.construct.aws import DynamoKeyValueStore, S3ObjectStore, _http_request, is_http_event
+from atp.construct.lambda_runtime import RuntimeApi
+
+logger = logging.getLogger(__name__)
+
+TABLE_PREFIX = "archive#"
+DAY_SECONDS = 86400
+
+
+def service_from_env(
+    env: Mapping[str, str] | None = None, *, clients: Mapping[str, Any] | None = None
+) -> ArchiveService:
+    """
+    Build the archive from the environment:
+
+    ===================================  ============================================
+    ``ATP_EXCHANGE_URL``                 the organization's Exchange
+    ``ATP_ARCHIVE_URL``                  the archive's address,
+                                         ``https://<slug>.<parent>/archive``
+    ``ATP_ARCHIVE_DID``                  its DID (default: the did:web DID of the url)
+    ``ATP_TABLE``, ``ATP_TABLE_PREFIX``  the table and the prefix of the archive's
+                                         keys (default ``archive#``)
+    ``ATP_BUCKET``                       the archive bucket
+    ``ATP_ARCHIVE_KMS_KEY_ID``           the KMS key of its objects (unset: the
+                                         bucket's default encryption)
+    ``ATP_ARCHIVE_RETENTION_DAYS``       days the bucket keeps a Proof (its
+                                         lifecycle; default 31)
+    ``ATP_ARCHIVE_MAX_PROOF_BYTES``      the largest Proof stored (default 4 MiB)
+    ``ATP_ARCHIVE_RECOGNIZED_EXCHANGES`` comma-separated base URIs of further
+                                         Exchanges whose systems may challenge
+    ``ATP_ARCHIVE_SYSTEM_URI_BASE``      the base of the Exchange's System URIs, when
+                                         it is not ``ATP_EXCHANGE_URL``
+    ===================================  ============================================
+
+    ``clients`` maps ``dynamodb`` and ``s3`` to boto3 clients (default: new clients).
+    """
+    env = os.environ if env is None else env
+    clients = dict(clients or {})
+
+    def client(name: str) -> Any:
+        if name not in clients:
+            clients[name] = boto3.client(name)  # type: ignore[call-overload]
+        return clients[name]
+
+    settings = ArchiveSettings(
+        url=env["ATP_ARCHIVE_URL"],
+        did=env.get("ATP_ARCHIVE_DID", ""),
+        retention_seconds=float(env.get("ATP_ARCHIVE_RETENTION_DAYS", "31")) * DAY_SECONDS,
+        max_proof_bytes=int(env.get("ATP_ARCHIVE_MAX_PROOF_BYTES", str(MAX_PROOF_BYTES))),
+    )
+    recognized = [
+        e.strip() for e in env.get("ATP_ARCHIVE_RECOGNIZED_EXCHANGES", "").split(",") if e.strip()
+    ]
+    return ArchiveService(
+        settings,
+        PublicExchange(
+            env["ATP_EXCHANGE_URL"], system_uri_base=env.get("ATP_ARCHIVE_SYSTEM_URI_BASE") or None
+        ),
+        S3ObjectStore(
+            env["ATP_BUCKET"],
+            client=client("s3"),
+            mode=None,
+            kms_key_id=env.get("ATP_ARCHIVE_KMS_KEY_ID") or None,
+        ),
+        DynamoKeyValueStore(
+            env["ATP_TABLE"],
+            client=client("dynamodb"),
+            prefix=env.get("ATP_TABLE_PREFIX", TABLE_PREFIX),
+        ),
+        recognized_exchanges=recognized,
+    )
+
+
+async def handle_event(event: Any, service: ArchiveService) -> dict[str, Any]:
+    """
+    Answer an API Gateway proxy event (payload 1.0) as a proxy response. The body is
+    base64: a Challenge's answer carries the stored Proof exactly as uploaded.
+    """
+    if not isinstance(event, dict) or not is_http_event(event):
+        raise ValueError("the Proof archive answers HTTP calls only")
+    response = await service.handle(_http_request(event))
+    return {
+        "statusCode": response.status,
+        "headers": dict(response.headers),
+        "body": base64.b64encode(response.body).decode("ascii"),
+        "isBase64Encoded": True,
+    }
+
+
+_service: ArchiveService | None = None
+
+
+def _instance() -> ArchiveService:
+    global _service
+    if _service is None:
+        _service = service_from_env()
+    return _service
+
+
+def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
+    """A Lambda entry point for a managed Python runtime (the image uses ``main``)."""
+    return asyncio.run(handle_event(event, _instance()))
+
+
+async def run(
+    api: RuntimeApi | None = None,
+    *,
+    service: ArchiveService | None = None,
+    invocations: int | None = None,
+) -> None:
+    """Serve invocations until the instance stops (or ``invocations`` of them, for tests)."""
+    api = api or RuntimeApi(os.environ["AWS_LAMBDA_RUNTIME_API"])
+    served = 0
+    while invocations is None or served < invocations:
+        invocation = await api.next()
+        served += 1
+        try:
+            result = await handle_event(invocation.event, service or _instance())
+            await api.respond(invocation.request_id, json.dumps(result).encode())
+        except Exception as e:
+            logger.exception(f"Invocation {invocation.request_id} failed")
+            try:
+                await api.error(invocation.request_id, e)
+            except httpx.HTTPError:
+                logger.exception("Reporting the error to the Runtime API failed")
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO)
+    asyncio.run(run())
+
+
+if __name__ == "__main__":
+    main()
+
+
+__all__ = ["TABLE_PREFIX", "handle_event", "lambda_handler", "main", "run", "service_from_env"]

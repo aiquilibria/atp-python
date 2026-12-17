@@ -109,7 +109,7 @@ class FakeExchange:
             "did": did_from_system_uri(self.system_uri(system["system_id"])),
             "type": system["type"],
             "name": system["name"],
-            "status": "active",
+            "status": system.get("status", "active"),
             "registered_at": system["registered_at"],
             "url": system.get("url"),
             "proof_ttl_seconds": system.get("proof_ttl_seconds"),

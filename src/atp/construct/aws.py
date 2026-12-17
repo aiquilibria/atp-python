@@ -154,18 +154,36 @@ class S3ObjectStore:
     answers a missing key with ``AccessDenied``, which ``get`` raises rather than
     reading as absent: the runtime asks only for Proofs its index holds
     (``ObjectProofStore``). ``NoSuchKey`` (granted ``ListBucket``) reads as absent.
+
+    ``mode=None`` is a bucket without Object Lock (the Proof archive's, whose
+    lifecycle alone removes objects): objects are still written once, with no
+    retention date. ``kms_key_id`` encrypts each object with that KMS key (SSE-KMS).
     """
 
     def __init__(
-        self, bucket: str, *, client: Any = None, mode: str = "COMPLIANCE", prefix: str = ""
+        self,
+        bucket: str,
+        *,
+        client: Any = None,
+        mode: str | None = "COMPLIANCE",
+        prefix: str = "",
+        kms_key_id: str | None = None,
     ):
         self.bucket = bucket
         self.client = client or boto3.client("s3")
         self.mode = mode
         self.prefix = prefix
+        self.kms_key_id = kms_key_id
 
     def put(self, key: str, data: bytes, *, retain_until: datetime) -> None:
         until = retain_until if retain_until.tzinfo else retain_until.replace(tzinfo=UTC)
+        extra: dict[str, Any] = {}
+        if self.mode is not None:
+            extra.update(ObjectLockMode=self.mode, ObjectLockRetainUntilDate=until)
+        if self.kms_key_id:
+            extra.update(
+                ServerSideEncryption="aws:kms", SSEKMSKeyId=self.kms_key_id, BucketKeyEnabled=True
+            )
         try:
             self.client.put_object(
                 Bucket=self.bucket,
@@ -173,9 +191,8 @@ class S3ObjectStore:
                 Body=data,
                 ContentType="application/json",
                 IfNoneMatch="*",
-                ObjectLockMode=self.mode,
-                ObjectLockRetainUntilDate=until,
                 ChecksumAlgorithm="SHA256",
+                **extra,
             )
         except ClientError as e:
             if _code(e) in ("PreconditionFailed", "ConditionalRequestConflict", "412"):
