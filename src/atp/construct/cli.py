@@ -32,6 +32,8 @@ written to the config file. The config file (default ``atp-construct.json``, or
       "registration": {"system_id": …, "system_uri": …, "did": …, "registered_at": …},
       "previous_keys": [{"kind": "file", "kid": …, "path": …, "valid_until": …}],
       "lenient_hosts": ["gateway-compat.example.com"],
+      "archive_url": "https://archive.example.com",
+      "archive_did": "did:web:exchange.example.com:systems:archive",
       "max_local_servers": 8,
       "local_server_grace_seconds": 5
     }
@@ -45,6 +47,10 @@ address, a client that does not offer ML-KEM sends its token, requests, and resp
 under classical key exchange, and recorded traffic could be decrypted later by a
 quantum-capable adversary; records are unaffected (ML-DSA signatures and commits).
 
+``archive_url`` and ``archive_did`` (optional, both or neither; ``ATP_CONSTRUCT_ARCHIVE_URL``
+and ``ATP_CONSTRUCT_ARCHIVE_DID`` take precedence) name a Proof archive: ``serve`` then
+uploads every Proof to it before committing (``atp.construct.archive``; "store, then
+commit"), and a call whose Proof cannot be uploaded fails without a commit.
 ``max_local_servers`` and ``local_server_grace_seconds`` (optional) bound the local
 servers of the grants file (``stdio`` and ``local`` entries, ``atp.construct.stdio``):
 how many processes are held at once, and how long one is given after ``SIGTERM``.
@@ -72,6 +78,7 @@ from pathlib import Path
 from typing import Any
 
 from atp.construct.app import ConstructApp, asgi
+from atp.construct.archive import HttpProofArchive
 from atp.construct.grants import GrantsError, GrantsFile, load_grants, skeleton
 from atp.construct.runtime import Construct, Settings
 from atp.core.client import ATPClient
@@ -84,6 +91,8 @@ from atp.core.transport import X25519MLKEM768
 
 PROG = "atp-construct"
 LENIENT_HOSTS_ENV = "ATP_CONSTRUCT_LENIENT_HOSTS"
+ARCHIVE_URL_ENV = "ATP_CONSTRUCT_ARCHIVE_URL"
+ARCHIVE_DID_ENV = "ATP_CONSTRUCT_ARCHIVE_DID"
 CONFIG_VERSION = 1
 DEFAULT_CONFIG = "atp-construct.json"
 CONFIG_ENV = "ATP_CONSTRUCT_CONFIG"
@@ -124,6 +133,8 @@ class ConstructConfig:
     registration: dict[str, Any] | None = None
     previous_keys: list[dict[str, Any]] = field(default_factory=list)
     lenient_hosts: list[str] = field(default_factory=list)
+    archive_url: str | None = None
+    archive_did: str | None = None
     max_local_servers: int | None = None
     local_server_grace_seconds: float | None = None
 
@@ -153,7 +164,12 @@ class ConstructConfig:
         }
         if self.lenient_hosts:
             data["lenient_hosts"] = self.lenient_hosts
-        for name in ("max_local_servers", "local_server_grace_seconds"):
+        for name in (
+            "archive_url",
+            "archive_did",
+            "max_local_servers",
+            "local_server_grace_seconds",
+        ):
             if getattr(self, name) is not None:
                 data[name] = getattr(self, name)
         return data
@@ -194,6 +210,8 @@ class ConstructConfig:
                 registration=data.get("registration"),
                 previous_keys=list(data.get("previous_keys") or []),
                 lenient_hosts=[str(h) for h in data.get("lenient_hosts") or []],
+                archive_url=_optional_str(data, "archive_url"),
+                archive_did=_optional_str(data, "archive_did"),
                 max_local_servers=(
                     int(data["max_local_servers"])
                     if data.get("max_local_servers") is not None
@@ -216,6 +234,13 @@ def _str(data: dict[str, Any], name: str) -> str:
     value = data.get(name)
     if not isinstance(value, str) or not value:
         raise ValueError(f"{name} is required")
+    return value
+
+
+def _optional_str(data: dict[str, Any], name: str) -> str | None:
+    value = data.get(name)
+    if value is not None and (not isinstance(value, str) or not value):
+        raise ValueError(f"{name} is a string")
     return value
 
 
@@ -682,7 +707,34 @@ def build_construct(
             lenient_hosts=configured_lenient_hosts(config),
             **local,
         ),
+        archive=configured_archive(config, client, signer),
     )
+
+
+def configured_archive(
+    config: ConstructConfig, client: ATPClient, signer: Signer
+) -> HttpProofArchive | None:
+    """
+    The Proof archive: ``ATP_CONSTRUCT_ARCHIVE_URL`` and ``ATP_CONSTRUCT_ARCHIVE_DID``
+    when set, else the config's ``archive_url`` and ``archive_did``; ``None`` without
+    either. One without the other is an error.
+    """
+    url = os.environ.get(ARCHIVE_URL_ENV) or config.archive_url
+    did = os.environ.get(ARCHIVE_DID_ENV) or config.archive_did
+    if not url and not did:
+        return None
+    if not url or not did:
+        raise CLIError(
+            "a Proof archive needs both archive_url and archive_did "
+            f"({ARCHIVE_URL_ENV}, {ARCHIVE_DID_ENV})"
+        )
+    if not did.startswith("did:web:"):
+        raise CLIError(f"archive_did: a did:web DID, got {did!r}")
+    return HttpProofArchive(url, did, client=client, signer=signer)
+
+
+def config_archive_url(config: ConstructConfig) -> str | None:
+    return os.environ.get(ARCHIVE_URL_ENV) or config.archive_url
 
 
 def configured_lenient_hosts(config: ConstructConfig) -> tuple[str, ...]:
@@ -785,6 +837,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             f"Local servers: {', '.join(grants.local_servers())} (one process per Task, in the "
             "configured folder, with only the configured environment)."
         )
+    if construct.archive is not None:
+        print(f"Proof archive: {config_archive_url(config)} (every Proof is stored there first).")
     if construct.settings.lenient_hosts:
         print(
             f"Lenient address: {', '.join(construct.settings.lenient_hosts)}. Its TLS must also "

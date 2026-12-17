@@ -389,7 +389,7 @@ def test_harden_server_tls() -> None:
     assert context.minimum_version == ssl.TLSVersion.TLSv1_3
 
 
-# -- local servers ----------------------------------------------------------------
+# -- local servers and the Proof archive ------------------------------------------
 
 
 def _with_local_server(workdir: Path) -> None:
@@ -411,6 +411,7 @@ def test_serve_app_runs_local_servers_and_ends_them_on_shutdown(workdir, exchang
     construct = cli.build_construct(conf, "test-key")
     assert construct.settings.max_local_servers == 3
     assert construct.local_servers.limit == 3 and construct.local_servers.grace == 1.5
+    assert construct.archive is None
     app = cli.serve_app(construct, conf)
     pids: list[int] = []
 
@@ -448,6 +449,74 @@ def test_serve_app_runs_local_servers_and_ends_them_on_shutdown(workdir, exchang
         import os
 
         os.kill(pids[0], 0)
+
+
+def test_serve_names_local_servers_and_the_archive(workdir, monkeypatch, capsys) -> None:
+    assert init() == 0
+    _with_local_server(workdir)
+    monkeypatch.setenv("ATP_CONSTRUCT_ARCHIVE_URL", "https://archive.example")
+    monkeypatch.setenv("ATP_CONSTRUCT_ARCHIVE_DID", "did:web:exchange.test:systems:archive")
+    served: dict[str, Any] = {}
+
+    class Server:
+        started = True
+
+        def __init__(self, config: Any) -> None:
+            served["config"] = config
+
+        def run(self) -> None:
+            pass
+
+    class Config:
+        ssl = None
+
+        def __init__(self, app: Any, **kwargs: Any) -> None:
+            self.app = app
+
+        def load(self) -> None:
+            pass
+
+    monkeypatch.setitem(sys.modules, "uvicorn", types.SimpleNamespace(Config=Config, Server=Server))
+    assert run("serve") == 0
+    out = capsys.readouterr().out
+    assert "Local servers: /shell" in out
+    assert "Proof archive: https://archive.example" in out
+
+
+def test_the_archive_is_configured_in_the_file_or_the_environment(workdir, monkeypatch) -> None:
+    assert init() == 0
+    path = workdir / "atp-construct.json"
+    data = config(workdir)
+    data.update(archive_url="https://archive.example/", archive_did="did:web:x:systems:archive")
+    path.write_text(json.dumps(data))
+    conf = cli.ConstructConfig.load(path)
+    assert conf.to_json()["archive_url"] == "https://archive.example/"
+
+    archive = cli.build_construct(conf, "test-key").archive
+    assert isinstance(archive, cli.HttpProofArchive)
+    assert (archive.url, archive.did) == ("https://archive.example", "did:web:x:systems:archive")
+
+    # The environment takes precedence.
+    monkeypatch.setenv("ATP_CONSTRUCT_ARCHIVE_URL", "https://other.example")
+    monkeypatch.setenv("ATP_CONSTRUCT_ARCHIVE_DID", "did:web:y:systems:archive")
+    archive = cli.build_construct(conf, "test-key").archive
+    assert (archive.url, archive.did) == ("https://other.example", "did:web:y:systems:archive")
+
+
+def test_an_archive_needs_both_its_url_and_its_did(workdir, monkeypatch, capsys) -> None:
+    assert init() == 0
+    conf = cli.ConstructConfig.load(workdir / "atp-construct.json")
+    monkeypatch.setenv("ATP_CONSTRUCT_ARCHIVE_URL", "https://archive.example")
+    with pytest.raises(cli.CLIError, match="both archive_url and archive_did"):
+        cli.build_construct(conf, "test-key")
+    monkeypatch.setenv("ATP_CONSTRUCT_ARCHIVE_DID", "archive")
+    with pytest.raises(cli.CLIError, match="did:web"):
+        cli.build_construct(conf, "test-key")
+    data = config(workdir)
+    data["archive_url"] = 3
+    (workdir / "atp-construct.json").write_text(json.dumps(data))
+    assert run("status") == 1
+    assert "archive_url is a string" in capsys.readouterr().err
 
 
 def test_deploy_info_refuses_local_servers(workdir, capsys) -> None:

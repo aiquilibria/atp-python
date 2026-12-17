@@ -65,6 +65,15 @@ the Exchange accepts it.
 a child process, one per Task ``R`` and route, with only the environment configured for
 it, and ends with its whole process group when ``R`` closes (``atp.construct.stdio``).
 
+**Store, then commit.** With a ``ProofArchive`` (``Construct(archive=…)``,
+``atp.construct.archive``), every Proof — each use's and ``R``'s — is uploaded to the
+archive after it is written to the Construct's own store and before its Proof Sketch is
+committed, so that no committed Task lacks an archived Proof. An upload is retried for
+``hold_seconds``; if it still fails, nothing is committed, the call fails with
+``ProofNotArchivedError`` (JSON-RPC ``-32603``, HTTP 503; a use's result is not
+returned), and the upload and then the commit are retried in the background, as a
+pending commit is. ``close_task`` may be called again for an ``R`` left that way.
+
 The Construct's Tasks use the methods of §5.4: ``R``'s invocation has
 ``trigger.source: "construct"`` and carries the UCAN delegations (or the token's label
 and permitted ``cmd``/``pol``) and the request to the agent as content parts; each use
@@ -74,6 +83,7 @@ caller (§5.6).
 """
 
 import asyncio
+import contextlib
 import json
 import logging
 import random
@@ -101,9 +111,11 @@ from atp.construct.forward import (
 )
 from atp.construct.openapi import OpenApiProxy
 from atp.construct.ports import (
+    ArchiveError,
     ConditionFailedError,
     KeyValueStore,
     ObjectStore,
+    ProofArchive,
     Scheduler,
     SecretStore,
 )
@@ -186,6 +198,7 @@ logger = logging.getLogger(__name__)
 
 TASK_PREFIX = "task:"
 COMMIT_PREFIX = "commit:"
+ARCHIVED_PREFIX = "archived:"
 
 OPEN = "open"
 CLOSED = "closed"
@@ -489,6 +502,22 @@ class LocalServerLimitError(ServeBusyError):
     """
 
 
+class ProofNotArchivedError(ServeError):
+    """
+    The Proof of a Task could not be uploaded to the Construct's archive, so nothing
+    was committed for it ("store, then commit") and no result is returned as
+    committed. The upload, then the commit, are retried in the background;
+    ``task_id`` names the Task. Retryable: HTTP 503.
+    """
+
+    code = BUSY
+    http_status = 503
+
+    def __init__(self, message: str, task_id: str | None = None):
+        super().__init__(message)
+        self.task_id = task_id
+
+
 class UnknownToolError(ServeError):
     """The server has no tool by the name called (MCP: invalid params)."""
 
@@ -681,6 +710,8 @@ class Construct:
         rng: Random source of the challenge coin (for tests).
         proof_prefix: Object key prefix of the Proofs (``proofs/<construct-id>/``
             when the Constructs of an organization share a bucket).
+        archive: Optional ``ProofArchive``: every Proof is uploaded to it before its
+            Proof Sketch is committed (module docstring, "Store, then commit").
     """
 
     def __init__(
@@ -698,6 +729,7 @@ class Construct:
         clock: Any = time.time,
         rng: random.Random | None = None,
         proof_prefix: str = PROOF_PREFIX,
+        archive: ProofArchive | None = None,
     ):
         self.client = client
         self.signer = signer
@@ -712,6 +744,7 @@ class Construct:
         self.replay_cache = KVReplayCache(kv)
         self.tokens = TokenStore(kv, clock=clock)
         self.streams = StreamStore(kv, clock=clock)
+        self.archive = archive
         self.local_servers = LocalServers(
             limit=self.settings.max_local_servers,
             grace=self.settings.local_server_grace_seconds,
@@ -1480,8 +1513,14 @@ class Construct:
         if forwarded.session is not None:
             outcome = {**outcome, "session": forwarded.session}
         proof = self._build(use_id, recorded_invocation, outcome, dependencies)
-        await self.proofs.save(proof)
-        committed = await self._commit_held(proof)
+        try:
+            committed = await self._store_and_commit(proof)
+        except ProofNotArchivedError:
+            # Not committed: nothing is returned. The stored stream is closed; the
+            # upload and the commit are retried from the stored Proof.
+            if sink is not None:
+                self._finish_stream(use_id)
+            raise
         meta: dict[str, Any] = {
             "responder_system_uri": self.system_uri,
             "responder_task_id": use_id,
@@ -1592,7 +1631,10 @@ class Construct:
         if header.get("kind") == "task":
             record = self.task_record(task_id)
             if record is not None and record["state"] == OPEN:
-                await self.close_task(task_id, None, error=error, stream=stream)
+                try:
+                    await self.close_task(task_id, None, error=error, stream=stream)
+                except ProofNotArchivedError as e:  # retried in the background
+                    logger.warning(str(e))
             self._finish_stream(task_id)
             return True
         if not self.is_committed(task_id):
@@ -1610,8 +1652,10 @@ class Construct:
                     stream.outcome(build_outcome(None, status="error", error=error)),
                     dependencies,
                 )
-                await self.proofs.save(proof)
-                await self._commit_held(proof)
+                try:
+                    await self._store_and_commit(proof)
+                except ProofNotArchivedError as e:
+                    logger.warning(str(e))
         self._finish_stream(task_id)
         return True
 
@@ -1784,8 +1828,17 @@ class Construct:
 
         The local server processes of ``R`` are ended before ``R`` is committed
         (``atp.construct.stdio``).
+
+        Raises:
+            ProofNotArchivedError: with an archive, ``R``'s Proof could not be
+                uploaded, so ``R`` is closed but not committed; the upload and the
+                commit are retried in the background, and ``close_task`` may be
+                called again (it then only uploads and commits the stored Proof).
         """
         try:
+            resumed = await self._resume_close(task_id)
+            if resumed is not None:
+                return resumed
             return await self._close_task(task_id, response, error=error, stream=stream)
         finally:
             await self._end_local_servers(task_id)
@@ -1795,6 +1848,34 @@ class Construct:
         for key in [k for k in self._cache if isinstance(k, tuple) and k[-1] == task_id]:
             self._cache.pop(key, None)
         await self.local_servers.close_task(task_id)
+
+    async def _resume_close(self, task_id: str) -> ClosedTask | None:
+        """
+        For an ``R`` that is closed and whose Proof is stored but was not archived
+        (so not committed): upload and commit it. ``None`` for any other Task.
+        """
+        record = self.task_record(task_id)
+        if self.archive is None or record is None or record["state"] != CLOSED:
+            return None
+        if self.is_committed(task_id) or self._is_archived(task_id):
+            return None
+        proof = await self.proofs.get(task_id)
+        if proof is None:
+            return None
+        committed = await self._store_and_commit(proof, stored=True)
+        agent = next(
+            (d for d in proof.dependencies if not _same_system(d.system_uri, self.system_uri)),
+            None,
+        )
+        return ClosedTask(
+            task_id,
+            agent.task_id if agent is not None else None,
+            list(proof.dependencies),
+            proof.outcome,
+            OmissionReport(),
+            False,
+            not committed,
+        )
 
     async def _close_task(
         self,
@@ -1879,10 +1960,11 @@ class Construct:
         if stream is not None:
             outcome = stream.outcome(outcome)
         proof = self._build(task_id, record["invocation"], outcome, dependencies)
-        await self.proofs.save(proof)
-        committed = await self._commit_held(proof)
-        if task_id in self.streams.open():
-            self._finish_stream(task_id)
+        try:
+            committed = await self._store_and_commit(proof)
+        finally:
+            if task_id in self.streams.open():
+                self._finish_stream(task_id)
         return ClosedTask(
             task_id,
             agent_dependency.task_id if agent_dependency is not None else None,
@@ -2141,6 +2223,83 @@ class Construct:
             except ConditionFailedError:
                 continue
 
+    def _is_archived(self, task_id: str) -> bool:
+        return self.kv.get(ARCHIVED_PREFIX + task_id) is not None
+
+    async def _archive_once(self, task_id: str) -> None:
+        """
+        Upload the stored Proof of ``task_id`` to the archive, exactly as stored,
+        unless it is there already (or there is no archive).
+
+        Raises:
+            ArchiveError: it is not in the archive.
+        """
+        if self.archive is None or self._is_archived(task_id):
+            return
+        data = self.proofs.stored_bytes(task_id)
+        if data is None:
+            raise ArchiveError(f"the Proof of {task_id} is not stored", retryable=False)
+        try:
+            await self.archive.put(task_id, data)
+        except ArchiveError:
+            raise
+        except Exception as e:  # an archive's own failure is a failed upload
+            raise ArchiveError(f"{type(e).__name__}: {e}") from e
+        with contextlib.suppress(ConditionFailedError):
+            self.kv.put(
+                ARCHIVED_PREFIX + task_id,
+                {"archived_at": self._clock()},
+                expect=None,
+                expires_at=self._clock() + self._ttl(),
+            )
+
+    async def _archive(self, task_id: str) -> None:
+        """
+        Upload the Proof of ``task_id`` to the archive before it is committed,
+        retrying a failure that may pass for ``hold_seconds``.
+
+        Raises:
+            ProofNotArchivedError: the upload failed. Nothing is committed for the
+                Task; the upload and then the commit are retried in the background.
+        """
+        started = self._clock()
+        delay = self.settings.retry_initial
+        while True:
+            try:
+                await self._archive_once(task_id)
+                return
+            except ArchiveError as e:
+                last = e
+            if not last.retryable or self._clock() - started + delay > self.settings.hold_seconds:
+                break
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, self.settings.retry_max)
+        logger.warning(f"Proof of {task_id} not archived, so not committed: {last}")
+        self._set_commit_state(
+            task_id, {"state": PENDING, "error": f"proof archive: {last}", "archived": False}
+        )
+        self._schedule_commit(task_id, delay)
+        raise ProofNotArchivedError(
+            f"the Proof of Task {task_id} could not be stored in the Proof archive ({last}): "
+            "nothing was committed, and no result is returned. The upload is being retried; "
+            "try again shortly.",
+            task_id,
+        )
+
+    async def _store_and_commit(self, proof: Proof, *, stored: bool = False) -> bool:
+        """
+        Store a Proof, upload it to the archive (if any), and only then commit its
+        Proof Sketch (``_commit_held``, whose result is returned). ``stored``: the
+        Proof is already in the Construct's store.
+
+        Raises:
+            ProofNotArchivedError: the upload failed; nothing is committed.
+        """
+        if not stored:
+            await self.proofs.save(proof)
+        await self._archive(proof.task_id)
+        return await self._commit_held(proof)
+
     async def _commit(self, proof: Proof) -> None:
         """Commit a Proof Sketch with the system signature (§5.5, §11.6); a repeat is success."""
         try:
@@ -2203,9 +2362,10 @@ class Construct:
             logger.error(f"Pending commit of {task_id}: its Proof is not stored")
             return False
         try:
+            await self._archive_once(task_id)  # store, then commit
             await self._commit(proof)
             return True
-        except ATPError as e:
+        except (ATPError, ArchiveError) as e:
             delay = min((delay or self.settings.retry_initial) * 2, self.settings.retry_max)
             logger.warning(f"Commit of {task_id} still pending, retry in {delay}s: {e}")
             self._schedule_commit(task_id, delay)
@@ -2243,6 +2403,8 @@ class Construct:
                 )
             except ServeDeniedError:
                 return {"closed": False}
+            except ProofNotArchivedError:
+                return {"closed": True, "commit_pending": True}
             return {"closed": True, "commit_pending": closed.commit_pending}
         if kind == "commit":
             return {"committed": await self.retry_commit(task_id, event.get("delay"))}
@@ -2344,6 +2506,7 @@ __all__ = [
     "MCP_PATH",
     "OmissionReport",
     "OpenedTask",
+    "ProofNotArchivedError",
     "Route",
     "ServeBusyError",
     "ServeDeniedError",

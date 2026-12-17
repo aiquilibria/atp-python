@@ -17,6 +17,7 @@ ports (``atp.construct.ports``); ``atp.construct.local`` and ``atp.construct.aws
 """
 
 from atp.construct.app import ConstructApp, asgi
+from atp.construct.archive import DirectoryProofArchive, HttpProofArchive
 from atp.construct.forward import (
     ForwardContext,
     Forwarded,
@@ -27,12 +28,14 @@ from atp.construct.forward import (
 )
 from atp.construct.openapi import OpenApiProxy
 from atp.construct.ports import (
+    ArchiveError,
     ConditionFailedError,
     HttpRequest,
     HttpResponse,
     Item,
     KeyValueStore,
     ObjectStore,
+    ProofArchive,
     Scheduler,
     SecretStore,
     Signer,
@@ -47,6 +50,7 @@ from atp.construct.runtime import (
     LocalServerLimitError,
     OmissionReport,
     OpenedTask,
+    ProofNotArchivedError,
     Route,
     ServeBusyError,
     ServeDeniedError,
@@ -64,14 +68,17 @@ from atp.construct.stores import KVReplayCache, ObjectProofStore, TokenStore
 
 __all__ = [
     "AgentTarget",
+    "ArchiveError",
     "ClosedTask",
     "ConditionFailedError",
     "Construct",
     "ConstructApp",
+    "DirectoryProofArchive",
     "ForwardContext",
     "Forwarded",
     "Forwarder",
     "Grant",
+    "HttpProofArchive",
     "HttpProxy",
     "HttpRequest",
     "HttpResponse",
@@ -88,6 +95,8 @@ __all__ = [
     "OmissionReport",
     "OpenApiProxy",
     "OpenedTask",
+    "ProofArchive",
+    "ProofNotArchivedError",
     "Route",
     "Scheduler",
     "SecretStore",

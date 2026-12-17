@@ -367,7 +367,9 @@ class ConstructApp:
 
         def refuse(e: Exception) -> HttpResponse:
             code = getattr(e, "code", INVALID_PARAMS)
-            return _json(_http_status(code), {"error": {"code": code, "message": str(e)}})
+            # A refusal that may be tried again (busy, a Proof not archived) says so.
+            status = 503 if getattr(e, "http_status", None) == 503 else _http_status(code)
+            return _json(status, {"error": {"code": code, "message": str(e)}})
 
         def answer(used: ServedUse) -> dict[str, Any]:
             return {"atp_metadata": used.context, "outcome": used.outcome}

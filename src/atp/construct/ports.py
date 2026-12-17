@@ -99,6 +99,35 @@ class Scheduler(Protocol):
     def cancel(self, name: str) -> None: ...
 
 
+class ArchiveError(Exception):
+    """
+    A Proof could not be stored in the archive. ``retryable`` is false when trying
+    again cannot help (the archive refused the request, or holds another Proof for
+    the Task).
+    """
+
+    def __init__(self, message: str, *, retryable: bool = True):
+        super().__init__(message)
+        self.retryable = retryable
+
+
+class ProofArchive(Protocol):
+    """
+    A second store that every Proof reaches before its Proof Sketch is committed
+    ("store, then commit"): a Construct on its principal's computer cannot answer
+    Challenges while the computer sleeps, so its Proofs are kept, and answered for,
+    elsewhere (``atp.construct.archive``).
+
+    ``put`` stores ``proof``, the Proof of ``task_id`` exactly as the Construct stored
+    it (the bytes a Challenge is answered from, §12.2), and returns only once it is
+    stored. Storing the same bytes again succeeds. It raises ``ArchiveError``
+    otherwise; the Construct then commits nothing for the Task until a later ``put``
+    succeeds.
+    """
+
+    async def put(self, task_id: str, proof: bytes) -> None: ...
+
+
 @dataclass(frozen=True)
 class HttpRequest:
     """One inbound call, as the platform received it."""
@@ -139,12 +168,14 @@ class HttpResponse:
 
 
 __all__ = [
+    "ArchiveError",
     "ConditionFailedError",
     "HttpRequest",
     "HttpResponse",
     "Item",
     "KeyValueStore",
     "ObjectStore",
+    "ProofArchive",
     "Scheduler",
     "SecretStore",
     "Signer",
