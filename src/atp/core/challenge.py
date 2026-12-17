@@ -12,9 +12,11 @@ endpoint registered as the system's ``url``::
 
 A Challenge is a signed request (§7.5, §10): ``params.atp_invocation`` carries a UCAN
 invocation with ``cmd: "/atp/challenge"``, ``sub`` this system, ``args:
-{"task_id": …}``, and no delegations. The challenger is its ``iss``; a ``challenger``
-object, when present, is informational, and the challenger's Exchange is the host of
-its DID. The handler accepts it when ``iss`` resolves to
+{"task_id": …}``, and no delegations. A signed request with another ``cmd``, another
+``sub`` or ``aud``, or delegations is not a Challenge and is refused with ``-32006``,
+whatever its ``args``. The challenger identifies itself by the invocation: it is its
+``iss``; a ``challenger`` object, when present, is informational, and the challenger's
+Exchange is the host of its DID. The handler accepts it when ``iss`` resolves to
 a registered system whose key, valid at ``iat``, verifies the signature, and the
 receiver checks of §7.5 pass — all before it looks up the proof, so an unauthorized
 caller learns nothing about which task identifiers exist. This replaces the v0.2
@@ -41,7 +43,6 @@ window (sketch ``timestamp`` + ``proof_ttl_seconds``).
 """
 
 import inspect
-import json
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
@@ -54,9 +55,11 @@ from atp.core.exceptions import (
     ATPProofExpiredError,
     ATPStorageError,
 )
+from atp.core.hashing import parse_json
 from atp.core.identity import ExchangeResolver, split_did_url
 from atp.core.models import Proof, System
 from atp.core.signed_requests import (
+    CHALLENGE_COMMAND,
     INVALID_SIGNED_REQUEST,
     RequestVerifier,
     SignedRequestError,
@@ -163,8 +166,10 @@ class ChallengeHandler:
         """
         if isinstance(request, (bytes, bytearray, str)):
             try:
-                request = json.loads(request)
-            except (ValueError, UnicodeDecodeError):
+                # Strictly: no duplicate member names, unpaired surrogates, or
+                # integers beyond 2^53 − 1 (spec §5.3).
+                request = parse_json(request)
+            except ValueError:
                 return _error(None, PARSE_ERROR, "Parse error")
 
         if not isinstance(request, dict):
@@ -255,7 +260,13 @@ class ChallengeHandler:
             logger.error("Cannot verify challenges: this system is not registered")
             return _error(request_id, INTERNAL_ERROR, "Internal error")
         try:
-            verified = await verifier.verify(signed, args={"task_id": task_id})
+            # cmd is fixed by the method: a signed request for anything else, whatever
+            # its args, is not a Challenge and releases no Proof (§10, §12.2). With
+            # cmd "/atp/challenge" the verifier also requires sub to be this system
+            # and no delegations.
+            verified = await verifier.verify(
+                signed, args={"task_id": task_id}, cmd=CHALLENGE_COMMAND
+            )
         except SignedRequestError as e:
             if e.code == VALIDATION_UNAVAILABLE:
                 logger.error(f"Challenger validation unavailable: {e}")

@@ -21,7 +21,12 @@ from atp.core.assessment_signature import verify_assessment_signature
 from atp.core.client import ATPClient
 from atp.core.config import ATPConfig
 from atp.core.countersignature import verify_commit_signature
-from atp.core.hashing import canonical_timestamp, compute_proof_hash, hash_with_prefix
+from atp.core.hashing import (
+    canonical_timestamp,
+    compute_proof_hash,
+    hash_with_prefix,
+    proof_hash_formula,
+)
 from atp.core.identity import RegisteredKey, did_from_system_uri, verify_key_proof
 from atp.core.keys import SigningKey, VerifyingKey, b64url_decode, b64url_encode
 from atp.core.models import Dependency, Proof
@@ -213,14 +218,39 @@ class FakeExchange:
         for dependency in sketch["dependencies"]:
             if not set(dependency) <= {"system_uri", "task_id", "evaluations"}:
                 return self._reject(400, "dependency members")
-        proof_hash = compute_proof_hash(
-            uri,
-            task_id,
-            crypto["invocation_hash"],
-            crypto["outcome_hash"],
-            crypto["dependencies_hash"],
-            sketch["timestamp"],
-        )
+        # §5.5, §11.5: spec_version selects the formula; a v0.3 commit carries the hash
+        # of its classification, whose members form the closed set of §6.1.
+        meta = sketch["atp_metadata"]
+        if meta["system_uri"] != uri:
+            return self._reject(400, "system_uri")
+        formula = proof_hash_formula(meta.get("spec_version"))
+        if formula is None:
+            return self._reject(400, "spec_version selects no proof_hash formula")
+        classification = meta.get("classification")
+        if not isinstance(classification, dict):
+            return self._reject(400, "classification required")
+        if formula == "v0.3":
+            if not set(classification) <= {"description", "ontology"} or not set(
+                classification.get("ontology", {})
+            ) <= {"ontology_version", "ontology_uri", "occupation", "work_activities", "capabilities"}:  # fmt: skip
+                return self._reject(400, "classification members")
+            if crypto.get("classification_hash") != hash_with_prefix(classification):
+                return self._reject(400, "classification_hash mismatch")
+        elif "classification_hash" in crypto:
+            return self._reject(400, "classification_hash in a v0.2.1 commit")
+        try:
+            proof_hash = compute_proof_hash(
+                uri,
+                task_id,
+                crypto["invocation_hash"],
+                crypto["outcome_hash"],
+                crypto["dependencies_hash"],
+                sketch["timestamp"],
+                crypto.get("classification_hash"),
+                spec_version=meta["spec_version"],
+            )
+        except ValueError as e:
+            return self._reject(400, str(e))
         if proof_hash != body["proof_hash"]:
             return self._reject(400, "proof_hash mismatch")
         keys = [

@@ -27,6 +27,7 @@ from datetime import datetime
 from typing import Any
 
 from atp.core.exceptions import ATPKeyError
+from atp.core.hashing import parse_timestamp
 from atp.core.identity import RegisteredKey
 from atp.core.keys import ML_DSA_65, Signer, b64url_decode, signature_object
 
@@ -122,7 +123,7 @@ def verify_countersignature(
     if alg != COUNTERSIGNATURE_ALGORITHM or not isinstance(kid, str) or not isinstance(sig, str):
         return False
     try:
-        signed_at = datetime.fromisoformat(cataloged_at.replace("Z", "+00:00"))
+        signed_at = parse_timestamp(cataloged_at)
         sig_bytes = b64url_decode(sig)
     except (ATPKeyError, ValueError, AttributeError):
         return False

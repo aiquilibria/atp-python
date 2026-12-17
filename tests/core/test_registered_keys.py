@@ -1,6 +1,7 @@
 """Registered keys on the client: registration keys and key_proof, key history, DID
 documents, key addition, and system commit signatures (spec v0.3 §4.5, §4.6, §11.6)."""
 
+import json
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -37,7 +38,7 @@ def _response(status: int = 200, body=None) -> MagicMock:
     response = MagicMock()
     response.status_code = status
     response.json.return_value = body if body is not None else {}
-    response.content = b"{}"
+    response.content = json.dumps(response.json.return_value).encode()
     response.text = "{}"
     return response
 

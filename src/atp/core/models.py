@@ -4,14 +4,26 @@ ATP Data Models
 Data structures for ATP proofs and commits — ATP spec v0.3 (v0.3.0).
 """
 
+import copy
 from datetime import datetime
 from enum import StrEnum
 from typing import Annotated, Any
 from uuid import UUID
 
-from pydantic import BaseModel, Field, PlainSerializer, field_serializer, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    Field,
+    PlainSerializer,
+    PrivateAttr,
+    SerializerFunctionWrapHandler,
+    ValidatorFunctionWrapHandler,
+    field_serializer,
+    model_serializer,
+    model_validator,
+)
 
-from atp.core.hashing import canonical_timestamp, dependency_to_proof_entry
+from atp.core.hashing import canonical_timestamp, dependency_to_proof_entry, parse_timestamp
 
 # ---------------------------------------------------------------------------
 # Protocol versions
@@ -25,10 +37,24 @@ ONTOLOGY_URI = "https://agenttrustprotocol.org/ontology/v0.2.1"
 # Capability identifier recording that a Task was not classified (ontology v0.2.1).
 UNCLASSIFIED = "unclassified"
 
+
+def _rfc3339(value: Any) -> Any:
+    """Timestamps arrive as RFC 3339 strings (spec §5.3) or as ``datetime`` objects."""
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str):
+        return parse_timestamp(value)
+    raise ValueError(f"Not an RFC 3339 timestamp: {value!r}")
+
+
 # A datetime that serializes to JSON in the canonical timestamp form (spec §5.3):
-# UTC, ``Z`` suffix, at most microseconds, trailing fractional zeros stripped.
+# UTC, ``Z`` suffix, at most microseconds, trailing fractional zeros stripped. From
+# JSON it takes an RFC 3339 string and nothing else: not a date alone, a time without
+# a zone, a space for the "T", or a number, which ``datetime`` parsing would accept.
 CanonicalDatetime = Annotated[
-    datetime, PlainSerializer(canonical_timestamp, return_type=str, when_used="json")
+    datetime,
+    BeforeValidator(_rfc3339),
+    PlainSerializer(canonical_timestamp, return_type=str, when_used="json"),
 ]
 
 
@@ -114,6 +140,32 @@ DEFAULT_CLASSIFICATION = Capability(
 )
 
 
+def classification_record(classification: Capability) -> dict[str, Any]:
+    """
+    A classification as the SDK records it in a Proof (spec §5.3 omit-empty, §6.1):
+    ``description`` and ``ontology``, and in ``ontology`` the members
+    ``ontology_version``, ``ontology_uri``, ``occupation``, ``work_activities``, and
+    ``capabilities``, each omitted when null or empty. ``classification_hash``
+    covers exactly this object (§5.5).
+    """
+    ontology = classification.ontology
+    out: dict[str, Any] = {}
+    if classification.description:
+        out["description"] = classification.description
+    recorded: dict[str, Any] = {}
+    if ontology.ontology_version:
+        recorded["ontology_version"] = ontology.ontology_version
+    recorded["ontology_uri"] = ontology.ontology_uri
+    if ontology.occupation:
+        recorded["occupation"] = ontology.occupation
+    if ontology.work_activities:
+        recorded["work_activities"] = list(ontology.work_activities)
+    if ontology.capabilities:
+        recorded["capabilities"] = list(ontology.capabilities)
+    out["ontology"] = recorded
+    return out
+
+
 class ATPMetadata(BaseModel):
     """
     ATP protocol metadata for a proof sketch (spec v0.2 §5.1).
@@ -137,6 +189,37 @@ class ATPMetadata(BaseModel):
     # Classification is REQUIRED for all commits as of ATP v0.2.0 Exchange enforcement.
     # ATPClient.create_commit() substitutes DEFAULT_CLASSIFICATION when this is None.
     classification: Capability | None = None
+
+    # The classification exactly as received, when this object was parsed from JSON
+    # (a commit read from the Exchange, a stored Proof), with the parsed value it
+    # belongs to. classification_hash covers the classification as recorded (§5.5),
+    # so what was received is what is hashed and what is serialized again.
+    _received: tuple[Capability, dict[str, Any]] | None = PrivateAttr(default=None)
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _keep_received(cls, data: Any, handler: ValidatorFunctionWrapHandler) -> "ATPMetadata":
+        obj: ATPMetadata = handler(data)
+        raw = data.get("classification") if isinstance(data, dict) else None
+        if isinstance(raw, dict) and obj.classification is not None:
+            obj._received = (obj.classification, copy.deepcopy(raw))
+        return obj
+
+    def classification_record(self) -> dict[str, Any] | None:
+        """
+        The classification as recorded (spec §5.1): as received when this metadata
+        was parsed from JSON and the classification is unchanged since, otherwise in
+        the form the SDK records (``classification_record``). ``None`` without one.
+        """
+        if self.classification is None:
+            return None
+        if self._received is not None and self._received[0] is self.classification:
+            return copy.deepcopy(self._received[1])
+        return classification_record(self.classification)
+
+    @field_serializer("classification")
+    def _classification(self, _value: Capability | None) -> dict[str, Any] | None:
+        return self.classification_record()
 
 
 class DependencyEvaluation(BaseModel):
@@ -206,12 +289,26 @@ class Cryptography(BaseModel):
             creates; absent only in local records written by SDK 0.2.0, which are
             returned as recorded. ``compute_proof_hash`` rejects a missing value —
             the formula without it is retired (spec §5.5).
+        classification_hash: sha256: prefixed hash of ``atp_metadata.classification``
+            as recorded (``compute_classification_hash``). REQUIRED in a v0.3 Proof,
+            where it is the last term of ``proof_hash``; absent from a v0.2.1 Proof.
+            Omitted from JSON when ``None``.
     """
 
     algorithm: str = "SHA-256"
     invocation_hash: str  # "sha256:" + 64 lowercase hex chars
     outcome_hash: str  # "sha256:" + 64 lowercase hex chars
     dependencies_hash: str | None = None  # "sha256:" + 64 lowercase hex chars
+    classification_hash: str | None = None  # "sha256:" + 64 lowercase hex chars (v0.3)
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_classification_hash(
+        self, handler: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        if data.get("classification_hash") is None:
+            data.pop("classification_hash", None)
+        return data
 
 
 class ProofSketch(BaseModel):
@@ -237,6 +334,22 @@ class ProofSketch(BaseModel):
     @field_serializer("dependencies")
     def _dependencies(self, deps: list[Dependency]) -> list[dict[str, Any]]:
         return _serialize_proof_dependencies(deps)
+
+
+def sketch_from_record(data: dict[str, Any]) -> ProofSketch:
+    """
+    Parse a Proof Sketch received as JSON (a commit read from the Exchange).
+
+    Differs from ``ProofSketch.model_validate`` in one respect: a sketch whose
+    ``atp_metadata`` carries no ``spec_version`` is given the empty string, not this
+    SDK's version. ``spec_version`` selects the ``proof_hash`` formula (spec §5.5),
+    and a sketch without one selects none; it must not be read as a v0.3 sketch.
+    """
+    sketch = ProofSketch.model_validate(data)
+    meta = data.get("atp_metadata") if isinstance(data, dict) else None
+    if isinstance(meta, dict) and "spec_version" not in meta:
+        sketch.atp_metadata.spec_version = ""
+    return sketch
 
 
 # ---------------------------------------------------------------------------
@@ -379,9 +492,9 @@ class Commit(BaseModel):
         proof_sketch_data = data["proof_sketch"]
         if isinstance(proof_sketch_data, str):
             # Defensive: handle if server returns string for any reason
-            import json
+            from atp.core.hashing import parse_json
 
-            proof_sketch_data = json.loads(proof_sketch_data)
+            proof_sketch_data = parse_json(proof_sketch_data)
 
         return cls(
             id=UUID(data["id"]) if isinstance(data["id"], str) else data["id"],
@@ -390,18 +503,18 @@ class Commit(BaseModel):
                 UUID(data["organization_id"]) if data.get("organization_id") else None
             ),
             task_id=UUID(data["task_id"]) if isinstance(data["task_id"], str) else data["task_id"],
-            proof_sketch=ProofSketch.model_validate(proof_sketch_data),
+            proof_sketch=sketch_from_record(proof_sketch_data),
             status=CommitStatus(data["status"]),
             signature=data.get("signature"),
             cataloged_at=(
-                datetime.fromisoformat(data["cataloged_at"]) if data.get("cataloged_at") else None
+                parse_timestamp(data["cataloged_at"]) if data.get("cataloged_at") else None
             ),
             cataloged_at_raw=data.get("cataloged_at"),
-            created_at=datetime.fromisoformat(data["created_at"]),
+            created_at=parse_timestamp(data["created_at"]),
             # Flat blockchain anchor fields (null until the batch worker anchors the commit)
             blockchain_signature=data.get("blockchain_signature"),
             blockchain_confirmed_at=(
-                datetime.fromisoformat(data["blockchain_confirmed_at"])
+                parse_timestamp(data["blockchain_confirmed_at"])
                 if data.get("blockchain_confirmed_at")
                 else None
             ),
@@ -454,7 +567,7 @@ class System(BaseModel):
             name=data["name"],
             capabilities=[Capability.model_validate(c) for c in data.get("capabilities", [])],
             extensions=data.get("extensions") or data.get("identity_ext") or {},
-            created_at=datetime.fromisoformat(registered) if registered else None,
+            created_at=parse_timestamp(registered) if registered else None,
             url=data.get("url"),
             proof_ttl_seconds=data.get("proof_ttl_seconds"),
         )
@@ -513,7 +626,7 @@ class Proof(BaseModel):
         invocation: Recorded invocation (``method``, ``trigger.source``, ``input``, …)
         outcome: Recorded outcome (``result``, ``status``, ``error``, …)
         dependencies: Declared dependencies
-        cryptography: The three hashes
+        cryptography: The hashes, ``classification_hash`` among them in a v0.3 Proof
         timestamp: When the task completed
         storage: Local retention window
     """
@@ -641,12 +754,12 @@ class AssessmentRecord(BaseModel):
             assessed_task_id=str(data["assessed_task_id"]),
             dimension=AssessmentDimension(data["dimension"]),
             assessment=data["assessment"],
-            assessed_at=datetime.fromisoformat(data["assessed_at"]),
-            created_at=datetime.fromisoformat(created),
+            assessed_at=parse_timestamp(data["assessed_at"]),
+            created_at=parse_timestamp(created),
             evidence_hash=data.get("evidence_hash"),
             assessor_signature=signature if isinstance(signature, dict) else None,
             signed_request=signed if isinstance(signed, dict) else None,
-            recorded_at=datetime.fromisoformat(recorded) if recorded else None,
+            recorded_at=parse_timestamp(recorded) if recorded else None,
         )
 
 

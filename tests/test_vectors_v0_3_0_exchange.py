@@ -26,7 +26,15 @@ from atp.core.countersignature import (
     verify_commit_signature,
     verify_countersignature,
 )
-from atp.core.hashing import canonical_json, compute_proof_hash
+from atp.core.hashing import (
+    JSONTextError,
+    canonical_json,
+    compute_classification_hash,
+    compute_proof_hash,
+    hash_with_prefix,
+    parse_json,
+    proof_hash_formula,
+)
 from atp.core.identity import (
     did_document_url,
     did_from_system_uri,
@@ -38,6 +46,8 @@ from atp.core.identity import (
     verify_key_proof,
 )
 from atp.core.keys import SigningKey, VerifyingKey, b64url_decode, b64url_encode
+from atp.core.models import sketch_from_record
+from atp.core.verification import check_sketch, verify_proof
 
 VECTORS = json.loads(
     (Path(__file__).parent / "vectors" / "vectors_v0.3.0_exchange.json").read_text(encoding="utf-8")
@@ -226,9 +236,11 @@ def test_commit_signature_verifies():
             inputs["outcome_hash"],
             inputs["dependencies_hash"],
             inputs["timestamp"],
+            inputs["classification_hash"],
         )
         == SCS["proof_hash"]
     )
+    assert compute_classification_hash(inputs["classification"]) == inputs["classification_hash"]
     assert commit_signature_message(SCS["proof_hash"]).decode() == SCS["message"]
     assert verify_commit_signature(
         SCS["system_signature"], SCS["proof_hash"], HISTORY, AT, did=SYSTEM["did"]
@@ -344,3 +356,122 @@ def test_assessment_reads_judge_the_key_at_recorded_at(case):
         did=ASSESSOR["did"],
     )
     assert accepted == (case["expect"] == "accepted"), case["reason"]
+
+
+# ---------------------------------------------------------------------------
+# proof_hash with classification_hash; the formula spec_version selects (§5.5)
+# ---------------------------------------------------------------------------
+
+PH = VECTORS["proof_hash"]
+FORMULA = {"v0.3": "v0.3", "v0.2.1": "v0.2.1", None: None}
+
+
+@pytest.mark.parametrize("case", PH["selection"]["cases"], ids=lambda c: repr(c["spec_version"]))
+def test_formula_selection(case):
+    assert proof_hash_formula(case["spec_version"]) == FORMULA[case["formula"]]
+
+
+@pytest.mark.parametrize("case", PH["cases"], ids=lambda c: c["name"])
+def test_proof_hash_cases(case):
+    proof = case["proof"]
+    crypto, meta = proof["cryptography"], proof["atp_metadata"]
+    assert proof_hash_formula(meta["spec_version"]) == case["formula"]
+    if case["formula"] == "v0.3":
+        assert canonical_json(meta["classification"]) == case["classification_canonical"]
+        assert compute_classification_hash(meta["classification"]) == case["classification_hash"]
+        assert crypto["classification_hash"] == case["classification_hash"]
+        assert case["message"].endswith("|" + case["classification_hash"])
+    else:
+        assert "classification_hash" not in crypto
+        assert case["message"].endswith("Z")
+    # By parts.
+    assert (
+        compute_proof_hash(
+            meta["system_uri"],
+            meta["task_id"],
+            crypto["invocation_hash"],
+            crypto["outcome_hash"],
+            crypto["dependencies_hash"],
+            proof["timestamp"],
+            crypto.get("classification_hash"),
+            spec_version=meta["spec_version"],
+        )
+        == case["proof_hash"]
+    )
+    # From the sketch as an Exchange serves it: the classification is hashed as received.
+    sketch = sketch_from_record(proof)
+    assert compute_proof_hash(sketch) == case["proof_hash"]
+    assert check_sketch(sketch)[0]
+    assert (
+        sketch.model_dump(mode="json")["atp_metadata"]["classification"] == meta["classification"]
+    )
+
+
+def _accepts(proof: dict, proof_hash: str) -> bool:
+    """What a reader of a commit checks (§5.5): formula, classification_hash, proof_hash."""
+    try:
+        sketch = sketch_from_record(proof)
+    except ValueError:
+        return False
+    if not check_sketch(sketch)[0]:
+        return False
+    try:
+        return compute_proof_hash(sketch) == proof_hash
+    except ValueError:
+        return False
+
+
+@pytest.mark.parametrize("case", PH["negative"]["cases"], ids=lambda c: c["name"])
+def test_proof_hash_negatives(case):
+    assert case["expect"] == "rejected"
+    if case["reason"] == "classification_member":
+        # The closed member set of §6.1 is the Exchange's check at commit; a reader
+        # hashes the classification as received, and these cases' hashes are consistent.
+        assert _accepts(case["proof"], case["proof_hash"])
+        return
+    assert not _accepts(case["proof"], case["proof_hash"])
+
+
+def test_proof_hash_positive_control():
+    first = PH["cases"][0]
+    assert _accepts(first["proof"], first["proof_hash"])
+
+
+@pytest.mark.parametrize("case", PH["integrity"]["cases"], ids=lambda c: c["name"])
+def test_integrity_cases(case):
+    try:
+        sketch = sketch_from_record(case["sketch"])
+    except ValueError:
+        ok = False
+    else:
+        ok, _ = verify_proof(case["proof"], sketch)
+    assert ("verified" if ok else "compromised") == case["expect"]
+
+
+# ---------------------------------------------------------------------------
+# Canonical JSON takes I-JSON input (§5.3); evidence_hash of any JSON value (§9.3)
+# ---------------------------------------------------------------------------
+
+CJ = VECTORS["canonical_json"]
+
+
+@pytest.mark.parametrize("case", CJ["accepted"], ids=lambda c: c["name"])
+def test_canonical_json_accepted(case):
+    assert canonical_json(parse_json(case["text"])) == case["canonical"]
+
+
+@pytest.mark.parametrize("case", CJ["refused"], ids=lambda c: c["name"])
+def test_canonical_json_refused(case):
+    with pytest.raises(JSONTextError):
+        parse_json(case["text"])
+    with pytest.raises(JSONTextError):
+        parse_json(case["text"].encode("utf-8"))
+
+
+@pytest.mark.parametrize(
+    "case", VECTORS["assessment_signature"]["evidence_hash"]["cases"], ids=lambda c: c["name"]
+)
+def test_evidence_hash_cases(case):
+    assert canonical_json(case["record"]) == case["canonical"]
+    assert evidence_hash(case["record"]) == case["evidence_hash"]
+    assert hash_with_prefix(case["record"]) == case["evidence_hash"]

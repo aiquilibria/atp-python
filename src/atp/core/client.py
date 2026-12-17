@@ -33,7 +33,15 @@ from atp.core.exceptions import (
     ATPRegistrationError,
     ATPVerificationError,
 )
-from atp.core.hashing import canonical_timestamp, compute_proof_hash
+from atp.core.hashing import (
+    PROOF_HASH_V0_3,
+    canonical_timestamp,
+    compute_classification_hash,
+    compute_proof_hash,
+    parse_json,
+    parse_timestamp,
+    proof_hash_formula,
+)
 from atp.core.identity import (
     RegisteredKey,
     did_from_system_uri,
@@ -80,6 +88,20 @@ def _network_error(message: str, error: httpx.RequestError) -> ATPError:
     except RuntimeError:  # no request attached
         url = None
     return transport_security_error(error, url) or ATPNetworkError(message)
+
+
+def _json(response: Any) -> Any:
+    """
+    The JSON body of an Exchange or agent response, parsed strictly (spec §5.3):
+    what the SDK reads here — Proofs, Proof Sketches, signed assessments — is hashed
+    or verified in canonical form, so a body with duplicate member names, unpaired
+    surrogates, or integers beyond 2^53 − 1 is refused (``ValueError``) rather than
+    read one of several ways.
+    """
+    content = getattr(response, "content", None)
+    if isinstance(content, (bytes, bytearray)):
+        return parse_json(content)
+    return response.json()
 
 
 class ATPClient:
@@ -398,12 +420,12 @@ class ATPClient:
                     f"Registration failed with status {response.status_code}: {error_detail}"
                 )
 
-            data = response.json()
+            data = _json(response)
             registration = SystemRegistration(
                 system_uri=data["system_uri"],
                 system_id=data["system_id"],
                 did=data.get("did") or did_from_system_uri(data["system_uri"]),
-                registered_at=datetime.fromisoformat(data["registered_at"]),
+                registered_at=parse_timestamp(data["registered_at"]),
                 status=data["status"],
                 capabilities_registered=data["capabilities_registered"],
                 url=data.get("url"),
@@ -445,14 +467,25 @@ class ATPClient:
         invocation/outcome content.  Agents must store full proofs locally for
         challenge-response.
 
-        The client automatically:
+        The client:
         0. Signs ``"atp-commit|" + proof_hash`` with the registered key and sends
            it as ``system_signature`` (spec §11.6).
-        1. Overwrites ``proof_sketch.atp_metadata.system_uri`` with the
-           authoritative value ``{exchange_url}/systems/{system_id}`` so that
-           the Exchange can validate the proof_hash.
-        2. Computes the ephemeral ``proof_hash`` and sends it alongside the
-           proof sketch so the Exchange can verify it on arrival.
+        1. Checks that ``proof_sketch.atp_metadata.system_uri`` is the system's URI
+           at the Exchange, ``{exchange_url}/systems/{system_id}`` (as returned at
+           registration), and refuses the commit otherwise. It never rewrites the
+           URI: the sketch is the record of a Proof kept locally, and a sketch
+           committed under another URI than its Proof's could not be verified
+           against it.
+        2. For a v0.3 sketch, checks that ``cryptography.classification_hash`` is
+           the hash of the sketch's classification (spec §5.5), and refuses the
+           commit otherwise. Only a sketch that carries no classification or no
+           ``classification_hash`` at all is completed: the Task is recorded as
+           ``unclassified`` and the hash computed. Build Proofs with
+           ``build_proof``, which sets both, so the Proof kept locally and the
+           sketch committed agree.
+        3. Computes the ephemeral ``proof_hash`` with the formula the sketch's
+           ``spec_version`` selects and sends it alongside the proof sketch so the
+           Exchange can verify it on arrival.
 
         Args:
             system_id: System identifier (must match a registered system)
@@ -464,7 +497,10 @@ class ATPClient:
             CommitResponse with commit details
 
         Raises:
-            ATPCommitError: If the task_id is invalid or commit creation fails
+            ATPCommitError: If the task_id is invalid, the sketch's ``system_uri`` is
+                not this system's URI at the Exchange, its ``spec_version`` selects
+                no ``proof_hash`` formula, its ``classification_hash`` does not
+                match its classification, or commit creation fails
             ATPNetworkError: If network communication fails
             ATPAuthError: If API key authentication fails
         """
@@ -489,11 +525,30 @@ class ATPClient:
         system_uri = self._system_uris.get(
             system_id, f"{self.config.exchange_url}/systems/{system_id}"
         )
-        proof_sketch.atp_metadata.system_uri = system_uri
+        # The sketch names the system that recorded the Proof. One that names another
+        # URI is refused, not rewritten: proof_hash covers system_uri, and the Proof
+        # kept locally would no longer match the commit (spec §5.5).
+        if proof_sketch.atp_metadata.system_uri != system_uri:
+            raise ATPCommitError(
+                f"proof.atp_metadata.system_uri {proof_sketch.atp_metadata.system_uri!r} is "
+                f"not the URI of system {system_id} at the Exchange, {system_uri!r} "
+                "(spec §5.5); build the Proof with the system_uri returned at registration"
+            )
+
+        formula = proof_hash_formula(proof_sketch.atp_metadata.spec_version)
+        if formula is None:
+            raise ATPCommitError(
+                f"proof.atp_metadata.spec_version {proof_sketch.atp_metadata.spec_version!r} "
+                "selects no proof_hash formula (spec §5.5)"
+            )
 
         # Substitute DEFAULT_CLASSIFICATION (unclassified) when the caller hasn't
         # provided one: the commit records that the task was not classified.
         if proof_sketch.atp_metadata.classification is None:
+            if proof_sketch.cryptography.classification_hash is not None:
+                raise ATPCommitError(
+                    "The sketch carries a classification_hash but no classification (spec §5.5)"
+                )
             proof_sketch.atp_metadata.classification = DEFAULT_CLASSIFICATION
             logger.debug(
                 "No classification provided — recording the task as unclassified. "
@@ -501,16 +556,29 @@ class ATPClient:
                 "reputation."
             )
 
+        # Spec §5.5: a v0.3 sketch carries the hash of its classification, which
+        # proof_hash covers; a v0.2.1 sketch carries none.
+        if formula == PROOF_HASH_V0_3:
+            expected = compute_classification_hash(
+                proof_sketch.atp_metadata.classification_record()
+            )
+            if proof_sketch.cryptography.classification_hash is None:
+                proof_sketch.cryptography.classification_hash = expected
+            elif proof_sketch.cryptography.classification_hash != expected:
+                raise ATPCommitError(
+                    "cryptography.classification_hash is not the hash of "
+                    "atp_metadata.classification (spec §5.5); the classification of a "
+                    "Proof cannot change after the Proof is built"
+                )
+        elif proof_sketch.cryptography.classification_hash is not None:
+            raise ATPCommitError("A v0.2.1 Proof Sketch carries no classification_hash (spec §5.5)")
+
         # Compute ephemeral proof_hash — sent alongside the sketch so the Exchange
         # can validate it without storing it.
-        proof_hash = compute_proof_hash(
-            system_uri,
-            task_id,
-            proof_sketch.cryptography.invocation_hash,
-            proof_sketch.cryptography.outcome_hash,
-            proof_sketch.cryptography.dependencies_hash,
-            proof_sketch.timestamp,
-        )
+        try:
+            proof_hash = compute_proof_hash(proof_sketch)
+        except ValueError as e:
+            raise ATPCommitError(str(e)) from e
 
         # Spec §11.6: the system signs "atp-commit|" + proof_hash with a registered key.
         if self._signing_key is None:
@@ -546,18 +614,18 @@ class ATPClient:
                     f"Commit creation failed with status {response.status_code}: {error_detail}"
                 )
 
-            data = response.json()
+            data = _json(response)
             commit = CommitResponse(
                 commit_id=data["commit_id"],
                 system_id=data["system_id"],
                 task_id=data["task_id"],
                 status=data["status"],
                 signature=data.get("signature"),
-                cataloged_at=datetime.fromisoformat(data["cataloged_at"])
+                cataloged_at=parse_timestamp(data["cataloged_at"])
                 if data.get("cataloged_at")
                 else None,
                 cataloged_at_raw=data.get("cataloged_at"),
-                created_at=datetime.fromisoformat(data["created_at"]),
+                created_at=parse_timestamp(data["created_at"]),
                 message=data["message"],
                 proof_hash=proof_hash,
             )
@@ -610,7 +678,7 @@ class ATPClient:
                     f"Query failed with status {response.status_code}: {error_detail}"
                 )
 
-            data = response.json()
+            data = _json(response)
             return Commit.from_api_response(data)
 
         except httpx.RequestError as e:
@@ -668,7 +736,7 @@ class ATPClient:
                     f"Query failed with status {response.status_code}: {error_detail}"
                 )
 
-            data = response.json()
+            data = _json(response)
             return [Commit.from_api_response(item) for item in data]
 
         except httpx.RequestError as e:
@@ -724,7 +792,7 @@ class ATPClient:
                     f"Query failed with status {response.status_code}: {error_detail}"
                 )
 
-            data = response.json()
+            data = _json(response)
             return Commit.from_api_response(data)
 
         except httpx.RequestError as e:
@@ -769,7 +837,7 @@ class ATPClient:
                     f"Query failed with status {response.status_code}: {error_detail}"
                 )
 
-            data = response.json()
+            data = _json(response)
             return System.from_api_response(data)
 
         except httpx.RequestError as e:
@@ -827,7 +895,7 @@ class ATPClient:
         body, an MCP ``CallToolResult`` (``_meta["atp/response"]``), or an A2A
         reply (``metadata["atp/response"]``) — fetches the committed Proof
         Sketch, and compares ``outcome_hash`` with the hash of the outcome as
-        received. A full check of all three hashes uses ``challenge()``.
+        received. A full check of every hash uses ``challenge()``.
 
         Returns:
             ``(verified, message, dependency)`` — ``dependency`` is the entry to
@@ -1030,7 +1098,7 @@ class ATPClient:
                         f"Challenge failed with status {response.status_code}: {error_detail}"
                     )
 
-                data = response.json()
+                data = _json(response)
 
                 # Check for JSON-RPC error
                 if "error" in data and data.get("error"):
@@ -1266,7 +1334,7 @@ class ATPClient:
                     f"Assessment submission failed with status {response.status_code}: {error_detail}"
                 )
 
-            data = response.json()
+            data = _json(response)
             dim_value = getattr(dimension, "value", dimension)
             return AssessmentRecord(
                 assessment_id=data["assessment_id"],
@@ -1277,8 +1345,8 @@ class ATPClient:
                 dimension=AssessmentDimension(dim_value),
                 assessment=getattr(assessment, "value", assessment),
                 assessed_at=assessed_at,
-                created_at=datetime.fromisoformat(data["recorded_at"]),
-                recorded_at=datetime.fromisoformat(data["recorded_at"]),
+                created_at=parse_timestamp(data["recorded_at"]),
+                recorded_at=parse_timestamp(data["recorded_at"]),
                 evidence_hash=evidence_hash,
                 assessor_signature=payload["assessor_signature"],
                 signed_request={k: v for k, v in payload.items() if k != "assessor_signature"},
@@ -1348,7 +1416,7 @@ class ATPClient:
                     f"Assessment query failed with status {response.status_code}: {error_detail}"
                 )
 
-            data = response.json()
+            data = _json(response)
             return AssessmentsResponse.from_api_response(data)
 
         except httpx.RequestError as e:
@@ -1446,7 +1514,7 @@ class ATPClient:
         if response.status_code != 200:
             raise ATPQueryError(f"Query {url} failed with status {response.status_code}")
         try:
-            return System.from_api_response(response.json())
+            return System.from_api_response(_json(response))
         except (KeyError, ValueError) as e:
             raise ATPQueryError(f"Invalid system record from {url}: {e}")
 
@@ -1473,7 +1541,7 @@ class ATPClient:
         if response.status_code != 200:
             raise ATPQueryError(f"Query {url} failed with status {response.status_code}")
         try:
-            return parse_key_list(response.json())
+            return parse_key_list(_json(response))
         except ValueError as e:
             raise ATPQueryError(f"Invalid key history from {url}: {e}")
 
@@ -1559,7 +1627,7 @@ class ATPClient:
         if new_keys:
             self._signing_key = new_keys[0]
         try:
-            data = response.json() if response.content else {}
+            data = _json(response) if response.content else {}
         except ValueError:
             data = {}
         return data if isinstance(data, dict) else {"keys": data}
@@ -1608,7 +1676,7 @@ class ATPClient:
         if response.status_code != 200:
             raise ATPQueryError(f"Query {path} failed with status {response.status_code}")
         try:
-            return response.json()
+            return _json(response)
         except ValueError as e:
             raise ATPQueryError(f"Invalid response from backend: {e}")
 
@@ -1639,7 +1707,7 @@ class ATPClient:
                     f"Failed to fetch exchange keys with status {response.status_code}: "
                     f"{error_detail}"
                 )
-            return parse_key_list(response.json())
+            return parse_key_list(_json(response))
 
         except httpx.RequestError as e:
             raise _network_error(f"Network error fetching exchange keys: {e}", e) from e
@@ -1690,15 +1758,15 @@ class ATPClient:
         if isinstance(commit, Commit):
             commit_id = str(commit.id)
             task_id = str(commit.task_id)
-            # Recompute proof_hash from the committed Proof Sketch (spec §5.5).
-            proof_hash = compute_proof_hash(
-                commit.proof_sketch.atp_metadata.system_uri,
-                commit.proof_sketch.atp_metadata.task_id,
-                commit.proof_sketch.cryptography.invocation_hash,
-                commit.proof_sketch.cryptography.outcome_hash,
-                commit.proof_sketch.cryptography.dependencies_hash,
-                commit.proof_sketch.timestamp,
-            )
+            # Recompute proof_hash from the committed Proof Sketch, with the formula
+            # its spec_version selects (spec §5.5). A sketch for which there is none
+            # — or a v0.3 sketch without classification_hash — is not what the
+            # Exchange countersigned.
+            try:
+                proof_hash = compute_proof_hash(commit.proof_sketch)
+            except ValueError as e:
+                logger.warning(f"Countersignature verification failed for commit {commit.id}: {e}")
+                return False
         else:
             if not commit.proof_hash:
                 raise ValueError(

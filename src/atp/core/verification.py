@@ -1,16 +1,31 @@
 """
-ATP Integrity Verification — spec v0.2.1 §5.1, §9.2
+ATP Integrity Verification — spec v0.3 §5.1, §5.5, §9.2
 
 A verifier hashes the objects it receives exactly as received: it never adds,
 removes, or normalizes members, and never rebuilds a recorded object from other
 data. These checks therefore operate on the raw JSON of a received Proof, not on
 a parsed-and-reserialized model.
+
+A v0.3 Proof (``atp_metadata.spec_version`` beginning ``"0.3."``) binds its Task
+classification: ``cryptography.classification_hash`` is the hash of
+``atp_metadata.classification`` as recorded, and the last term of ``proof_hash``
+(§5.5). A v0.2.1 Proof carries no such hash and its classification is not checked.
 """
 
 from typing import Any
 
-from atp.core.hashing import hash_with_prefix
+from atp.core.hashing import (
+    PROOF_HASH_V0_2_1,
+    PROOF_HASH_V0_3,
+    hash_with_prefix,
+    proof_hash_formula,
+)
 from atp.core.models import ProofSketch
+
+
+def _spec_version(proof: dict[str, Any]) -> Any:
+    meta = proof.get("atp_metadata")
+    return meta.get("spec_version") if isinstance(meta, dict) else None
 
 
 def check_proof_hashes(proof: Any) -> tuple[bool, str]:
@@ -22,6 +37,10 @@ def check_proof_hashes(proof: Any) -> tuple[bool, str]:
     ``dependencies_hash`` may be absent (local records written by SDK 0.2.0
     never stored one); ``compare_with_sketch`` still checks the dependencies
     against the committed sketch.
+
+    A Proof that declares itself v0.3 must also carry ``classification_hash``,
+    equal to the hash of its ``atp_metadata.classification`` as received; a Proof
+    that declares v0.2.1 must not carry one (§5.5).
 
     Returns:
         ``(ok, message)``
@@ -49,13 +68,44 @@ def check_proof_hashes(proof: Any) -> tuple[bool, str]:
         declared = crypto.get(f"{member}_hash")
         if (declared is not None or member != "dependencies") and computed != declared:
             return False, f"Proof {label} hash mismatch (proof is invalid)"
+    formula = proof_hash_formula(_spec_version(proof))
+    if formula == PROOF_HASH_V0_3:
+        ok, message = _check_classification(proof, crypto.get("classification_hash"), "Proof")
+        if not ok:
+            return False, message
+    elif formula == PROOF_HASH_V0_2_1 and "classification_hash" in crypto:
+        return False, "A v0.2.1 Proof carries no classification_hash (proof is invalid)"
     return True, "Proof hashes are consistent"
+
+
+def _check_classification(holder: dict[str, Any], declared: Any, label: str) -> tuple[bool, str]:
+    """``holder.atp_metadata.classification``, as received, hashes to ``declared``."""
+    if not isinstance(declared, str) or not declared:
+        return False, f"{label} carries no classification_hash (required in v0.3, spec §5.5)"
+    meta = holder.get("atp_metadata")
+    classification = meta.get("classification") if isinstance(meta, dict) else None
+    if not isinstance(classification, dict):
+        return False, f"{label} carries no classification"
+    try:
+        computed = hash_with_prefix(classification)
+    except Exception as e:
+        return False, f"{label} classification cannot be canonicalized: {e}"
+    if computed != declared:
+        return False, f"{label} classification hash mismatch"
+    return True, "ok"
 
 
 def compare_with_sketch(proof: dict[str, Any], sketch: ProofSketch) -> tuple[bool, str]:
     """
     Compare the hashes of a received Proof's objects, computed as received, with
-    the committed Proof Sketch (§9.2 steps 1–6).
+    the committed Proof Sketch (§9.2).
+
+    Steps 1–6 compare ``invocation``, ``outcome``, and ``dependencies``. For a v0.3
+    sketch, steps 7–8 compare the Proof's classification, as received, with the
+    committed ``classification_hash``, and step 9 checks that the classification
+    the sketch itself carries (as the Exchange served it) hashes to that value. The
+    sketch's ``spec_version`` selects what applies; one that selects no formula
+    fails (§5.5).
 
     Call after ``check_proof_hashes`` has passed.
 
@@ -72,7 +122,59 @@ def compare_with_sketch(proof: dict[str, Any], sketch: ProofSketch) -> tuple[boo
         return False, "Outcome hash doesn't match ATP Exchange"
     if hash_with_prefix(proof["dependencies"]) != committed.dependencies_hash:
         return False, "Dependencies hash doesn't match ATP Exchange"
+    formula = proof_hash_formula(sketch.atp_metadata.spec_version)
+    if formula is None:
+        return False, (
+            f"The committed Proof Sketch's spec_version {sketch.atp_metadata.spec_version!r} "
+            "selects no proof_hash formula (spec §5.5)"
+        )
+    if formula == PROOF_HASH_V0_2_1:
+        if committed.classification_hash is not None:
+            return False, "A v0.2.1 Proof Sketch carries no classification_hash (spec §5.5)"
+        return True, "Proof matches the committed Proof Sketch"
+    if not committed.classification_hash:
+        return False, "The committed v0.3 Proof Sketch carries no classification_hash"
+    if proof["cryptography"].get("classification_hash") != committed.classification_hash:
+        return False, "Classification hash doesn't match ATP Exchange"
+    ok, message = _check_classification(proof, committed.classification_hash, "Proof")
+    if not ok:
+        return False, message.replace("mismatch", "doesn't match ATP Exchange")
+    served = {"atp_metadata": {"classification": sketch.atp_metadata.classification_record()}}
+    ok, message = _check_classification(served, committed.classification_hash, "Proof Sketch")
+    if not ok:
+        return False, (
+            "The classification in the committed Proof Sketch doesn't match its classification_hash"
+        )
     return True, "Proof matches the committed Proof Sketch"
+
+
+def check_sketch(sketch: ProofSketch) -> tuple[bool, str]:
+    """
+    Check a Proof Sketch read from the Exchange against §5.5, without the full Proof:
+    its ``spec_version`` selects a ``proof_hash`` formula; a v0.3 sketch carries a
+    ``classification_hash`` to which the classification it carries hashes; a v0.2.1
+    sketch carries none. Together with the commit's signatures over ``proof_hash``
+    this places the classification under the committing system's signature.
+
+    Returns:
+        ``(ok, message)``
+    """
+    formula = proof_hash_formula(sketch.atp_metadata.spec_version)
+    if formula is None:
+        return False, (
+            f"spec_version {sketch.atp_metadata.spec_version!r} selects no proof_hash "
+            "formula (spec §5.5)"
+        )
+    declared = sketch.cryptography.classification_hash
+    if formula == PROOF_HASH_V0_2_1:
+        if declared is not None:
+            return False, "A v0.2.1 Proof Sketch carries no classification_hash (spec §5.5)"
+        return True, "v0.2.1 Proof Sketch: the classification is not bound"
+    served = {"atp_metadata": {"classification": sketch.atp_metadata.classification_record()}}
+    ok, message = _check_classification(served, declared, "Proof Sketch")
+    if not ok:
+        return False, message
+    return True, "The classification matches classification_hash"
 
 
 def verify_proof(proof: Any, sketch: ProofSketch) -> tuple[bool, str]:
@@ -99,4 +201,10 @@ def verify_outcome(outcome: Any, sketch: ProofSketch) -> tuple[bool, str]:
     return True, "Outcome matches the committed Proof Sketch"
 
 
-__all__ = ["check_proof_hashes", "compare_with_sketch", "verify_outcome", "verify_proof"]
+__all__ = [
+    "check_proof_hashes",
+    "check_sketch",
+    "compare_with_sketch",
+    "verify_outcome",
+    "verify_proof",
+]

@@ -120,6 +120,7 @@ from atp.construct.streams import (
 from atp.core.client import ATPClient
 from atp.core.dagcbor import DagCborError
 from atp.core.exceptions import ATPChallengeError, ATPCommitError, ATPError, ATPNotFoundError
+from atp.core.hashing import parse_json
 from atp.core.identity import (
     ExchangeResolver,
     did_from_system_uri,
@@ -542,7 +543,7 @@ def _forward_args(args: dict[str, Any] | None, body: bytes | None) -> dict[str, 
     if args is not None:
         return args
     try:
-        parsed = json.loads(body) if body else {}
+        parsed = parse_json(body) if body else {}
     except (ValueError, UnicodeDecodeError):
         return {}
     return parsed if isinstance(parsed, dict) else {}

@@ -21,7 +21,7 @@ import pytest
 from atp.core import ATPClient, ATPConfig
 from atp.core.hashing import compute_dependencies_hash, hash_with_prefix
 from atp.core.models import Dependency
-from tests.core._factory import make_proof
+from tests.core._factory import make_proof, sketch_of
 
 TASK_ID = "1f0e6c58-9f3a-4d2b-8c47-5a9e2d7b6c1a"
 
@@ -41,12 +41,8 @@ def _client() -> ATPClient:
 
 
 def _mock_commit(proof: dict, status: str = "confirmed", **hash_overrides):
-    crypto = {**proof["cryptography"], **hash_overrides}
     return SimpleNamespace(
-        proof_sketch=SimpleNamespace(
-            atp_metadata=SimpleNamespace(task_id=proof["atp_metadata"]["task_id"]),
-            cryptography=SimpleNamespace(**crypto),
-        ),
+        proof_sketch=sketch_of(proof, **hash_overrides),
         status=SimpleNamespace(value=status),
     )
 

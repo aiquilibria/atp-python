@@ -27,7 +27,7 @@ from typing import Any, Protocol
 from urllib.parse import quote, unquote, urlsplit
 
 from atp.core.exceptions import ATPKeyError, ATPNotFoundError, ATPUnrecognizedExchangeError
-from atp.core.hashing import canonical_json
+from atp.core.hashing import canonical_json, parse_timestamp
 from atp.core.keys import Signer, VerifyingKey, b64url_decode, b64url_encode, validate_kid
 
 DID_WEB_PREFIX = "did:web:"
@@ -108,7 +108,7 @@ def _time(value: Any) -> datetime | None:
         return None
     if isinstance(value, datetime):
         return _utc(value)
-    return _utc(datetime.fromisoformat(str(value).replace("Z", "+00:00")))
+    return parse_timestamp(value)
 
 
 @dataclass(frozen=True)
