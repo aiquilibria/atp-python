@@ -30,7 +30,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from atp.construct.ports import ConditionFailedError, Item
+from atp.construct.ports import ConditionFailedError, Item, StoredObject
 
 # ---------------------------------------------------------------------------
 # Key-value store
@@ -130,6 +130,7 @@ class FileObjectStore:
         return path
 
     def put(self, key: str, data: bytes, *, retain_until: datetime) -> None:
+        """Create the file; there are no versions (``None``)."""
         path = self._path(key)
         path.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -142,12 +143,16 @@ class FileObjectStore:
         Path(str(path) + _RETENTION_SUFFIX).write_text(str(until.timestamp()))
         os.chmod(path, stat.S_IRUSR | stat.S_IRGRP)
 
-    def get(self, key: str) -> bytes | None:
+    def get(self, key: str, *, version: str | None = None) -> bytes | None:
         path = self._path(key)
         try:
             return path.read_bytes()
         except FileNotFoundError:
             return None
+
+    def read(self, key: str, *, version: str | None = None) -> StoredObject | None:
+        data = self.get(key)
+        return StoredObject(data) if data is not None else None
 
     def retain_until(self, key: str) -> datetime | None:
         """When the retention lock of ``key`` ends, or ``None`` if absent."""

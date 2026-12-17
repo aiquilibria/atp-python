@@ -10,11 +10,13 @@ Proofs                     the archive bucket, ``proofs/<system_id>/<task_id>``:
                            ``COMPLIANCE`` mode, as a hosted Construct's Proofs are;
                            encrypted with the archive's KMS key (SSE-KMS); removed
                            by the bucket's lifecycle after that date
-Records and nonces         the organization's table, under the keys ``archive#…``
+Records and nonces         the organization's table, under the keys ``archive#…``;
+                           a Proof's record names the S3 version written, and the
+                           Proof is read by it (a delete marker hides nothing)
 =========================  ==========================================================
 
-The function's role may get objects of that bucket and put them with a retention
-date, use that KMS key through S3, and get and put its own items of the table:
+The function's role may get objects of that bucket, by version too, and put them
+with a retention date, use that KMS key through S3, and get and put its own items of the table:
 nothing else. It cannot delete a Proof or a version of one, and no one can before
 the retention date. It holds no signing key and no Exchange API key
 (``PublicExchange``).

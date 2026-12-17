@@ -290,7 +290,7 @@ async def test_upload_by_the_sdk_client_stores_the_exact_bytes(archive, construc
     expires = datetime.fromisoformat(json.loads(proof)["storage"]["expires_at"])
     kept = (stored["ObjectLockRetainUntilDate"] - expires).total_seconds()
     assert 0 <= kept < 1  # in whole seconds, never before the Proof expires
-    # Its record: the expiry of the Proof and its digest, kept past the expiry.
+    # Its record: the Proof's expiry, digest, and version in S3, kept past the expiry.
     item = archive.item(f"proof:{construct.system_id}:{task_id}")
     record = json.loads(item["value"]["S"])
     expires_at = datetime.fromisoformat(json.loads(proof)["storage"]["expires_at"])
@@ -298,6 +298,7 @@ async def test_upload_by_the_sdk_client_stores_the_exact_bytes(archive, construc
         "key": f"proofs/{construct.system_id}/{task_id}",
         "expires_at": expires_at.timestamp(),
         "sha256": hashlib.sha256(proof).hexdigest(),
+        "version": stored["VersionId"],  # what a Challenge is answered from
     }
     assert int(item["expires_at"]["N"]) > expires_at.timestamp() + 89 * 86400
 
@@ -641,6 +642,103 @@ async def test_a_stored_proof_is_not_deleted_before_its_retention_date(archive, 
     s3.delete_object(Bucket=BUCKET, Key=key)
     assert s3.get_object(Bucket=BUCKET, Key=key, VersionId=version)["Body"].read() == proof
     _denied(s3.delete_object, Bucket=BUCKET, Key=key, VersionId=version)
+
+
+def administrator() -> Any:
+    """Another principal of the account, one that may delete: the archive's role
+    cannot."""
+    return boto3.client("s3", region_name=REGION)
+
+
+def _reads(archive: Archive) -> list[dict[str, Any]]:
+    """The parameters of every GetObject the archive makes from here on."""
+    reads: list[dict[str, Any]] = []
+    archive.stores["s3"].meta.events.register(
+        "before-parameter-build.s3.GetObject", lambda params, **kw: reads.append(dict(params))
+    )
+    return reads
+
+
+async def test_a_delete_marker_does_not_hide_a_proof_from_a_challenge(
+    archive, construct, challenger
+):
+    """An administrator's delete without a version id leaves the locked version and
+    lays a delete marker over it. The archive recorded the version it wrote and reads
+    by it: the Challenge is answered, and uploads are answered as before."""
+    task_id = new_task_id()
+    proof = proof_bytes(construct, task_id)
+    other = proof_bytes(construct, task_id, text="something else")
+    assert (await archive.put(construct, task_id, proof))[0] == 201
+    s3, key = archive.stores["s3"], f"proofs/{construct.system_id}/{task_id}"
+    version = archive.object(construct.system_id, task_id)["VersionId"]
+    record = json.loads(archive.item(f"proof:{construct.system_id}:{task_id}")["value"]["S"])
+    assert record["version"] == version
+
+    assert administrator().delete_object(Bucket=BUCKET, Key=key)["DeleteMarker"] is True
+    with pytest.raises(s3.exceptions.NoSuchKey):
+        s3.get_object(Bucket=BUCKET, Key=key)
+    reads = _reads(archive)
+
+    answer = await archive.service.handle(
+        HttpRequest(
+            "POST", "/archive", {}, challenge(challenger, construct.did, task_id, archive.clock)
+        )
+    )
+    assert answer.status == 200
+    assert answer.body == b'{"jsonrpc":"2.0","result":' + proof + b',"id":7}'
+    assert reads == [{"Bucket": BUCKET, "Key": key, "VersionId": version}]
+
+    # Uploads are answered from the record: the same bytes 200, other bytes 409, and
+    # no second version is written over the marker.
+    status, answer = await archive.put(construct, task_id, proof)
+    assert status == 200 and answer["created"] is False
+    status, answer = await archive.put(construct, task_id, other)
+    assert status == 409 and answer["error"]["code"] == "conflict"
+    listed = s3.list_object_versions(Bucket=BUCKET, Prefix=key)
+    assert [v["VersionId"] for v in listed["Versions"]] == [version]
+    assert len(listed["DeleteMarkers"]) == 1
+
+
+async def test_a_retried_upload_records_the_version_it_found(archive, construct, challenger):
+    """The object was written and the instance stopped before recording it: the retry
+    records the version whose bytes it compared, and a delete marker laid afterwards
+    hides nothing."""
+    task_id = new_task_id()
+    proof = proof_bytes(construct, task_id)
+    key = f"proofs/{construct.system_id}/{task_id}"
+    version = archive.service.objects.put(
+        key, proof, retain_until=datetime.now(UTC) + timedelta(days=1)
+    )
+    assert version
+    status, answer = await archive.put(construct, task_id, proof)
+    assert status == 200 and answer["created"] is False
+    record = json.loads(archive.item(f"proof:{construct.system_id}:{task_id}")["value"]["S"])
+    assert record["version"] == version
+    administrator().delete_object(Bucket=BUCKET, Key=key)
+    answer = await archive.challenge(challenger, construct.did, task_id)
+    assert answer["result"] == json.loads(proof)
+
+
+async def test_a_proof_recorded_without_a_version_is_read_by_key(archive, construct, challenger):
+    """A record written before versions were recorded: a plain GetObject, as before."""
+    task_id = new_task_id()
+    proof = proof_bytes(construct, task_id)
+    other = proof_bytes(construct, task_id, text="something else")
+    key = f"proofs/{construct.system_id}/{task_id}"
+    expires_at = archive.clock() + TTL
+    archive.service.objects.put(key, proof, retain_until=datetime.fromtimestamp(expires_at, tz=UTC))
+    archive.service.kv.put(
+        f"proof:{construct.system_id}:{task_id}",
+        {"key": key, "expires_at": expires_at, "sha256": hashlib.sha256(proof).hexdigest()},
+        expect=None,
+    )
+    reads = _reads(archive)
+    answer = await archive.challenge(challenger, construct.did, task_id)
+    assert answer["result"] == json.loads(proof)
+    assert reads == [{"Bucket": BUCKET, "Key": key}]
+    status, answer = await archive.put(construct, task_id, proof)
+    assert status == 200 and answer["created"] is False
+    assert (await archive.put(construct, task_id, other))[0] == 409
 
 
 async def test_a_stored_proof_is_not_overwritten_before_its_retention_date(

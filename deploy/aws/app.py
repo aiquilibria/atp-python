@@ -197,7 +197,14 @@ class ConstructStack(Stack):
         )
         function.add_to_role_policy(
             iam.PolicyStatement(
-                actions=["s3:GetObject", "s3:PutObject", "s3:PutObjectRetention"],
+                # s3:GetObjectVersion: a Proof is read by the version recorded when it
+                # was written, which a delete marker does not hide.
+                actions=[
+                    "s3:GetObject",
+                    "s3:GetObjectVersion",
+                    "s3:PutObject",
+                    "s3:PutObjectRetention",
+                ],
                 resources=[proofs.arn_for_objects("proofs/*")],
             )
         )

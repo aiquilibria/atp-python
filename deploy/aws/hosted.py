@@ -29,20 +29,23 @@ asset or bootstrap stack is referenced (the runtime image comes from ``ImageUri`
 - The S3 bucket of Proofs, Object Lock in ``COMPLIANCE`` mode, shared by the
   Constructs, each confined to ``proofs/<construct-id>/*``. No role is granted
   ``s3:ListBucket``: whether a Proof exists and when it expires is recorded in the
-  table, S3 holds the content (``atp.construct.stores.ObjectProofStore``). Object
-  Lock's default retention and the lifecycle expiry are ``ProofRetentionDays``
-  (default 31), chosen by the Exchange for the whole platform and never changed on a
-  provisioned organization.
+  table, with the version S3 wrote, and S3 holds the content, read by that version
+  (``atp.construct.stores.ObjectProofStore``). Object Lock's default retention and
+  the lifecycle expiry are ``ProofRetentionDays`` (default 31), chosen by the
+  Exchange for the whole platform and never changed on a provisioned organization.
+  The bucket, its policy, and its lifecycle are those of ``_proof_bucket``.
 
 - The Proof archive of local Constructs (``atp.construct.archive_service``), always:
-  a bucket encrypted with the archive's own KMS key and protected as the bucket of
-  hosted Constructs' Proofs is (Object Lock in ``COMPLIANCE`` mode, versioned, written
-  once, lifecycle ``ProofRetentionDays``), and one function, ``atp-archive``,
+  a bucket encrypted with the archive's own KMS key and otherwise the bucket of
+  hosted Constructs' Proofs (``_proof_bucket``: Object Lock in ``COMPLIANCE`` mode,
+  versioned, written once, lifecycle ``ProofRetentionDays``), and one function,
+  ``atp-archive``,
   at the base path ``archive`` of the strict domain only, throttled by API Gateway.
   It stores the Proofs that local Constructs and their agents upload before they
   commit, and answers ``atp.challenge`` for them. Its role (the one role of this
-  template, hence ``CAPABILITY_IAM``) may get objects of that bucket and put them with
-  a retention date, use that key through S3, and get and put items ``archive#…`` of
+  template, hence ``CAPABILITY_IAM``) may get objects of that bucket, by version
+  too, and put them with a retention date, use that key through S3, and get and put
+  items ``archive#…`` of
   the table; it deletes nothing, and it holds no signing key and no Exchange API key.
 
 ``UserStack`` (``atp-user.template.json``), one per member who hosts Constructs:
@@ -278,6 +281,145 @@ def _image_parameter(stack: Stack, image_uri: str | None) -> CfnParameter:
         description="The runtime image, pinned by digest (default: this release's image)",
         **default,
     )
+
+
+# What a role that stores Proofs may do with its objects of a Proof bucket
+# (atp.construct.aws.S3ObjectStore), and nothing else there: s3:GetObjectVersion
+# reads the version recorded when a Proof was written, which a delete marker laid
+# over it does not hide (s3:GetObject reads a Proof recorded without a version);
+# s3:PutObjectRetention is what S3 asks of a put that carries a retention date, and
+# in COMPLIANCE mode, the only one the bucket policy admits, it never shortens one.
+# No s3:ListBucket or s3:ListBucketVersions, and no delete of any kind.
+PROOF_OBJECT_ACTIONS = [
+    "s3:GetObject",
+    "s3:GetObjectVersion",
+    "s3:PutObject",
+    "s3:PutObjectRetention",
+]
+
+
+def _proof_bucket(
+    stack: Stack,
+    logical_id: str,
+    policy_logical_id: str,
+    *,
+    retention: CfnParameter,
+    encryption: s3.CfnBucket.ServerSideEncryptionRuleProperty,
+) -> s3.CfnBucket:
+    """
+    A bucket of Proofs and its bucket policy: the one definition of how Proofs are
+    protected at rest, for the hosted Constructs' Proofs (``Proofs``) and for the
+    archived Proofs of local Constructs (``Archive``). The two differ in
+    ``encryption`` alone.
+
+    - Object Lock, which is chosen when a bucket is created and needs versioning.
+      Each Proof is written once with a ``COMPLIANCE`` retention date, its
+      ``expires_at``; the default retention (``retention`` days) covers an object
+      written without one. Until that date no principal, the account's root
+      included, deletes or overwrites the stored version. A delete without a
+      version id only lays a delete marker over it; Proofs are read by the version
+      recorded when they were written (``PROOF_OBJECT_ACTIONS``), so the marker
+      hides nothing.
+    - The bucket policy: TLS only; every ``PutObject`` carries ``If-None-Match``
+      (``S3ObjectStore.put``), so a stored Proof is not overwritten by a newer
+      version, whoever writes; and no retention date in ``GOVERNANCE`` mode, which
+      can be bypassed and shortened.
+    - The lifecycle, on ``retention`` days as well: a Proof's retention date is never
+      later than that after it is written (the Constructs register a
+      ``proof_ttl_seconds`` within it; the archive refuses an ``expires_at`` beyond
+      it), so its lock has ended when the lifecycle makes its version noncurrent
+      (behind a delete marker) and, a day later, removes that version. The lifecycle
+      never removes a version still under its lock, and a Challenge for a removed
+      Proof is answered -32002 from the table's record (§12.2).
+    """
+    bucket = s3.CfnBucket
+    proofs = bucket(
+        stack,
+        logical_id,
+        object_lock_enabled=True,
+        versioning_configuration=bucket.VersioningConfigurationProperty(status="Enabled"),
+        object_lock_configuration=bucket.ObjectLockConfigurationProperty(
+            object_lock_enabled="Enabled",
+            rule=bucket.ObjectLockRuleProperty(
+                default_retention=bucket.DefaultRetentionProperty(
+                    mode="COMPLIANCE", days=retention.value_as_number
+                )
+            ),
+        ),
+        bucket_encryption=bucket.BucketEncryptionProperty(
+            server_side_encryption_configuration=[encryption]
+        ),
+        public_access_block_configuration=bucket.PublicAccessBlockConfigurationProperty(
+            block_public_acls=True,
+            block_public_policy=True,
+            ignore_public_acls=True,
+            restrict_public_buckets=True,
+        ),
+        ownership_controls=bucket.OwnershipControlsProperty(
+            rules=[bucket.OwnershipControlsRuleProperty(object_ownership="BucketOwnerEnforced")]
+        ),
+        lifecycle_configuration=bucket.LifecycleConfigurationProperty(
+            rules=[
+                bucket.RuleProperty(
+                    id="ExpireProofs",
+                    status="Enabled",
+                    prefix="proofs/",
+                    expiration_in_days=retention.value_as_number,
+                    noncurrent_version_expiration=bucket.NoncurrentVersionExpirationProperty(
+                        noncurrent_days=1
+                    ),
+                    abort_incomplete_multipart_upload=bucket.AbortIncompleteMultipartUploadProperty(
+                        days_after_initiation=1
+                    ),
+                ),
+                # A delete marker with no version left behind it is removed then,
+                # not ProofRetentionDays later as the rule above would.
+                bucket.RuleProperty(
+                    id="RemoveDeleteMarkers",
+                    status="Enabled",
+                    prefix="proofs/",
+                    expired_object_delete_marker=True,
+                ),
+            ]
+        ),
+    )
+    proofs.apply_removal_policy(RemovalPolicy.RETAIN)
+    objects = Fn.join("", [proofs.attr_arn, "/*"])
+    s3.CfnBucketPolicy(
+        stack,
+        policy_logical_id,
+        bucket=proofs.ref,
+        policy_document={
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Sid": "TlsOnly",
+                    "Effect": "Deny",
+                    "Principal": {"AWS": "*"},
+                    "Action": "s3:*",
+                    "Resource": [proofs.attr_arn, objects],
+                    "Condition": {"Bool": {"aws:SecureTransport": "false"}},
+                },
+                {
+                    "Sid": "WriteOnce",
+                    "Effect": "Deny",
+                    "Principal": {"AWS": "*"},
+                    "Action": "s3:PutObject",
+                    "Resource": objects,
+                    "Condition": {"Null": {"s3:if-none-match": "true"}},
+                },
+                {
+                    "Sid": "ComplianceOnly",
+                    "Effect": "Deny",
+                    "Principal": {"AWS": "*"},
+                    "Action": ["s3:PutObject", "s3:PutObjectRetention"],
+                    "Resource": objects,
+                    "Condition": {"StringEquals": {"s3:object-lock-mode": "GOVERNANCE"}},
+                },
+            ],
+        },
+    )
+    return proofs
 
 
 def owner_role_path(owner: str) -> str:
@@ -585,76 +727,18 @@ class OrganizationStack(Stack):
         )
         _logical_id(table, "State")
 
-        bucket = s3.CfnBucket
-        proofs = bucket(
+        # The bucket of hosted Constructs' Proofs, encrypted by S3 (SSE-S3): each
+        # Construct's role reads and writes only proofs/<construct-id>/*.
+        proofs = _proof_bucket(
             self,
             "Proofs",
-            object_lock_enabled=True,
-            versioning_configuration=bucket.VersioningConfigurationProperty(status="Enabled"),
-            object_lock_configuration=bucket.ObjectLockConfigurationProperty(
-                object_lock_enabled="Enabled",
-                # Each Proof is written with a retention date (its expires_at, the
-                # Construct's ProofTtlSeconds out); this default covers an object
-                # written without one.
-                rule=bucket.ObjectLockRuleProperty(
-                    default_retention=bucket.DefaultRetentionProperty(
-                        mode="COMPLIANCE", days=retention.value_as_number
-                    )
-                ),
-            ),
-            bucket_encryption=bucket.BucketEncryptionProperty(
-                server_side_encryption_configuration=[
-                    bucket.ServerSideEncryptionRuleProperty(
-                        server_side_encryption_by_default=bucket.ServerSideEncryptionByDefaultProperty(
-                            sse_algorithm="AES256"
-                        )
-                    )
-                ]
-            ),
-            public_access_block_configuration=bucket.PublicAccessBlockConfigurationProperty(
-                block_public_acls=True,
-                block_public_policy=True,
-                ignore_public_acls=True,
-                restrict_public_buckets=True,
-            ),
-            ownership_controls=bucket.OwnershipControlsProperty(
-                rules=[bucket.OwnershipControlsRuleProperty(object_ownership="BucketOwnerEnforced")]
-            ),
-            lifecycle_configuration=bucket.LifecycleConfigurationProperty(
-                rules=[
-                    # A Proof is retained until its expires_at (Object Lock); the
-                    # lifecycle then removes it, and a Challenge is answered -32002
-                    # from the table's record (§12.2).
-                    bucket.RuleProperty(
-                        id="ExpireProofs",
-                        status="Enabled",
-                        prefix="proofs/",
-                        expiration_in_days=retention.value_as_number,
-                        noncurrent_version_expiration=bucket.NoncurrentVersionExpirationProperty(
-                            noncurrent_days=1
-                        ),
-                    )
-                ]
-            ),
-        )
-        proofs.apply_removal_policy(RemovalPolicy.RETAIN)
-        s3.CfnBucketPolicy(
-            self,
             "ProofsPolicy",
-            bucket=proofs.ref,
-            policy_document={
-                "Version": "2012-10-17",
-                "Statement": [
-                    {
-                        "Sid": "TlsOnly",
-                        "Effect": "Deny",
-                        "Principal": {"AWS": "*"},
-                        "Action": "s3:*",
-                        "Resource": [proofs.attr_arn, Fn.join("", [proofs.attr_arn, "/*"])],
-                        "Condition": {"Bool": {"aws:SecureTransport": "false"}},
-                    }
-                ],
-            },
+            retention=retention,
+            encryption=s3.CfnBucket.ServerSideEncryptionRuleProperty(
+                server_side_encryption_by_default=s3.CfnBucket.ServerSideEncryptionByDefaultProperty(
+                    sse_algorithm="AES256"
+                )
+            ),
         )
 
         archive = self._archive(
@@ -798,117 +882,19 @@ class OrganizationStack(Stack):
             target_key_id=key.ref,
         )
 
-        bucket = s3.CfnBucket
-        proofs = bucket(
+        # The same bucket as Proofs but for its encryption: the archive's own key,
+        # which no other principal of the account may use.
+        proofs = _proof_bucket(
             self,
             "Archive",
-            # Protected as the hosted Constructs' Proofs are (Proofs, above): Object
-            # Lock, which is chosen when a bucket is created and needs versioning.
-            # Each Proof is written once (the bucket policy refuses any other write)
-            # with a COMPLIANCE retention date, its expires_at; the default covers an
-            # object written without one. Until that date no principal, the
-            # account's root included, deletes or overwrites the stored version.
-            object_lock_enabled=True,
-            versioning_configuration=bucket.VersioningConfigurationProperty(status="Enabled"),
-            object_lock_configuration=bucket.ObjectLockConfigurationProperty(
-                object_lock_enabled="Enabled",
-                rule=bucket.ObjectLockRuleProperty(
-                    default_retention=bucket.DefaultRetentionProperty(
-                        mode="COMPLIANCE", days=retention.value_as_number
-                    )
-                ),
-            ),
-            bucket_encryption=bucket.BucketEncryptionProperty(
-                server_side_encryption_configuration=[
-                    bucket.ServerSideEncryptionRuleProperty(
-                        server_side_encryption_by_default=bucket.ServerSideEncryptionByDefaultProperty(
-                            sse_algorithm="aws:kms", kms_master_key_id=key.attr_arn
-                        ),
-                        bucket_key_enabled=True,
-                    )
-                ]
-            ),
-            public_access_block_configuration=bucket.PublicAccessBlockConfigurationProperty(
-                block_public_acls=True,
-                block_public_policy=True,
-                ignore_public_acls=True,
-                restrict_public_buckets=True,
-            ),
-            ownership_controls=bucket.OwnershipControlsProperty(
-                rules=[bucket.OwnershipControlsRuleProperty(object_ownership="BucketOwnerEnforced")]
-            ),
-            lifecycle_configuration=bucket.LifecycleConfigurationProperty(
-                rules=[
-                    # The deployment's retention, as for hosted Constructs: the
-                    # archive refuses a Proof whose expires_at lies beyond it, and
-                    # answers -32002 from its record once a Proof has expired. A
-                    # Proof's retention date is never later than ProofRetentionDays
-                    # after it is written, so its lock has ended when the lifecycle
-                    # makes its version noncurrent (behind a delete marker) and, a
-                    # day later, removes that version; the lifecycle never removes
-                    # a version still under its lock.
-                    bucket.RuleProperty(
-                        id="ExpireProofs",
-                        status="Enabled",
-                        prefix="proofs/",
-                        expiration_in_days=retention.value_as_number,
-                        noncurrent_version_expiration=bucket.NoncurrentVersionExpirationProperty(
-                            noncurrent_days=1
-                        ),
-                        abort_incomplete_multipart_upload=bucket.AbortIncompleteMultipartUploadProperty(
-                            days_after_initiation=1
-                        ),
-                    ),
-                    # A delete marker with no version left behind it is removed
-                    # then, not ProofRetentionDays later as the rule above would.
-                    bucket.RuleProperty(
-                        id="RemoveDeleteMarkers",
-                        status="Enabled",
-                        prefix="proofs/",
-                        expired_object_delete_marker=True,
-                    ),
-                ]
-            ),
-        )
-        proofs.apply_removal_policy(RemovalPolicy.RETAIN)
-        objects = Fn.join("", [proofs.attr_arn, "/*"])
-        s3.CfnBucketPolicy(
-            self,
             "ArchivePolicy",
-            bucket=proofs.ref,
-            policy_document={
-                "Version": "2012-10-17",
-                "Statement": [
-                    {
-                        "Sid": "TlsOnly",
-                        "Effect": "Deny",
-                        "Principal": {"AWS": "*"},
-                        "Action": "s3:*",
-                        "Resource": [proofs.attr_arn, objects],
-                        "Condition": {"Bool": {"aws:SecureTransport": "false"}},
-                    },
-                    {
-                        # A stored Proof is never overwritten: every write carries
-                        # If-None-Match (S3ObjectStore.put), whoever makes it.
-                        "Sid": "WriteOnce",
-                        "Effect": "Deny",
-                        "Principal": {"AWS": "*"},
-                        "Action": "s3:PutObject",
-                        "Resource": objects,
-                        "Condition": {"Null": {"s3:if-none-match": "true"}},
-                    },
-                    {
-                        # A retention date is never written in GOVERNANCE mode,
-                        # which can be bypassed and shortened: COMPLIANCE only.
-                        "Sid": "ComplianceOnly",
-                        "Effect": "Deny",
-                        "Principal": {"AWS": "*"},
-                        "Action": ["s3:PutObject", "s3:PutObjectRetention"],
-                        "Resource": objects,
-                        "Condition": {"StringEquals": {"s3:object-lock-mode": "GOVERNANCE"}},
-                    },
-                ],
-            },
+            retention=retention,
+            encryption=s3.CfnBucket.ServerSideEncryptionRuleProperty(
+                server_side_encryption_by_default=s3.CfnBucket.ServerSideEncryptionByDefaultProperty(
+                    sse_algorithm="aws:kms", kms_master_key_id=key.attr_arn
+                ),
+                bucket_key_enabled=True,
+            ),
         )
 
         log_group = logs.CfnLogGroup(
@@ -918,13 +904,11 @@ class OrganizationStack(Stack):
             retention_in_days=90,
         )
 
-        # Least privilege: its objects, its key through S3, and its own items of the
-        # shared table (the record of each Proof, and nonces). s3:PutObjectRetention
-        # is what S3 asks of a put that carries a retention date; in COMPLIANCE mode,
-        # the only one the bucket policy admits, it never shortens one. No s3:ListBucket
-        # (the table says whether a Proof exists), no s3:DeleteObject or
-        # s3:DeleteObjectVersion, no s3:BypassGovernanceRetention, no change to the
-        # bucket's configuration, no signing key, no parameter.
+        # Least privilege: its objects (PROOF_OBJECT_ACTIONS), its key through S3, and
+        # its own items of the shared table (the record of each Proof, and nonces).
+        # No s3:ListBucket (the table says whether a Proof exists), no
+        # s3:DeleteObject or s3:DeleteObjectVersion, no s3:BypassGovernanceRetention,
+        # no change to the bucket's configuration, no signing key, no parameter.
         policy = iam.Policy(self, "ArchiveRolePolicy", roles=[role])
         _logical_id(policy, "ArchiveRolePolicy")
         policy.add_statements(
@@ -938,7 +922,7 @@ class OrganizationStack(Stack):
                 },
             ),
             iam.PolicyStatement(
-                actions=["s3:GetObject", "s3:PutObject", "s3:PutObjectRetention"],
+                actions=PROOF_OBJECT_ACTIONS,
                 resources=[Fn.join("", [proofs.attr_arn, "/proofs/*"])],
             ),
             iam.PolicyStatement(
@@ -1285,7 +1269,8 @@ class ConstructStack(Stack):
 
         # Least privilege: exactly the calls of atp.construct.aws, on this Construct's
         # resources, its member's key and API key, and its keys of the shared table and
-        # bucket. No s3:ListBucket: whether a Proof exists is read from the table. No
+        # bucket (PROOF_OBJECT_ACTIONS on its Proofs, and no delete). No s3:ListBucket:
+        # whether a Proof exists, and which version it is, is read from the table. No
         # KMS permission for Parameter Store: the AWS managed key aws/ssm decrypts for
         # any principal of the account calling through SSM, so ssm:GetParameter on a
         # parameter is what confines reading it (and no ssm:GetParametersByPath, which
@@ -1303,7 +1288,7 @@ class ConstructStack(Stack):
                 },
             ),
             iam.PolicyStatement(
-                actions=["s3:GetObject", "s3:PutObject", "s3:PutObjectRetention"],
+                actions=PROOF_OBJECT_ACTIONS,
                 resources=[
                     Fn.sub("arn:${AWS::Partition}:s3:::${ProofBucketName}/proofs/${ConstructId}/*")
                 ],

@@ -46,7 +46,13 @@ from botocore.exceptions import ClientError
 from cryptography.hazmat.primitives.serialization import load_der_public_key
 
 from atp.construct.app import ConstructApp
-from atp.construct.ports import ConditionFailedError, HttpRequest, HttpResponse, Item
+from atp.construct.ports import (
+    ConditionFailedError,
+    HttpRequest,
+    HttpResponse,
+    Item,
+    StoredObject,
+)
 from atp.construct.runtime import EVENT, Construct, Settings, routes_from_config
 from atp.construct.stores import PROOF_PREFIX
 from atp.core.client import ATPClient
@@ -143,17 +149,34 @@ class DynamoKeyValueStore:
 # ---------------------------------------------------------------------------
 
 
+def _version_id(response: Mapping[str, Any]) -> str | None:
+    """The version id in an S3 response; ``None`` where the bucket has no versions
+    (S3 then sends none, or ``null``)."""
+    version = response.get("VersionId")
+    return str(version) if version and version != "null" else None
+
+
 class S3ObjectStore:
     """
     An ``ObjectStore`` in an S3 bucket created with Object Lock. Each object is
     written once (``If-None-Match: *``) with a retention date; in ``COMPLIANCE``
     mode no user, including the account root, can delete or overwrite it before.
 
-    The store needs ``s3:GetObject``, ``s3:PutObject``, and
+    The store needs ``s3:GetObject``, ``s3:GetObjectVersion``, ``s3:PutObject``, and
     ``s3:PutObjectRetention`` on its keys only. Without ``s3:ListBucket`` S3
     answers a missing key with ``AccessDenied``, which ``get`` raises rather than
     reading as absent: the runtime asks only for Proofs its index holds
     (``ObjectProofStore``). ``NoSuchKey`` (granted ``ListBucket``) reads as absent.
+
+    The bucket is versioned (Object Lock requires it), and the lock is on the
+    version written. A delete without a version id, which an administrator of the
+    account can make, removes nothing but lays a delete marker over that version, and
+    a read by key alone then finds no object. ``put`` therefore returns the
+    ``VersionId`` S3 assigned, for the caller's record of the object, and a read
+    with ``version`` asks for that version (``s3:GetObjectVersion``), which a delete
+    marker does not hide. The store never lists versions. A read by version that S3
+    refuses (a role without ``s3:GetObjectVersion``, from a template older than the
+    image) is tried again by key alone.
 
     ``mode=None`` is a bucket without Object Lock: objects are still written once,
     with no retention date. ``kms_key_id`` encrypts each object with that KMS key
@@ -175,7 +198,9 @@ class S3ObjectStore:
         self.prefix = prefix
         self.kms_key_id = kms_key_id
 
-    def put(self, key: str, data: bytes, *, retain_until: datetime) -> None:
+    def put(self, key: str, data: bytes, *, retain_until: datetime) -> str | None:
+        """Write ``key`` once; returns the version id S3 gave it (``None`` in a
+        bucket without versioning)."""
         until = retain_until if retain_until.tzinfo else retain_until.replace(tzinfo=UTC)
         if until.microsecond:
             # The date is sent in whole seconds: the next one, never an earlier date.
@@ -188,7 +213,7 @@ class S3ObjectStore:
                 ServerSideEncryption="aws:kms", SSEKMSKeyId=self.kms_key_id, BucketKeyEnabled=True
             )
         try:
-            self.client.put_object(
+            response = self.client.put_object(
                 Bucket=self.bucket,
                 Key=self.prefix + key,
                 Body=data,
@@ -201,16 +226,38 @@ class S3ObjectStore:
             if _code(e) in ("PreconditionFailed", "ConditionalRequestConflict", "412"):
                 raise ConditionFailedError(f"object {key} exists") from e
             raise
+        return _version_id(response)
 
-    def get(self, key: str) -> bytes | None:
+    def read(self, key: str, *, version: str | None = None) -> StoredObject | None:
+        """
+        The bytes of ``key`` and their version id: of ``version`` when given (a
+        delete marker over it does not hide it), else of the current version.
+        """
+        where = {"Bucket": self.bucket, "Key": self.prefix + key}
         try:
-            response = self.client.get_object(Bucket=self.bucket, Key=self.prefix + key)
+            if version is None:
+                response = self.client.get_object(**where)
+            else:
+                try:
+                    response = self.client.get_object(**where, VersionId=version)
+                except ClientError as e:
+                    if _code(e) not in ("AccessDenied", "403"):
+                        raise
+                    logger.warning(
+                        f"Reading version {version} of {key} was refused "
+                        "(s3:GetObjectVersion?); reading the current version"
+                    )
+                    response = self.client.get_object(**where)
         except ClientError as e:
-            if _code(e) in ("NoSuchKey", "404"):
+            if _code(e) in ("NoSuchKey", "NoSuchVersion", "404"):
                 return None
             raise
         data: bytes = response["Body"].read()
-        return data
+        return StoredObject(data, _version_id(response))
+
+    def get(self, key: str, *, version: str | None = None) -> bytes | None:
+        stored = self.read(key, version=version)
+        return stored.data if stored is not None else None
 
 
 # ---------------------------------------------------------------------------

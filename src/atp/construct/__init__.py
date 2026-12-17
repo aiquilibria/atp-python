@@ -39,6 +39,7 @@ from atp.construct.ports import (
     Scheduler,
     SecretStore,
     Signer,
+    StoredObject,
 )
 from atp.construct.runtime import (
     AgentTarget,
@@ -107,6 +108,7 @@ __all__ = [
     "Settings",
     "Signer",
     "StdioServer",
+    "StoredObject",
     "TokenAccess",
     "TokenInvalidError",
     "TokenStore",

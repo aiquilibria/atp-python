@@ -70,16 +70,34 @@ class KeyValueStore(Protocol):
     ) -> int: ...
 
 
+@dataclass(frozen=True)
+class StoredObject:
+    """An object's bytes and the version they were read from (``None`` in a store
+    without versions)."""
+
+    data: bytes
+    version: str | None = None
+
+
 class ObjectStore(Protocol):
     """
     Create-only objects under a retention lock: ``put`` raises ``ConditionFailedError``
     if ``key`` exists, and the object cannot be deleted or overwritten before
     ``retain_until``. ``get`` returns ``None`` for an absent key.
+
+    A store may keep versions (S3 under Object Lock does): what the lock keeps is
+    then the version written, and a later delete can hide it from a read by key
+    alone without removing it. ``put`` returns the version it wrote (``None`` in a
+    store without versions), ``read`` returns the bytes with their version, and both
+    reads take ``version`` to read that version, hidden or not. Whoever records an
+    object records its version and reads by it.
     """
 
-    def put(self, key: str, data: bytes, *, retain_until: datetime) -> None: ...
+    def put(self, key: str, data: bytes, *, retain_until: datetime) -> str | None: ...
 
-    def get(self, key: str) -> bytes | None: ...
+    def get(self, key: str, *, version: str | None = None) -> bytes | None: ...
+
+    def read(self, key: str, *, version: str | None = None) -> StoredObject | None: ...
 
 
 class SecretStore(Protocol):
@@ -179,4 +197,5 @@ __all__ = [
     "Scheduler",
     "SecretStore",
     "Signer",
+    "StoredObject",
 ]

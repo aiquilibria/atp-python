@@ -345,26 +345,138 @@ def test_lenient_access_on_and_off_changes_no_other_resource(templates: dict[str
     assert conditional == {"RegistrarInvokes": "HasRegistrar", "LenientMapping": "HasLenient"}
 
 
-def test_shared_bucket_has_object_lock_and_grants_nothing(org: dict[str, Any]) -> None:
-    bucket = _of(org, "AWS::S3::Bucket")["Proofs"]
-    assert bucket["ObjectLockEnabled"] is True
-    assert bucket["VersioningConfiguration"] == {"Status": "Enabled"}
-    lock = bucket["ObjectLockConfiguration"]
-    assert lock["ObjectLockEnabled"] == "Enabled"
+PROOF_BUCKETS = {"Proofs": "ProofsPolicy", "Archive": "ArchivePolicy"}
+# What keeps a stored Proof: everything of a Proof bucket but how it is encrypted.
+PROOF_BUCKET_PROTECTION = {
+    "ObjectLockEnabled": True,
+    "VersioningConfiguration": {"Status": "Enabled"},
     # ProofRetentionDays in COMPLIANCE mode, for the default retention and the lifecycle.
-    assert lock["Rule"]["DefaultRetention"] == {
-        "Mode": "COMPLIANCE",
-        "Days": {"Ref": "ProofRetentionDays"},
+    "ObjectLockConfiguration": {
+        "ObjectLockEnabled": "Enabled",
+        "Rule": {"DefaultRetention": {"Mode": "COMPLIANCE", "Days": {"Ref": "ProofRetentionDays"}}},
+    },
+    "PublicAccessBlockConfiguration": {
+        "BlockPublicAcls": True,
+        "BlockPublicPolicy": True,
+        "IgnorePublicAcls": True,
+        "RestrictPublicBuckets": True,
+    },
+    "OwnershipControls": {"Rules": [{"ObjectOwnership": "BucketOwnerEnforced"}]},
+    # The current version after ProofRetentionDays (no earlier than any retention
+    # date written), its noncurrent version a day later, and what is left of both:
+    # delete markers and unfinished uploads.
+    "LifecycleConfiguration": {
+        "Rules": [
+            {
+                "Id": "ExpireProofs",
+                "Status": "Enabled",
+                "Prefix": "proofs/",
+                "ExpirationInDays": {"Ref": "ProofRetentionDays"},
+                "NoncurrentVersionExpiration": {"NoncurrentDays": 1},
+                "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 1},
+            },
+            {
+                "Id": "RemoveDeleteMarkers",
+                "Status": "Enabled",
+                "Prefix": "proofs/",
+                "ExpiredObjectDeleteMarker": True,
+            },
+        ]
+    },
+}
+# What a role that stores Proofs may do with its objects: read them, by the recorded
+# version too (a delete marker hides nothing), and write them with a retention date.
+PROOF_OBJECT_ACTIONS = {
+    "s3:GetObject",
+    "s3:GetObjectVersion",
+    "s3:PutObject",
+    "s3:PutObjectRetention",  # asked of a put with a retention date
+}
+
+
+def _protection(org: dict[str, Any], name: str) -> dict[str, Any]:
+    bucket = dict(_of(org, "AWS::S3::Bucket")[name])
+    bucket.pop("BucketEncryption")
+    return bucket
+
+
+@pytest.mark.parametrize("name", PROOF_BUCKETS)
+def test_proof_buckets_have_object_lock(org: dict[str, Any], name: str) -> None:
+    assert _protection(org, name) == PROOF_BUCKET_PROTECTION
+    assert org["Resources"][name]["DeletionPolicy"] == "Retain"
+    assert org["Resources"][name]["UpdateReplacePolicy"] == "Retain"
+
+
+@pytest.mark.parametrize("name", PROOF_BUCKETS)
+def test_proof_bucket_policies_grant_nothing_and_refuse_weaker_writes(
+    org: dict[str, Any], name: str
+) -> None:
+    policy = _of(org, "AWS::S3::BucketPolicy")[PROOF_BUCKETS[name]]
+    assert policy["Bucket"] == {"Ref": name}
+    arn = {"Fn::GetAtt": [name, "Arn"]}
+    objects = {"Fn::Join": ["", [arn, "/*"]]}
+    everyone = {"AWS": "*"}
+    assert policy["PolicyDocument"]["Statement"] == [
+        {
+            "Sid": "TlsOnly",
+            "Effect": "Deny",
+            "Principal": everyone,
+            "Action": "s3:*",
+            "Resource": [arn, objects],
+            "Condition": {"Bool": {"aws:SecureTransport": "false"}},
+        },
+        {  # a stored Proof is not overwritten by a newer version
+            "Sid": "WriteOnce",
+            "Effect": "Deny",
+            "Principal": everyone,
+            "Action": "s3:PutObject",
+            "Resource": objects,
+            "Condition": {"Null": {"s3:if-none-match": "true"}},
+        },
+        {  # no retention date in the mode that can be bypassed or shortened
+            "Sid": "ComplianceOnly",
+            "Effect": "Deny",
+            "Principal": everyone,
+            "Action": ["s3:PutObject", "s3:PutObjectRetention"],
+            "Resource": objects,
+            "Condition": {"StringEquals": {"s3:object-lock-mode": "GOVERNANCE"}},
+        },
+    ]
+
+
+def test_the_two_proof_buckets_differ_in_encryption_alone(org: dict[str, Any]) -> None:
+    """Hosted Constructs' Proofs and archived Proofs are protected by one definition
+    (hosted._proof_bucket): the same bucket and the same bucket policy."""
+    buckets = _of(org, "AWS::S3::Bucket")
+    assert set(buckets) == set(PROOF_BUCKETS)
+    assert set(buckets["Proofs"]) == set(buckets["Archive"])
+    assert _protection(org, "Proofs") == _protection(org, "Archive")
+    for name in ("DeletionPolicy", "UpdateReplacePolicy"):
+        assert org["Resources"]["Proofs"][name] == org["Resources"]["Archive"][name]
+    policies = _of(org, "AWS::S3::BucketPolicy")
+    assert set(policies) == set(PROOF_BUCKETS.values())
+    as_archive = json.loads(json.dumps(policies["ProofsPolicy"]).replace('"Proofs"', '"Archive"'))
+    assert as_archive == policies["ArchivePolicy"]
+    # The one difference: S3's key for the shared bucket, the archive's own for its.
+    (shared,) = buckets["Proofs"]["BucketEncryption"]["ServerSideEncryptionConfiguration"]
+    assert shared == {"ServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}
+    (own,) = buckets["Archive"]["BucketEncryption"]["ServerSideEncryptionConfiguration"]
+    assert own == {
+        "ServerSideEncryptionByDefault": {
+            "SSEAlgorithm": "aws:kms",
+            "KMSMasterKeyID": {"Fn::GetAtt": ["ArchiveKey", "Arn"]},
+        },
+        "BucketKeyEnabled": True,
     }
-    assert all(bucket["PublicAccessBlockConfiguration"].values())
-    (rule,) = bucket["LifecycleConfiguration"]["Rules"]
-    assert rule["Prefix"] == "proofs/"
-    assert rule["ExpirationInDays"] == {"Ref": "ProofRetentionDays"}
-    assert org["Resources"]["Proofs"]["DeletionPolicy"] == "Retain"
-    # The bucket policy only refuses plain HTTP.
-    policy = _of(org, "AWS::S3::BucketPolicy")["ProofsPolicy"]
-    assert policy["Bucket"] == {"Ref": "Proofs"}
-    assert [s["Effect"] for s in policy["PolicyDocument"]["Statement"]] == ["Deny"]
+
+
+def test_the_roles_that_store_proofs_have_the_same_object_actions(
+    org: dict[str, Any], construct: dict[str, Any]
+) -> None:
+    for template, role in ((org, "ArchiveRole"), (construct, "RuntimeRole")):
+        (objects,) = [s for s in _policy(template, role) if "s3:" in json.dumps(s["Action"])]
+        assert set(_actions(objects)) == PROOF_OBJECT_ACTIONS, role
+        assert len(_actions(objects)) == len(PROOF_OBJECT_ACTIONS), role
 
 
 def test_shared_table(org: dict[str, Any]) -> None:
@@ -454,79 +566,6 @@ def test_archive_is_always_part_of_the_organization(org: dict[str, Any]) -> None
     }
 
 
-def test_archive_bucket(org: dict[str, Any]) -> None:
-    bucket = _of(org, "AWS::S3::Bucket")["Archive"]
-    # Protected exactly as the bucket of hosted Constructs' Proofs: Object Lock,
-    # versioned, a COMPLIANCE default retention of ProofRetentionDays.
-    shared = _of(org, "AWS::S3::Bucket")["Proofs"]
-    for name in ("ObjectLockEnabled", "VersioningConfiguration", "ObjectLockConfiguration"):
-        assert bucket[name] == shared[name], name
-    assert bucket["ObjectLockEnabled"] is True
-    assert bucket["VersioningConfiguration"] == {"Status": "Enabled"}
-    assert bucket["ObjectLockConfiguration"] == {
-        "ObjectLockEnabled": "Enabled",
-        "Rule": {"DefaultRetention": {"Mode": "COMPLIANCE", "Days": {"Ref": "ProofRetentionDays"}}},
-    }
-    assert all(bucket["PublicAccessBlockConfiguration"].values())
-    assert len(bucket["PublicAccessBlockConfiguration"]) == 4
-    assert bucket["OwnershipControls"] == {"Rules": [{"ObjectOwnership": "BucketOwnerEnforced"}]}
-    # SSE-KMS with the archive's key.
-    (rule,) = bucket["BucketEncryption"]["ServerSideEncryptionConfiguration"]
-    assert rule == {
-        "ServerSideEncryptionByDefault": {
-            "SSEAlgorithm": "aws:kms",
-            "KMSMasterKeyID": {"Fn::GetAtt": ["ArchiveKey", "Arn"]},
-        },
-        "BucketKeyEnabled": True,
-    }
-    # The lifecycle is the deployment's retention, as for hosted Constructs: the
-    # current version after ProofRetentionDays (no earlier than any retention date
-    # the archive writes), its noncurrent version a day later, and what is left of
-    # both: delete markers and unfinished uploads.
-    rule, markers = bucket["LifecycleConfiguration"]["Rules"]
-    assert rule == {
-        "Id": "ExpireProofs",
-        "Status": "Enabled",
-        "Prefix": "proofs/",
-        "ExpirationInDays": {"Ref": "ProofRetentionDays"},
-        "NoncurrentVersionExpiration": {"NoncurrentDays": 1},
-        "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 1},
-    }
-    (shared_rule,) = shared["LifecycleConfiguration"]["Rules"]
-    for name in ("Prefix", "ExpirationInDays", "NoncurrentVersionExpiration"):
-        assert rule[name] == shared_rule[name], name
-    assert markers == {
-        "Id": "RemoveDeleteMarkers",
-        "Status": "Enabled",
-        "Prefix": "proofs/",
-        "ExpiredObjectDeleteMarker": True,
-    }
-    assert org["Resources"]["Archive"]["DeletionPolicy"] == "Retain"
-    assert org["Resources"]["Archive"]["UpdateReplacePolicy"] == "Retain"
-
-
-def test_archive_bucket_policy_is_tls_only_and_write_once(org: dict[str, Any]) -> None:
-    policy = _of(org, "AWS::S3::BucketPolicy")["ArchivePolicy"]
-    assert policy["Bucket"] == {"Ref": "Archive"}
-    statements = {s["Sid"]: s for s in policy["PolicyDocument"]["Statement"]}
-    assert set(statements) == {"TlsOnly", "WriteOnce", "ComplianceOnly"}
-    assert all(s["Effect"] == "Deny" for s in statements.values())  # it grants nothing
-    tls = statements["TlsOnly"]
-    assert tls["Action"] == "s3:*" and tls["Principal"] == {"AWS": "*"}
-    assert tls["Condition"] == {"Bool": {"aws:SecureTransport": "false"}}
-    arn = {"Fn::GetAtt": ["Archive", "Arn"]}
-    assert tls["Resource"] == [arn, {"Fn::Join": ["", [arn, "/*"]]}]
-    once = statements["WriteOnce"]
-    assert once["Action"] == "s3:PutObject" and once["Principal"] == {"AWS": "*"}
-    assert once["Condition"] == {"Null": {"s3:if-none-match": "true"}}
-    # No retention date in the mode that can be bypassed or shortened.
-    mode = statements["ComplianceOnly"]
-    assert mode["Action"] == ["s3:PutObject", "s3:PutObjectRetention"]
-    assert mode["Principal"] == {"AWS": "*"}
-    assert mode["Resource"] == {"Fn::Join": ["", [arn, "/*"]]}
-    assert mode["Condition"] == {"StringEquals": {"s3:object-lock-mode": "GOVERNANCE"}}
-
-
 def test_archive_key_is_used_by_the_archive_alone(org: dict[str, Any]) -> None:
     key = _of(org, "AWS::KMS::Key")["ArchiveKey"]
     assert key["KeySpec"] == "SYMMETRIC_DEFAULT" and key["KeyUsage"] == "ENCRYPT_DECRYPT"
@@ -578,9 +617,7 @@ def test_archive_role_is_least_privilege(org: dict[str, Any]) -> None:
     assert set(by_action) == {
         "dynamodb:GetItem",
         "dynamodb:PutItem",
-        "s3:GetObject",
-        "s3:PutObject",
-        "s3:PutObjectRetention",  # asked of a put with a retention date
+        *PROOF_OBJECT_ACTIONS,
         "kms:Decrypt",
         "kms:GenerateDataKey",
     }
@@ -589,7 +626,7 @@ def test_archive_role_is_least_privilege(org: dict[str, Any]) -> None:
     assert dynamo["Condition"] == {
         "ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["archive#*"]}
     }
-    for action in ("s3:GetObject", "s3:PutObject", "s3:PutObjectRetention"):
+    for action in PROOF_OBJECT_ACTIONS:
         assert by_action[action]["Resource"] == {
             "Fn::Join": ["", [{"Fn::GetAtt": ["Archive", "Arn"]}, "/proofs/*"]]
         }
@@ -600,7 +637,8 @@ def test_archive_role_is_least_privilege(org: dict[str, Any]) -> None:
         }
     # Neither the hosted Constructs' bucket, nor a signature, a parameter, or a delete;
     # and nothing that ends a retention early: no delete of an object or a version,
-    # no bypass, no legal hold, no change to the bucket's lock, lifecycle, or policy.
+    # no bypass, no legal hold, no change to the bucket's lock, lifecycle, or policy;
+    # and no listing, of objects or of versions.
     text = json.dumps(_policy(org, "ArchiveRole"))
     assert '"Proofs"' not in text
     for absent in (
@@ -611,8 +649,7 @@ def test_archive_role_is_least_privilege(org: dict[str, Any]) -> None:
         "s3:PutObjectLegalHold",
         "s3:PutBucket",
         "s3:PutLifecycleConfiguration",
-        "s3:GetObjectVersion",
-        "s3:ListBucket",
+        "s3:List",
         "dynamodb:Query",
         "iam:",
     ):
@@ -973,9 +1010,7 @@ def test_runtime_role_is_least_privilege(construct: dict[str, Any]) -> None:
     assert set(by_action) == {
         "dynamodb:GetItem",
         "dynamodb:PutItem",
-        "s3:GetObject",
-        "s3:PutObject",
-        "s3:PutObjectRetention",
+        *PROOF_OBJECT_ACTIONS,
         "kms:Sign",
         "kms:GetPublicKey",
         "ssm:GetParameter",
@@ -995,7 +1030,7 @@ def test_runtime_role_is_least_privilege(construct: dict[str, Any]) -> None:
         "ForAllValues:StringLike": {"dynamodb:LeadingKeys": [{"Fn::Sub": "${ConstructId}#*"}]}
     }
     # Objects under its prefix only; no s3:ListBucket (Proof existence is in the table).
-    for action in ("s3:GetObject", "s3:PutObject", "s3:PutObjectRetention"):
+    for action in PROOF_OBJECT_ACTIONS:
         assert by_action[action]["Resource"] == {
             "Fn::Sub": "arn:${AWS::Partition}:s3:::${ProofBucketName}/proofs/${ConstructId}/*"
         }

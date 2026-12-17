@@ -265,10 +265,13 @@ class SystemProofs(ProofStore):
     """
     The archived Proofs of one system: the object ``proofs/<system_id>/<task_id>``
     holds the bytes, and the item ``proof:<system_id>:<task_id>`` records its
-    ``expires_at`` and SHA-256, kept ``tombstone_seconds`` past the expiry. The
+    ``expires_at``, SHA-256, and the version the object store wrote (``version``,
+    when the store keeps versions), kept ``tombstone_seconds`` past the expiry. The
     record alone says whether a Proof exists and whether it has expired; the object
     store is read only for a recorded Proof that has not (it need not tell a missing
-    object from a refused read). The object store keeps each object, unchanged and
+    object from a refused read), and by the recorded version, so a delete marker
+    laid over a locked version does not hide the Proof; a record without a version
+    is read by key alone. The object store keeps each object, unchanged and
     undeleted, until the Proof's ``expires_at`` (``ObjectStore``: on AWS, S3 Object
     Lock, as for a hosted Construct's Proofs).
     """
@@ -301,8 +304,13 @@ class SystemProofs(ProofStore):
         item = self.index.get(self.index_key(task_id))
         return item.value if item is not None else None
 
-    def _stored(self, task_id: str) -> bytes:
-        data = self.objects.get(self.key(task_id))
+    def _stored(self, task_id: str, record: dict[str, Any]) -> bytes:
+        """The object of a recorded Proof: the recorded version, else the current one."""
+        version = record.get("version")
+        if version:
+            data = self.objects.get(self.key(task_id), version=str(version))
+        else:
+            data = self.objects.get(self.key(task_id))
         if data is None:
             raise ATPStorageError(f"Proof {task_id} is recorded but its object is missing")
         return data
@@ -328,19 +336,29 @@ class SystemProofs(ProofStore):
             return False
         created = True
         try:
-            self.objects.put(
+            version = self.objects.put(
                 self.key(task_id), data, retain_until=datetime.fromtimestamp(expires_at, tz=UTC)
             )
         except ConditionFailedError:
             # Written before, and not recorded (the writer stopped in between, or
-            # writes now): the same bytes complete it, other bytes conflict.
-            if self._stored(task_id) != data:
+            # writes now): the same bytes complete it, other bytes conflict. The
+            # version recorded is the one these bytes were read from.
+            stored = self.objects.read(self.key(task_id))
+            if stored is None:
+                raise ATPStorageError(
+                    f"Proof {task_id} is stored but its object is missing"
+                ) from None
+            if stored.data != data:
                 raise ProofConflictError(f"another Proof of {task_id} is stored") from None
+            version = stored.version
             created = False
+        new: dict[str, Any] = {"key": self.key(task_id), "expires_at": expires_at, "sha256": digest}
+        if version is not None:
+            new["version"] = version
         try:
             self.index.put(
                 self.index_key(task_id),
-                {"key": self.key(task_id), "expires_at": expires_at, "sha256": digest},
+                new,
                 expect=None,
                 expires_at=expires_at + self.tombstone_seconds,
             )
@@ -359,7 +377,7 @@ class SystemProofs(ProofStore):
             return None
         if float(record["expires_at"]) < self._clock():
             raise ATPProofExpiredError(f"Proof for task {task_id} has expired")
-        return self._stored(task_id)
+        return self._stored(task_id, record)
 
     async def get_record(self, task_id: str) -> dict[str, Any] | None:
         data = self.stored_bytes(task_id)

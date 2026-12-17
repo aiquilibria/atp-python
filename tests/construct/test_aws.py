@@ -220,6 +220,71 @@ def test_s3_object_lock_store(aws_env):
         s3.delete_object(Bucket=BUCKET, Key="proofs/a.json", VersionId=head["VersionId"])
 
 
+def administrator():
+    """Another principal of the account, one that may delete: no role of the
+    templates can."""
+    return boto3.client("s3", region_name=REGION)
+
+
+def test_s3_reads_the_version_it_wrote_under_a_delete_marker(aws_env):
+    s3 = aws_env["s3"]
+    store = aws.S3ObjectStore(BUCKET, client=s3)
+    until = datetime.now(UTC) + timedelta(days=1)
+    version = store.put("proofs/a.json", b'{"a":1}', retain_until=until)
+    assert version == s3.head_object(Bucket=BUCKET, Key="proofs/a.json")["VersionId"]
+    assert store.read("proofs/a.json") == aws.StoredObject(b'{"a":1}', version)
+
+    # A delete without a version id removes nothing: it lays a delete marker.
+    marker = administrator().delete_object(Bucket=BUCKET, Key="proofs/a.json")
+    assert marker["DeleteMarker"] is True
+    assert store.get("proofs/a.json") is None  # by key alone, hidden
+    assert store.get("proofs/a.json", version=version) == b'{"a":1}'
+    assert store.read("proofs/a.json", version=version) == aws.StoredObject(b'{"a":1}', version)
+    assert store.get("proofs/a.json", version="no-such-version") is None
+    with pytest.raises(s3.exceptions.ClientError):  # still locked
+        s3.delete_object(Bucket=BUCKET, Key="proofs/a.json", VersionId=version)
+
+
+def test_s3_read_by_version_asks_for_that_version_and_never_lists():
+    s3 = boto3.client("s3", region_name=REGION, aws_access_key_id="a", aws_secret_access_key="b")
+    store = aws.S3ObjectStore(BUCKET, client=s3, prefix="proofs/gw/")
+    with Stubber(s3) as stub:
+        stub.add_client_error(
+            "get_object",
+            "NoSuchVersion",
+            http_status_code=404,
+            expected_params={"Bucket": BUCKET, "Key": "proofs/gw/t", "VersionId": "v1"},
+        )
+        assert store.get("t", version="v1") is None
+        # A role without s3:GetObjectVersion (a template older than the image): the
+        # current version, as before versions were recorded.
+        stub.add_client_error(
+            "get_object",
+            "AccessDenied",
+            http_status_code=403,
+            expected_params={"Bucket": BUCKET, "Key": "proofs/gw/t", "VersionId": "v1"},
+        )
+        stub.add_client_error(
+            "get_object",
+            "AccessDenied",
+            http_status_code=403,
+            expected_params={"Bucket": BUCKET, "Key": "proofs/gw/t"},
+        )
+        with pytest.raises(s3.exceptions.ClientError):
+            store.get("t", version="v1")
+        stub.assert_no_pending_responses()
+
+
+def test_s3_put_without_versioning_returns_no_version():
+    s3 = boto3.client("s3", region_name=REGION, aws_access_key_id="a", aws_secret_access_key="b")
+    store = aws.S3ObjectStore(BUCKET, client=s3, mode=None)
+    with Stubber(s3) as stub:
+        stub.add_response("put_object", {"ETag": '"e"'})
+        assert store.put("k", b"{}", retain_until=datetime.now(UTC)) is None
+        stub.add_response("put_object", {"ETag": '"e"', "VersionId": "null"})
+        assert store.put("k", b"{}", retain_until=datetime.now(UTC)) is None
+
+
 def test_s3_get_without_list_bucket_raises_access_denied():
     """Without s3:ListBucket a missing key answers AccessDenied: never read as absent."""
     s3 = boto3.client("s3", region_name=REGION, aws_access_key_id="a", aws_secret_access_key="b")
@@ -263,6 +328,8 @@ async def test_proof_existence_and_expiry_come_from_the_index(aws_env):
     assert int(item["expires_at"]["N"]) > proof.expires_at.timestamp() + 86400  # tombstone
     assert await store.get_record(proof.task_id) == json.loads(proof.model_dump_json())
     assert gets == [f"proofs/gw/{proof.task_id}"]
+
+    assert item["value"]["S"] and json.loads(item["value"]["S"])["version"] == head["VersionId"]
 
     assert await store.get_record(new_task_id()) is None
     assert len(gets) == 1  # the index answered; S3 was not asked
@@ -629,6 +696,97 @@ async def test_hosted_construct_serves_rest_api_events(
     outside = rest_event("POST", "/crm-eu/x", headers, body)
     refused = await aws.handle_lambda_event(outside, app, path_prefix="/gateway")
     assert refused["statusCode"] == 404
+
+
+async def test_a_delete_marker_does_not_hide_a_hosted_constructs_proof(
+    aws_env, router, exchange, services, agent, clock, monkeypatch
+):
+    """An administrator's delete without a version id leaves the locked version and
+    lays a delete marker over it. The Construct recorded the version it wrote and
+    reads by it, so the Challenge is still answered with the Proof."""
+    monkeypatch.setattr(aws, "_app", None)
+    app = await aws.app_from_env(
+        hosted_env(), clients=aws_clients(aws_env, FakeKms()), function_arn=FUNCTION_ARN
+    )
+    construct = app.construct
+    opened = await construct.open_task(
+        agent_target(agent),
+        {"q": "contacts"},
+        [Grant("/crm/contacts/read", [["==", ".region", "EU"]])],
+        deadline=datetime.now(UTC) + timedelta(minutes=10),
+    )
+    headers, body = agent.signed_http(
+        construct.did, opened.delegations, "/crm/contacts/read", {"region": "EU"}, new_task_id()
+    )
+    event = rest_event("POST", "/gateway/crm/contacts/read", headers, body)
+    answer = await aws.handle_lambda_event(event, app, path_prefix="/gateway")
+    assert answer["statusCode"] == 200, answer
+    use = json.loads(answer["body"])["atp_metadata"]["responder_task_id"]
+
+    s3, key = aws_env["s3"], f"proofs/gateway/{use}"
+    stored = s3.get_object(Bucket=BUCKET, Key=key)
+    proof, version = stored["Body"].read(), stored["VersionId"]
+    # The Construct's record of the Proof names the version S3 wrote.
+    assert construct.kv.get(f"proof:{use}").value["version"] == version
+
+    assert administrator().delete_object(Bucket=BUCKET, Key=key)["DeleteMarker"] is True
+    with pytest.raises(s3.exceptions.NoSuchKey):
+        s3.get_object(Bucket=BUCKET, Key=key)
+    reads: list[dict[str, Any]] = []
+    s3.meta.events.register(
+        "before-parameter-build.s3.GetObject", lambda params, **kw: reads.append(dict(params))
+    )
+
+    async def challenged() -> dict[str, Any]:
+        challenger = await Participant("auditor", "agent").register()
+        request = challenger.client.challenge_request(use, construct.did)
+        event = rest_event(
+            "POST", "/gateway", {"content-type": "application/json"}, json.dumps(request).encode()
+        )
+        answer = await aws.handle_lambda_event(event, app, path_prefix="/gateway")
+        assert answer["statusCode"] == 200, answer
+        raw = answer["body"]
+        body = base64.b64decode(raw) if answer.get("isBase64Encoded") else raw
+        return json.loads(body)
+
+    assert (await challenged())["result"] == json.loads(proof)
+    assert reads == [{"Bucket": BUCKET, "Key": key, "VersionId": version}]
+    # Nothing lists the bucket or its versions: the role may not.
+    assert await construct.proofs.get_record(use) == json.loads(proof)
+    assert construct.proofs.stored_bytes(use) == proof
+
+
+async def test_a_hosted_proof_recorded_without_a_version_is_read_by_key(aws_env):
+    """Records written before versions were recorded: a plain GetObject, as before."""
+    clock = Clock(datetime.now(UTC).timestamp())
+    s3 = aws_env["s3"]
+    kv = aws.DynamoKeyValueStore(TABLE, client=aws_env["dynamodb"], clock=clock, prefix="gw#")
+    store = ObjectProofStore(
+        aws.S3ObjectStore(BUCKET, client=s3), kv, prefix="proofs/gw/", clock=clock
+    )
+    proof = build_proof(
+        system_uri="https://exchange.test/systems/c0ffee",
+        task_id=new_task_id(),
+        invocation=build_invocation("q"),
+        outcome=build_outcome("r"),
+        ttl_seconds=3600,
+        system_type="construct",
+    )
+    data = proof.model_dump_json().encode()
+    key = store.key(proof.task_id)
+    store.objects.put(key, data, retain_until=proof.expires_at)
+    kv.put(
+        store.index_key(proof.task_id),
+        {"key": key, "expires_at": proof.expires_at.timestamp()},
+        expect=None,
+    )
+    reads: list[dict[str, Any]] = []
+    s3.meta.events.register(
+        "before-parameter-build.s3.GetObject", lambda params, **kw: reads.append(dict(params))
+    )
+    assert await store.get_record(proof.task_id) == json.loads(data)
+    assert store.stored_bytes(proof.task_id) == data
+    assert reads == [{"Bucket": BUCKET, "Key": key}] * 2
 
 
 def test_register_event_and_first_invocation(aws_env, router, exchange, monkeypatch):

@@ -117,7 +117,12 @@ def test_function_policy_is_least_privilege(template: Any) -> None:
     assert dynamo["Resource"] == {"Fn::GetAtt": [table_id, "Arn"]}
 
     objects = _statement(statements, "s3:PutObject")
-    assert sorted(objects["Action"]) == ["s3:GetObject", "s3:PutObject", "s3:PutObjectRetention"]
+    assert sorted(objects["Action"]) == [
+        "s3:GetObject",
+        "s3:GetObjectVersion",  # a Proof is read by the version recorded for it
+        "s3:PutObject",
+        "s3:PutObjectRetention",
+    ]
     assert objects["Resource"] == {
         "Fn::Join": ["", [{"Fn::GetAtt": [bucket_id, "Arn"]}, "/proofs/*"]]
     }
@@ -141,6 +146,7 @@ def test_function_policy_is_least_privilege(template: Any) -> None:
         "dynamodb:GetItem",
         "dynamodb:PutItem",
         "s3:GetObject",
+        "s3:GetObjectVersion",
         "s3:PutObject",
         "s3:PutObjectRetention",
         "kms:Sign",

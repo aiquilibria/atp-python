@@ -91,11 +91,15 @@ class ObjectProofStore(ProofStore):
     Constructs of an organization share a bucket).
 
     ``index``: a ``KeyValueStore`` that records each saved Proof under
-    ``proof:<task_id>`` with its ``expires_at``, kept for ``tombstone_seconds``
-    after it. With an index, the index alone answers whether a Proof exists and
-    whether it has expired; the object store is read only for a Proof the index
-    holds and has not expired. Without one, the object store answers (it must then
-    return ``None`` for a missing object).
+    ``proof:<task_id>`` with its ``expires_at`` and the version the object store
+    wrote (``version``, when the store keeps versions), kept for
+    ``tombstone_seconds`` after it. With an index, the index alone answers whether
+    a Proof exists and whether it has expired; the object store is read only for a
+    Proof the index holds and has not expired, and by the recorded version, so a
+    delete marker laid over a locked version does not hide the Proof. A record
+    without a version (written before versions were recorded) is read by key
+    alone. Without an index, the object store answers (it must then return ``None``
+    for a missing object).
 
     Proofs are deleted by the object store's lifecycle after their retention lock
     ends, never by the runtime; ``delete`` is refused and ``list`` is not offered.
@@ -131,16 +135,19 @@ class ObjectProofStore(ProofStore):
             proof.expires_at if proof.expires_at.tzinfo else proof.expires_at.replace(tzinfo=UTC)
         )
         try:
-            self.objects.put(
+            version = self.objects.put(
                 self.key(proof.task_id),
                 proof.model_dump_json().encode("utf-8"),
                 retain_until=until,
             )
             if self.index is not None:
                 expires_at = until.timestamp()
+                record: dict[str, Any] = {"key": self.key(proof.task_id), "expires_at": expires_at}
+                if version is not None:
+                    record["version"] = version
                 self.index.put(
                     self.index_key(proof.task_id),
-                    {"key": self.key(proof.task_id), "expires_at": expires_at},
+                    record,
                     expect=None,
                     expires_at=expires_at + self.tombstone_seconds,
                 )
@@ -152,22 +159,36 @@ class ObjectProofStore(ProofStore):
         The Proof of ``task_id`` exactly as stored: the bytes ``get_record`` parses
         and a Challenge is answered from (§12.2). ``None`` when absent.
         """
-        return self.objects.get(self.key(task_id))
+        indexed = self._indexed(task_id)
+        if indexed is None:
+            return self.objects.get(self.key(task_id))
+        return self._read(task_id, indexed)
 
-    def _indexed_expiry(self, task_id: str) -> float | None:
+    def _indexed(self, task_id: str) -> dict[str, Any] | None:
         if self.index is None:
             return None
         item = self.index.get(self.index_key(task_id))
-        return float(item.value["expires_at"]) if item is not None else None
+        return item.value if item is not None else None
+
+    def _indexed_expiry(self, task_id: str) -> float | None:
+        indexed = self._indexed(task_id)
+        return float(indexed["expires_at"]) if indexed is not None else None
+
+    def _read(self, task_id: str, indexed: dict[str, Any]) -> bytes | None:
+        """The object of an indexed Proof: the recorded version, else the current one."""
+        version = indexed.get("version")
+        if version:
+            return self.objects.get(self.key(task_id), version=str(version))
+        return self.objects.get(self.key(task_id))
 
     async def get_record(self, task_id: str) -> dict[str, Any] | None:
         if self.index is not None:
-            expires_at = self._indexed_expiry(task_id)
-            if expires_at is None:
+            indexed = self._indexed(task_id)
+            if indexed is None:
                 return None
-            if expires_at < self._clock():
+            if float(indexed["expires_at"]) < self._clock():
                 raise ATPProofExpiredError(f"Proof for task {task_id} has expired")
-            data = self.objects.get(self.key(task_id))
+            data = self._read(task_id, indexed)
             if data is None:
                 raise ATPStorageError(f"Proof {task_id} is indexed but its object is missing")
             stored: dict[str, Any] = json.loads(data)
