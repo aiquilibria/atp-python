@@ -28,7 +28,7 @@ A credential is the value of a secret: a JSON object of headers
 
 import json
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -70,7 +70,9 @@ class ForwardContext:
     made with a token), and ``body`` the transport body an HTTP call's invocation binds
     by digest. ``stream`` records the messages of the server's stream, if it answers
     with one (§7.8); ``progress_token`` is the caller's MCP progress token, passed to
-    the server (progress notifications are forwarded only with one).
+    the server (progress notifications are forwarded only with one). ``root_task_id``
+    is the Task ``R`` within which the call is made (a local server runs one process
+    per Task, ``atp.construct.stdio``).
     """
 
     construct: "Construct"
@@ -83,6 +85,7 @@ class ForwardContext:
     content_type: str | None = None
     stream: UseStream | None = None
     progress_token: Any = None
+    root_task_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.stream is None:
@@ -96,12 +99,17 @@ class ForwardContext:
 
 @dataclass
 class Forwarded:
-    """The result of forwarding: the response returned to the caller, and any dependency."""
+    """
+    The result of forwarding: the response returned to the caller, and any
+    dependency. ``session`` is recorded as ``outcome.session`` when given: a local
+    server notes there that its process was restarted (``atp.construct.stdio``).
+    """
 
     response: Any
     status: str = "success"
     error: dict[str, str] | None = None
     dependencies: list[Dependency] = field(default_factory=list)
+    session: dict[str, Any] | None = None
 
 
 class Forwarder(Protocol):
@@ -200,33 +208,73 @@ def _json_or_text(data: str) -> Any:
         return data
 
 
-async def _refuse(
-    ctx: ForwardContext,
-    http: httpx.AsyncClient,
-    url: str,
-    headers: dict[str, str],
-    session: str | None,
-    request: dict[str, Any],
-) -> None:
+Deliver = Callable[[dict[str, Any]], Awaitable[None]]
+
+
+async def refuse_request(ctx: ForwardContext, request: dict[str, Any], deliver: Deliver) -> None:
     """
     Answer a request from the server (§7.8) with JSON-RPC -32601, recorded with the
-    request; sent as MCP Streamable HTTP sends a client's response: a POST to the
-    endpoint (with the server's ``Mcp-Session-Id``, if it gave one). A server that
-    does not accept it would wait for an answer that cannot come: the call ends.
+    request before the reply is sent with ``deliver`` (in the server's transport;
+    it raises ``StreamInterruptedError`` when the reply cannot be delivered).
     """
     reply = refusal(request)
     await ctx.recorder.refused(request, reply)
-    sent = {**headers, **({"mcp-session-id": session} if session else {})}
     try:
-        answered = await http.post(url, json=reply, headers=sent)
-        accepted, detail = answered.is_success, f"HTTP {answered.status_code}"
-    except httpx.HTTPError as e:
-        accepted, detail = False, str(e) or type(e).__name__
-    if not accepted:
+        await deliver(reply)
+    except StreamInterruptedError as e:
         raise StreamInterruptedError(
             f"the server's request {request.get('method')!r} was refused, but the refusal "
-            f"could not be delivered ({detail})"
+            f"could not be delivered ({e})"
+        ) from e
+
+
+async def mcp_received(
+    ctx: ForwardContext, message: Any, data: str, request_id: Any, deliver: Deliver
+) -> dict[str, Any] | None:
+    """
+    Handle one message an MCP server sent while a ``tools/call`` is in flight (§7.8),
+    whatever its transport (``data`` is the message as received, ``message`` its
+    JSON): the response to the call (``request_id``) is returned; anything else is
+    recorded (``ctx.stream``) and ``None`` is returned. A notification may be
+    forwarded to the caller (progress only with the caller's progress token); a
+    request from the server is refused (``refuse_request``); a message that is not a
+    JSON object is recorded and not forwarded.
+    """
+    if not isinstance(message, dict):
+        await ctx.recorder.received({"data": data}, kind=MCP, forward=False)
+        return None
+    method = message.get("method")
+    if message.get("id") == request_id and ("result" in message or "error" in message):
+        return message
+    if isinstance(method, str) and "id" in message:
+        await refuse_request(ctx, message, deliver)
+        return None
+    forward = isinstance(method, str) and (
+        method != "notifications/progress" or ctx.progress_token is not None
+    )
+    await ctx.recorder.received(message, kind=MCP, forward=forward)
+    return None
+
+
+def mcp_call_request(ctx: ForwardContext) -> dict[str, Any]:
+    """The ``tools/call`` of a proxied MCP server: its id is the use Task's."""
+    params: dict[str, Any] = {"name": ctx.tool, "arguments": ctx.args}
+    if ctx.progress_token is not None:
+        params["_meta"] = {"progressToken": ctx.progress_token}
+    return {"jsonrpc": "2.0", "id": ctx.use_task_id, "method": "tools/call", "params": params}
+
+
+def mcp_forwarded(body: Any) -> Forwarded:
+    """What a proxied MCP server's response to ``tools/call`` forwards and records."""
+    if isinstance(body, dict) and isinstance(body.get("error"), dict):
+        error = body["error"]
+        return Forwarded(
+            error, "error", {"code": f"mcp_{error.get('code')}", "message": str(error)}
         )
+    result = body.get("result") if isinstance(body, dict) else body
+    if isinstance(result, dict) and result.get("isError"):
+        return Forwarded(result, "error", {"code": "tool_error", "message": "isError"})
+    return Forwarded(result)
 
 
 async def _mcp_exchange(
@@ -239,9 +287,11 @@ async def _mcp_exchange(
 ) -> tuple[httpx.Response, Any]:
     """
     Send a ``tools/call`` and read the answer as it arrives: a JSON body, or a stream
-    of which every message is recorded (``ctx.stream``) until the response to the
-    call, which is returned. Notifications may be forwarded to the caller (progress
-    only with the caller's progress token); requests from the server are refused.
+    of which every message is recorded (``mcp_received``) until the response to the
+    call, which is returned. A refusal of a request from the server is sent as MCP
+    Streamable HTTP sends a client's response: a POST to the endpoint (with the
+    server's ``Mcp-Session-Id``, if it gave one). A server that does not accept it
+    would wait for an answer that cannot come: the call ends.
 
     Raises:
         StreamInterruptedError: the stream ended without the response to the call.
@@ -252,21 +302,21 @@ async def _mcp_exchange(
                 await response.aread()
                 return response, _body(response)
             session = response.headers.get("mcp-session-id")
+            sent = {**headers, **({"mcp-session-id": session} if session else {})}
+
+            async def deliver(reply: dict[str, Any]) -> None:
+                try:
+                    answered = await http.post(url, json=reply, headers=sent)
+                    accepted, detail = answered.is_success, f"HTTP {answered.status_code}"
+                except httpx.HTTPError as e:
+                    accepted, detail = False, str(e) or type(e).__name__
+                if not accepted:
+                    raise StreamInterruptedError(detail)
+
             async for data in _sse(response):
-                message = _json_or_text(data)
-                if not isinstance(message, dict):
-                    await ctx.recorder.received({"data": data}, kind=MCP, forward=False)
-                    continue
-                method = message.get("method")
-                if message.get("id") == request_id and ("result" in message or "error" in message):
-                    return response, message
-                if isinstance(method, str) and "id" in message:
-                    await _refuse(ctx, http, url, headers, session, message)
-                    continue
-                forward = isinstance(method, str) and (
-                    method != "notifications/progress" or ctx.progress_token is not None
-                )
-                await ctx.recorder.received(message, kind=MCP, forward=forward)
+                answer = await mcp_received(ctx, _json_or_text(data), data, request_id, deliver)
+                if answer is not None:
+                    return response, answer
     raise StreamInterruptedError("the server ended its stream without the result")
 
 
@@ -456,30 +506,14 @@ class McpProxy:
         return tools
 
     async def forward(self, ctx: ForwardContext) -> Forwarded:
-        params: dict[str, Any] = {"name": ctx.tool, "arguments": ctx.args}
-        if ctx.progress_token is not None:
-            params["_meta"] = {"progressToken": ctx.progress_token}
-        request = {
-            "jsonrpc": "2.0",
-            "id": ctx.use_task_id,
-            "method": "tools/call",
-            "params": params,
-        }
+        request = mcp_call_request(ctx)
         headers = {**credential_headers(ctx, self.secret), **MCP_HEADERS}
         response, body = await _mcp_exchange(
             ctx, self.url, json.dumps(request).encode(), headers, ctx.use_task_id, self.timeout
         )
         if not response.is_success:
             return Forwarded(body, "error", _upstream_error(response))
-        if isinstance(body, dict) and isinstance(body.get("error"), dict):
-            error = body["error"]
-            return Forwarded(
-                error, "error", {"code": f"mcp_{error.get('code')}", "message": str(error)}
-            )
-        result = body.get("result") if isinstance(body, dict) else body
-        if isinstance(result, dict) and result.get("isError"):
-            return Forwarded(result, "error", {"code": "tool_error", "message": "isError"})
-        return Forwarded(result)
+        return mcp_forwarded(body)
 
 
 LINK_TRANSPORTS = ("http", "mcp", "a2a")
@@ -672,5 +706,9 @@ __all__ = [
     "McpProxy",
     "credential_headers",
     "last_segment",
+    "mcp_call_request",
+    "mcp_forwarded",
+    "mcp_received",
     "mcp_tools",
+    "refuse_request",
 ]
