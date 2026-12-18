@@ -13,18 +13,12 @@ checkout (``go run <file>``) so that it builds against that checkout; nothing in
 atp-go is changed.
 """
 
-import asyncio
 import json
 import os
 import shutil
-import socket
 import subprocess
-import threading
-import time
 from pathlib import Path
-from typing import Any
 
-import httpx
 import pytest
 
 uvicorn = pytest.importorskip("uvicorn")
@@ -37,6 +31,7 @@ from atp.construct.archive_service import (  # noqa: E402
 )
 from atp.construct.local import FileObjectStore, SQLiteKeyValueStore  # noqa: E402
 
+from ._served import Served, exchange_asgi, free_port  # noqa: E402
 from ._world import FakeExchange  # noqa: E402
 
 GO_REPO = os.environ.get("ATP_GO_REPO", "")
@@ -46,74 +41,6 @@ pytestmark = pytest.mark.skipif(
     not GO_REPO or shutil.which("go") is None,
     reason="set ATP_GO_REPO to a checkout of atp-go (and install go) to run this",
 )
-
-
-def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
-
-
-def exchange_asgi(exchange: FakeExchange) -> Any:
-    """The in-process fake Exchange as an ASGI application."""
-
-    async def application(scope: dict[str, Any], receive: Any, send: Any) -> None:
-        if scope["type"] != "http":
-            return
-        body = b""
-        while True:
-            event = await receive()
-            body += event.get("body", b"")
-            if not event.get("more_body"):
-                break
-        query = scope.get("query_string", b"").decode()
-        url = exchange.base + scope["path"] + (f"?{query}" if query else "")
-        response = await exchange(httpx.Request(scope["method"], url, content=body))
-        await send(
-            {
-                "type": "http.response.start",
-                "status": response.status_code,
-                "headers": [(b"content-type", b"application/json")],
-            }
-        )
-        await send({"type": "http.response.body", "body": response.content})
-
-    return application
-
-
-class Served:
-    """ASGI applications on local ports, in one background thread."""
-
-    def __init__(self, apps: dict[int, Any]):
-        self.servers = [
-            uvicorn.Server(
-                uvicorn.Config(
-                    app, host="127.0.0.1", port=port, log_level="warning", lifespan="off"
-                )
-            )
-            for port, app in apps.items()
-        ]
-        self.thread = threading.Thread(target=self._run, daemon=True)
-
-    def _run(self) -> None:
-        async def main() -> None:
-            await asyncio.gather(*(s.serve() for s in self.servers))
-
-        asyncio.run(main())
-
-    def __enter__(self) -> "Served":
-        self.thread.start()
-        deadline = time.monotonic() + 20
-        while not all(s.started for s in self.servers):
-            if time.monotonic() > deadline:
-                raise RuntimeError("the local servers did not start")
-            time.sleep(0.05)
-        return self
-
-    def __exit__(self, *exc: Any) -> None:
-        for server in self.servers:
-            server.should_exit = True
-        self.thread.join(timeout=20)
 
 
 def test_atp_go_uploads_and_challenges(tmp_path: Path) -> None:

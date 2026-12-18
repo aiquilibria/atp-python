@@ -17,9 +17,11 @@ dependencies = [
 [project.scripts]
 # Create, register, and run a Construct (atp.construct.cli).
 atp-construct = "atp.construct.cli:main"
+# The Proof archive of local Constructs on one computer (atp.construct.archive_local).
+atp-archive = "atp.construct.archive_local:main"
 
 [project.optional-dependencies]
-# `atp-construct serve`: an ASGI server for the Construct's local backend.
+# `atp-construct serve` and `atp-archive serve`: an ASGI server.
 serve = [
     "uvicorn==0.55.0",
 ]

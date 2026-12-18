@@ -893,6 +893,10 @@ servers need a process on the member's computer.
 | Archive URL (`ArchiveUrl`) | `https://<slug>.<parent>/archive` |
 | Archive DID (`ArchiveDid`) | `did:web:<slug>.<parent>:archive` |
 
+The same archive runs on one computer without a cloud, for development with a local
+Exchange: `atp-archive serve` (`deploy/local/LOCAL.md`), which keeps Proofs in a
+directory and states how that differs from the storage described here.
+
 | Request | Does |
 |---|---|
 | `PUT {archive_url}/proofs/{task_id}` | Stores a Proof (below) |

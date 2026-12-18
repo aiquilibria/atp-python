@@ -103,6 +103,15 @@ class SQLiteKeyValueStore:
             raise ConditionFailedError(f"conditional write of {key} failed (expected {expect})")
         return int(row[0])
 
+    def purge_expired(self) -> int:
+        """Delete the items whose ``expires_at`` has passed; returns how many."""
+        with self._lock:
+            cursor = self._conn.execute(
+                "DELETE FROM atp_construct_kv WHERE expires_at IS NOT NULL AND expires_at <= ?",
+                (self._clock(),),
+            )
+            return int(cursor.rowcount)
+
     def close(self) -> None:
         with self._lock:
             self._conn.close()
