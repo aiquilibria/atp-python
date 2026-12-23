@@ -598,6 +598,9 @@ async def test_a_conversation_of_several_turns_with_a_tool(world, clock, platfor
     assert tool["name"] == "create_note" and tool["server"] == NOTES
     assert tool["state"] == "committed" and tool["kind"] == "carried"
     assert "hello there" in tool["request"] and "noted: hello there" in tool["result"]
+    # Only the tool's arguments: never the request context the use records (ids).
+    assert "requester_system_uri" not in tool["request"] and "caller_task_id" not in tool["request"]
+    assert "_meta" not in tool["request"]
     # Nothing of the protocol on the page: no hash, no Task id.
     session = world.construct.sessions.registry()["open"]
     text = json.dumps(view)

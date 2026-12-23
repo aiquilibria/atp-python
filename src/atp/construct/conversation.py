@@ -541,6 +541,25 @@ def _answer_of(outcome: Any) -> str | None:
     return "```json\n" + json.dumps(response, indent=2, ensure_ascii=False) + "\n```"
 
 
+def _tool_arguments(call: Any) -> Any:
+    """
+    What a use's request part asked of the tool, as shown on the page: the tool's
+    arguments, never the request context the part also records (``_meta`` with the
+    caller's system and Task, which the page does not show: no ids on screen).
+    """
+    if not isinstance(call, dict):
+        return None
+    for holder in (call.get("params"), call.get("data"), call.get("body")):
+        if isinstance(holder, dict) and "arguments" in holder:
+            return holder["arguments"]
+    for holder in (call.get("body"), call.get("data")):
+        if isinstance(holder, dict):
+            return {k: v for k, v in holder.items() if k != "_meta"} or None
+        if holder is not None:
+            return holder
+    return None
+
+
 def _short(value: Any, limit: int) -> str:
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
     return text if len(text) <= limit else text[: limit - 1] + "…"
@@ -1131,10 +1150,7 @@ class Conversations:
             return tool
         parts = ((proof.get("invocation") or {}).get("input") or {}).get("parts") or []
         call = parts[-1] if parts else {}
-        params = call.get("params") if isinstance(call, dict) else None
-        arguments = params.get("arguments") if isinstance(params, dict) else None
-        if arguments is None and isinstance(call, dict):
-            arguments = call.get("body") or call.get("data")
+        arguments = _tool_arguments(call)
         if arguments is not None:
             tool["request"] = _short(arguments, 4000)
             if isinstance(arguments, dict) and arguments:
