@@ -628,6 +628,16 @@ re-armed at each turn's end, and a turn whose process stopped ends as interrupte
 (`atp-construct serve` calls `sessions.recover(orphaned=True)`); the session stays open.
 Stand-in agents for tests and local runs are in `examples/standin_agents`.
 
+**The conversation page.** A hosted Construct also serves a page for its principal's
+conversations, at `<its address>/conversation/`, with its API under
+`/conversation/api/` (`atp.construct.conversation`, configured from the environment;
+`ConstructApp` serves it, under Lambda and under `atp-construct serve`). The page is the
+desktop app's interface, vendored from aiquilibria-desktop into
+`src/atp/construct/conversation_ui/` (`scripts/sync_conversation_ui.py`, `--check`);
+the platform's grant, the page session, where conversations and their transcripts are
+kept, and how each read is verified against the Exchange's commits are in
+`deploy/aws/HOSTED.md`, "Conversations".
+
 ---
 
 ## 🧭 Running a Construct

@@ -1186,6 +1186,46 @@ class ConstructStack(Stack):
             allowed_pattern=REGISTRAR_ARN,
             description="IAM principal allowed to invoke the function (registration); optional",
         )
+        # The conversation page (atp.construct.conversation): who may open it and what
+        # it links to. Each defaults to empty; without OrganizationId the Construct
+        # serves no conversation page.
+        organization_id = CfnParameter(
+            self,
+            "OrganizationId",
+            type="String",
+            default="",
+            allowed_pattern=f"^$|{USER_ID}",
+            description="The organization (the conversation grant's org); empty: no conversations",
+        )
+        console_url = CfnParameter(
+            self,
+            "ConsoleUrl",
+            type="String",
+            default="",
+            allowed_pattern=f"^$|{HTTPS_URL}",
+            description="The web console (the conversation page's links)",
+        )
+        exchange_public_url = CfnParameter(
+            self,
+            "ExchangePublicUrl",
+            type="String",
+            default="",
+            allowed_pattern=f"^$|{HTTPS_URL}",
+            description=(
+                "The Exchange as browsers reach it and grants name it (iss); empty: ExchangeUrl"
+            ),
+        )
+        conversation_agents = CfnParameter(
+            self,
+            "ConversationAgents",
+            type="String",
+            default="",
+            max_length=2048,
+            description=(
+                "JSON: the agent (or list of agents) conversations are held with "
+                "(atp.construct.conversation.ConversationAgent)"
+            ),
+        )
         # /archive of the organization's hostname is its Proof archive.
         cdk.CfnRule(
             self,
@@ -1357,6 +1397,15 @@ class ConstructStack(Stack):
                     # serves only tokens issued for it.
                     "ATP_CONSTRUCT_LENIENT_HOSTS": lenient_hostname.value_as_string,
                     "ATP_STREAM_LEASE_SECONDS": str(STREAM_LEASE_SECONDS),
+                    # The conversation page: the grant's construct_id, org, and sub (the
+                    # member it belongs to), the console it links to, the agents.
+                    "ATP_CONSTRUCT_ID": cid.value_as_string,
+                    "ATP_CONSTRUCT_OWNER_TYPE": "user",
+                    "ATP_CONSTRUCT_OWNER_USER_ID": Fn.ref("UserId"),
+                    "ATP_ORGANIZATION_ID": organization_id.value_as_string,
+                    "ATP_CONSOLE_URL": console_url.value_as_string,
+                    "ATP_EXCHANGE_PUBLIC_URL": exchange_public_url.value_as_string,
+                    "ATP_CONSTRUCT_AGENTS": conversation_agents.value_as_string,
                 }
             ),
         )

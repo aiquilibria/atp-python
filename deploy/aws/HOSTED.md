@@ -236,7 +236,14 @@ so the registered `kid` is derived from the public key (`kms-` and the first 12 
 digits of its SHA-256, `atp.construct.aws.kms_kid`); `ATP_API_KEY_PARAMETER` is
 `/atp/<UserId>/exchange-api-key`, `ATP_PARAMETER_PREFIX` is
 `/atp/<UserId>/<ConstructId>/`, `ATP_PROOF_TTL_SECONDS` is `ProofTtlSeconds`, and
-`ATP_CONSTRUCT_LENIENT_HOSTS` is `LenientHostname` (empty: no lenient address).
+`ATP_CONSTRUCT_LENIENT_HOSTS` is `LenientHostname` (empty: no lenient address). For the
+conversation page: `ATP_CONSTRUCT_ID` is `ConstructId`, `ATP_CONSTRUCT_OWNER_TYPE` is
+`user`, `ATP_CONSTRUCT_OWNER_USER_ID` is `UserId`, and `ATP_ORGANIZATION_ID`,
+`ATP_CONSOLE_URL`, `ATP_EXCHANGE_PUBLIC_URL`, and `ATP_CONSTRUCT_AGENTS` are
+`OrganizationId`, `ConsoleUrl`, `ExchangePublicUrl`, and `ConversationAgents`. These four
+parameters were added within contract v5 (unreleased), each defaulting to empty, so a
+stack deployed from an earlier v5 build updates in place and serves no conversation
+page until the Exchange passes them.
 
 | Parameter | Default | Meaning |
 |---|---|---|
@@ -255,6 +262,10 @@ digits of its SHA-256, `atp.construct.aws.kms_kid`); `ATP_API_KEY_PARAMETER` is
 | `ProofTtlSeconds` | `2592000` | The registered `proof_ttl_seconds` (30 days). Integer, 86400–315273600; at most `(ProofRetentionDays − 1) × 86400` of the organization stack (below) |
 | `LenientHostname` | `""` | Organization output `LenientHostname`: serve the Construct on the lenient address too. Empty: strict address only. |
 | `RegistrarArn` | `""` | IAM principal (for example a role in the Exchange account) allowed `lambda:InvokeFunction`, for the registration and key change below. Empty: invoke from inside the account (for example through `OrganizationAccountAccessRole`). |
+| `OrganizationId` | `""` | The organization's id: the `org` a conversation grant must name ([Conversations](#conversations)). Empty: the Construct serves no conversation page |
+| `ConsoleUrl` | `""` | The web console's base URL, for the conversation page's links |
+| `ExchangePublicUrl` | `""` | The Exchange's base URL as browsers reach it and as grants name it (`iss`, the Exchange's `EXCHANGE_BASE_URL`); empty: `ExchangeUrl` |
+| `ConversationAgents` | `""` | JSON (at most 2 KB): the agent conversations are held with, or a list of agents, as in [Conversations](#conversations) |
 
 | Output | Value |
 |---|---|
@@ -922,6 +933,118 @@ every turn a stopped process left under way (`atp-construct serve` does).
 §7.8 records a broken stream as an interrupted answer; neither closes `R` because one
 invocation broke off. The interrupted turn's uses stay on `R`'s chain and are checked for
 omission; an agent Task it never named is not in `R`'s index.
+
+## Conversations
+
+A member converses with a hosted Construct on a page the Construct itself serves at its
+address, never through the Exchange: the requests and the answers go only between the
+member's browser and the Construct, and between the Construct and the organization's own
+storage (`atp.construct.conversation`). The page is the desktop app's interface,
+vendored (below); its contract with the Construct is `conversation_ui/HOSTED.md`
+(version 1), which the Construct implements exactly.
+
+| Address (`<Url>` is `https://<Hostname>/<ConstructId>`) | What |
+|---|---|
+| `<Url>/conversation` | `308` to `<Url>/conversation/` |
+| `<Url>/conversation/` | the page (`hosted.html`) |
+| `<Url>/conversation/<file>` | the page's files (`app.js`, `app.css`, `hosted.js`, `transport-http.js`, `verify.js`, `markdown.js`, `icons.js`, `theme.js`, `fonts/…`), nothing else |
+| `POST <Url>/conversation/api/session` | `{"grant"}`: the platform's grant; `204` with the page-session cookie |
+| `DELETE …/api/session` | ends the page session |
+| `GET …/api/state` | the Construct, its agent, the member's conversations, the console's addresses, the Exchange's API |
+| `GET …/api/conversations/{id}?known=<version>` | the conversation's view; a long poll of at most 20 s while the version is `known` (`-1`: at once) |
+| `POST …/api/turns` | `{"conversation_id", "text"}`: one turn, answered as `text/event-stream` (`view` events, then `end`) |
+| `POST …/api/conversations/{id}/stop` | stops the turn under way (`202`) |
+| `POST …/api/conversations/{id}/close` | closes the conversation's session and commits `R` (`202`) |
+| `GET …/api/conversations/{id}/turns/{n}/records` | what the page verifies of turn `n`: the records of its Tasks (`turn`, `use`, `session`) as recorded |
+
+Every page response carries `Content-Security-Policy: default-src 'none'; script-src
+'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'
+<the Exchange's origin>; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+`Referrer-Policy: no-referrer`, and `X-Content-Type-Options: nosniff`; every API answer
+`Cache-Control: no-store` too. The API's errors are those of the contract
+(`no_session`, `grant_*`, `not_allowed`, `csrf`, `not_found`, `busy`, `closing`,
+`too_long`, `invalid`, `not_serving`).
+
+**The grant.** The console opens `<Url>/conversation/#grant=<grant>`; the page hands
+the grant over once. It is `base64url(claims_json) "." base64url(signature)`,
+unpadded, the signature ML-DSA-65 by the Exchange's key (`GET <ExchangeUrl>/api/v1/exchange/keys`,
+cached five minutes and read again for a `kid` not listed) over
+`"aiquilibria-conversation-grant/v1\n"` and `claims_json`, which must be the claims'
+canonical JSON. The Construct refuses (`401`) a grant whose form or signature fails, whose
+`typ` is not `aiquilibria-conversation-grant` or `v` not `1`, whose `iss` is not
+`ATP_EXCHANGE_PUBLIC_URL` (default `ATP_EXCHANGE_URL`), whose `jti` is not 32 hex digits
+(`grant_invalid`); whose `aud` is not `ATP_CONSTRUCT_URL` or `construct_id` not
+`ATP_CONSTRUCT_ID` (`grant_audience`); whose lifetime exceeds 300 s (`grant_invalid`) or
+that is presented more than 60 s before `iat` or after `exp` (`grant_expired`); whose
+`org` is not `ATP_ORGANIZATION_ID`, or whose `sub` is not `ATP_CONSTRUCT_OWNER_USER_ID`
+(`ATP_CONSTRUCT_OWNER_TYPE=shared`: any member of `org`) (`not_allowed`); and one whose
+`jti` it saw before (`grant_replayed`: a create-only item `conversation-grant:<jti>`,
+expiring after `exp`). Then it sets `atp_conversation=<256 random bits>; Path=/<ConstructId>/;
+HttpOnly; Secure; SameSite=Strict; Max-Age=28800` and stores only the value's SHA-256
+(`conversation-page:<hash>`: the member, 8 hours absolute, 1 hour idle, renewed at most
+once a minute). Every API call needs the cookie and `X-Aiquilibria-Conversation: 1`, and,
+when it carries an `Origin`, the Construct's own (else `403 csrf`; no CORS preflight is
+answered); without a valid page session every call answers `401 no_session` with the
+console's addresses. Neither the grant nor the cookie is logged; the API logs no body and
+no query string.
+
+**State.** In the organization's table and bucket, like the sessions':
+
+| Item (under `<construct-id>#`) or object | Holds |
+|---|---|
+| `conversation:<id>` | a conversation: its member, title, sessions `[R_1, R_2, …]`, turns `{n, session, seq}` (the request only while its turn runs), status (`idle`, `working`, `closing`), the answer being written while it runs (display only), the view's `version` |
+| `conversations-of:<member>` | the member's conversations, most recent first |
+| `conversation-turn:<id>:<n>` | the transcript's object key, S3 version, and SHA-256 |
+| `proofs/<construct-id>/conversations/<id>/<n>.json` | the transcript of turn `n`, retained as long as a Proof (Object Lock, the same lifecycle) |
+| `conversation-page:<hash>`, `conversation-grant:<jti>` | page sessions and used grants (with `expires_at`) |
+
+A conversation is a chain of sessions (above): `R_1`, and, once it is closed (idle,
+full, or by the member), `R_2` continuing it (`R_1` first among its dependencies); the
+view shows a divider between them.
+
+**Transcripts and history.** For an ATP agent `R` records no conversation content, so
+the Construct stores, per turn, what it sent and received: the request as sent (a token
+left out), the agent's answer with its response context and outcome as received, and
+the turn's uses. Each time it reads a turn back for a view or for the records, it
+verifies it against the Exchange's commits: the object's SHA-256, the agent Task's
+`outcome_hash` and `proof_hash`, each use's Proof against its commit, `R`'s Proof and its
+index (`check_session_index`) once committed; for an agent with token access, the answer
+against the one `R` records. A transcript that is gone is read from the agent's own Proof
+by a Challenge (§12.2) and verified the same way. A record that does not match turns the
+turn's integrity red and flags the conversation. Commits, which do not change once made,
+are kept in the instance's memory; the records are read again at every read.
+
+**Turns, stop, and a principal who leaves.** A turn runs inside the `POST turns` request
+(response streaming); its views are rebuilt from storage, so a `GET` from any instance
+follows it (reading the table at most once a second). A stop from another request sets
+the session's stop flag. Closing the stream does not stop the turn: it runs on in its
+request, and the runtime (`atp.construct.lambda_runtime`) waits for it before taking
+the next invocation (`ConstructApp.settle`); if the instance is ended, the turn's lease
+passes and the `session_turn` event ends it from its journal as interrupted, and the
+next read of the conversation shows it so.
+
+**Under Lambda.** The paths `/<ConstructId>/conversation/…` reach the function through the
+REST API's `{proxy+}` resource (`ANY`) and the streaming integration, the same as every
+other path; binary media `*/*` passes request bodies as their bytes, and the streamed
+HTTP integration format carries the fonts unchanged (a buffered integration answers them
+in base64). The runtime role needs nothing more: `GetItem`/`PutItem` on its keys of the
+table, and its prefix of the bucket.
+
+**What the platform passes.** The Exchange passes `OrganizationId`, `ConsoleUrl`,
+`ExchangePublicUrl` (when its public base differs from `ExchangeUrl`), and
+`ConversationAgents` to the Construct stack; the owner is `UserId`. `ConversationAgents`
+is `{"name", "did", "url", "transport"}` for an ATP agent, or `{"name", "url",
+"transport", "token": {"label", "lenient"}}` for an agent with token access (a token is
+issued for each turn; `lenient` is honored only when the Construct has a lenient
+address, else the token is strict), each with optional `"grants": [{"cmd", "pol"}]`
+(default `[{"cmd": "/"}]`, every server); the first agent is the one offered. On one
+computer, the host passes the same as environment variables (`deploy/local/LOCAL.md`).
+
+**Vendoring.** The page's files are `src/atp/construct/conversation_ui/`, copied
+unchanged from aiquilibria-desktop's `app/ui/app` with `SOURCE` (the commit and the
+SHA-256 of each file). A change to the page is made there and synced:
+`python scripts/sync_conversation_ui.py --repo <checkout>`; `--check` verifies the
+vendored files (the tests run it; with `ATP_DESKTOP_REPO`, also against the checkout).
 
 ## Attaching a shell
 

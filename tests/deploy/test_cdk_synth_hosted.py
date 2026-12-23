@@ -159,7 +159,13 @@ def test_parameters(org: dict[str, Any], user: dict[str, Any], construct: dict[s
         "ProofTtlSeconds",
         "RegistrarArn",
         "LenientHostname",
+        "OrganizationId",
+        "ConsoleUrl",
+        "ExchangePublicUrl",
+        "ConversationAgents",
     }
+    for name in ("OrganizationId", "ConsoleUrl", "ExchangePublicUrl", "ConversationAgents"):
+        assert construct["Parameters"][name]["Default"] == ""  # in place within contract v5
     assert construct["Parameters"]["ImageUri"]["Default"] == IMAGE
 
 
@@ -898,6 +904,14 @@ def test_function(construct: dict[str, Any]) -> None:
     assert env["ATP_PARAMETER_PREFIX"] == {"Fn::Sub": "/atp/${UserId}/${ConstructId}/"}
     assert env["ATP_KMS_KEY_ID"] == {"Ref": "UserKeyArn"}
     assert env["ATP_PROOF_TTL_SECONDS"] == {"Ref": "ProofTtlSeconds"}
+    # The conversation page (atp.construct.conversation.ConversationConfig.from_env).
+    assert env["ATP_CONSTRUCT_ID"] == {"Ref": "ConstructId"}
+    assert env["ATP_CONSTRUCT_OWNER_TYPE"] == "user"
+    assert env["ATP_CONSTRUCT_OWNER_USER_ID"] == {"Ref": "UserId"}
+    assert env["ATP_ORGANIZATION_ID"] == {"Ref": "OrganizationId"}
+    assert env["ATP_CONSOLE_URL"] == {"Ref": "ConsoleUrl"}
+    assert env["ATP_EXCHANGE_PUBLIC_URL"] == {"Ref": "ExchangePublicUrl"}
+    assert env["ATP_CONSTRUCT_AGENTS"] == {"Ref": "ConversationAgents"}
     assert env["ATP_SCHEDULER_GROUP"] == {"Fn::Sub": "atp-${ConstructId}"}
     assert env["ATP_ROUTES"] == {"Ref": "Routes"}
     assert env["ATP_CONSTRUCT_NAME"] == {
