@@ -508,3 +508,24 @@ def test_streamed_response_passes_through_unbuffered(host: HostUnderTest) -> Non
         assert chunks[-1][0] >= 1.4
     finally:
         upstream.stop()
+
+
+def test_construct_process_is_told_who_it_is(host: HostUnderTest) -> None:
+    setup_org(host)
+    user = setup_user(host)
+    host.host.console_url = "http://localhost:3000"
+    body = {"user_id": ALICE, "user_key": user["signing_key"], "routes": json.dumps(ROUTES)}
+    body["name"] = "Gateway"
+    body["agents"] = [{"did": "did:web:agent.example", "url": "https://agent.example"}]
+    write_json(
+        host.data_dir / "orgs" / ORG / "constructs" / "g1" / "construct.json",
+        {**body, "construct_id": "g1", "agents": json.dumps(body["agents"])},
+    )
+    env = host.host.construct_env(ORG, "g1")
+    assert env["ATP_CONSTRUCT_URL"] == f"https://{HOSTNAME}:8443/g1"
+    assert env["ATP_CONSTRUCT_OWNER_USER_ID"] == ALICE
+    assert env["ATP_CONSTRUCT_OWNER_TYPE"] == "user"
+    assert env["ATP_ORGANIZATION_ID"] == ORG
+    assert env["ATP_CONSTRUCT_NAME"] == "Gateway"
+    assert env["ATP_CONSOLE_URL"] == "http://localhost:3000"
+    assert json.loads(env["ATP_CONSTRUCT_AGENTS"])[0]["did"] == "did:web:agent.example"

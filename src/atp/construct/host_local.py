@@ -371,8 +371,12 @@ class ConstructRuntime:
                 self.registration = await self.construct.start(self.name, url=self.url)
                 try:
                     await self.construct.recover_streams()
+                    # This process alone serves the Construct's state: a turn a
+                    # stopped process left under way ends now, as interrupted
+                    # (spec §7.8), as `atp-construct serve` does.
+                    await self.construct.sessions.recover(orphaned=True)
                 except Exception as e:  # noqa: BLE001 - logged, the Construct still serves
-                    logger.warning(f"Recovering open streams failed: {e}")
+                    logger.warning(f"Recovering open streams and sessions failed: {e}")
             return self.registration
 
     def registration_result(self) -> dict[str, Any]:
@@ -488,7 +492,15 @@ def build_runtime(
         scheduler=scheduler,
         # Local servers need a process on the principal's computer: refused here.
         routes=routes_from_config(json.loads(conf.get("routes") or "[]"), local_servers=False),
-        settings=Settings(lenient_hosts=(lenient,) if lenient else ()),
+        settings=Settings(
+            lenient_hosts=(lenient,) if lenient else (),
+            hold_seconds=float(os.environ.get("ATP_HOLD_SECONDS", "5")),
+            stream_lease_seconds=float(os.environ.get("ATP_STREAM_LEASE_SECONDS", "900")),
+            session_idle_seconds=float(os.environ.get("ATP_SESSION_IDLE_SECONDS", "300")),
+            session_turn_seconds=float(os.environ.get("ATP_SESSION_TURN_SECONDS", "600")),
+            session_poll_seconds=float(os.environ.get("ATP_SESSION_POLL_SECONDS", "0.25")),
+            max_session_turns=int(os.environ.get("ATP_MAX_SESSION_TURNS", "1000")),
+        ),
         proof_prefix=f"proofs/{construct_id}/",
     )
     return ConstructRuntime(
@@ -710,6 +722,7 @@ class ConstructHost:
         console_origins: Sequence[str] = (),
         child_command: Sequence[str] | None = None,
         log_level: str = "warning",
+        console_url: str = "",
     ):
         self.data_dir = Path(data_dir).expanduser()
         self.exchange_url = exchange_url.rstrip("/")
@@ -722,6 +735,7 @@ class ConstructHost:
             child_command or [sys.executable, "-m", "atp.construct.host_local"]
         )
         self.log_level = log_level
+        self.console_url = console_url.rstrip("/")
         self.children: dict[tuple[str, str], Child] = {}
         self._client: httpx.AsyncClient | None = None
         self._starting: asyncio.Future[Any] | None = None
@@ -1008,6 +1022,11 @@ class ConstructHost:
             "release": str(body.get("release") or ""),
             "serving": bool((current or {}).get("serving", True)),
         }
+        # Optional: the Construct's agents (JSON, as the Exchange records them),
+        # passed to its process for its conversation page.
+        if isinstance(body.get("agents"), str | list):
+            agents = body["agents"]
+            value["agents"] = agents if isinstance(agents, str) else json.dumps(agents)
         changed = current is None or any(current.get(k) != v for k, v in value.items())
         if changed:
             value["updated_at"] = _stamp()
@@ -1112,6 +1131,32 @@ class ConstructHost:
                 await asyncio.wait_for(child.ready.wait(), START_TIMEOUT)
         return child
 
+    def construct_env(self, org: str, construct_id: str) -> dict[str, str]:
+        """
+        What a Construct's process is told about itself, beside its unit (for the
+        conversation page: who may open it, and its address, the grant's audience).
+        """
+        conf = self.construct_conf(org, construct_id) or {}
+        o = self.org(org) or {}
+        env = {
+            "ATP_CONSTRUCT_ID": construct_id,
+            "ATP_CONSTRUCT_NAME": str(conf.get("name") or construct_id),
+            "ATP_CONSTRUCT_URL": construct_url(
+                o.get("hostname", ""), self.public_port, construct_id
+            ),
+            "ATP_CONSTRUCT_OWNER_TYPE": str(conf.get("owner_type") or "user"),
+            "ATP_CONSTRUCT_OWNER_USER_ID": str(conf.get("user_id") or ""),
+            "ATP_ORGANIZATION_ID": org,
+            "ATP_CONSTRUCT_LENIENT_HOSTS": str(conf.get("lenient_hostname") or ""),
+        }
+        if self.console_url:
+            env["ATP_CONSOLE_URL"] = self.console_url
+        if o.get("exchange_url"):
+            env["ATP_EXCHANGE_PUBLIC_URL"] = str(o["exchange_url"])
+        if conf.get("agents"):
+            env["ATP_CONSTRUCT_AGENTS"] = str(conf["agents"])
+        return env
+
     async def start(self, org: str, construct_id: str) -> Child:
         """Start the Construct's process and wait until it answers."""
         files = self.files(org)
@@ -1127,6 +1172,7 @@ class ConstructHost:
         child.token = token_source.token_urlsafe(32)
         env = {k: v for k, v in os.environ.items() if k != ADMIN_TOKEN_ENV}
         env[CONTROL_TOKEN_ENV] = child.token
+        env.update(self.construct_env(org, construct_id))
         env["PYTHONUNBUFFERED"] = "1"
         command = self.child_command + [
             "construct",
@@ -1651,6 +1697,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             if o.strip()
         ],
         log_level=args.log_level,
+        console_url=os.environ.get("ATP_CONSOLE_URL", ""),
     )
     if host.admin_token is None:
         print(f"{PROG}: the admin API is off ({ADMIN_TOKEN_ENV} is not set)", file=sys.stderr)
