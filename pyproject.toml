@@ -19,6 +19,8 @@ dependencies = [
 atp-construct = "atp.construct.cli:main"
 # The Proof archive of local Constructs on one computer (atp.construct.archive_local).
 atp-archive = "atp.construct.archive_local:main"
+# Hosted Constructs on one computer: the local host supervisor (atp.construct.host_local).
+atp-construct-host = "atp.construct.host_local:main"
 
 [project.optional-dependencies]
 # `atp-construct serve` and `atp-archive serve`: an ASGI server.
