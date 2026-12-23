@@ -18,7 +18,6 @@ from atp.core import ATPClient, ATPConfig, transport
 from atp.core.transport import (
     PERMITTED_GROUPS,
     TransportSecurityError,
-    client_enforces_groups,
     is_loopback,
     pq_ssl_context,
     pq_tls_support,
@@ -142,7 +141,7 @@ def certificate(tmp_path):
     key, cert = tmp_path / "key.pem", tmp_path / "cert.pem"
     subprocess.run(
         [
-            OPENSSL,
+            shutil.which("openssl") or "openssl",
             "req",
             "-x509",
             "-newkey",
@@ -210,16 +209,12 @@ def test_handshake_with_a_post_quantum_server(certificate):
     proc, port = _server(certificate, "X25519MLKEM768")
     try:
         ctx = pq_ssl_context(cafile=str(certificate[1]))
-        assert _handshake(ctx, port).startswith("TLSv1.3")
+        assert _handshake(ctx, port) == "TLSv1.3 X25519MLKEM768"
     finally:
         proc.terminate()
 
 
 @needs_pq
-@pytest.mark.skipif(
-    not client_enforces_groups(),
-    reason="the client restricts key exchange groups only on Python 3.15+ (SSLContext.set_groups)",
-)
 def test_no_handshake_with_a_classical_only_server(certificate):
     proc, port = _server(certificate, "X25519:secp256r1")
     try:
@@ -231,3 +226,67 @@ def test_no_handshake_with_a_classical_only_server(certificate):
         assert _handshake(default, port).startswith("TLSv1.3")
     finally:
         proc.terminate()
+
+
+def test_the_client_offers_only_ml_kem_groups():
+    """The client's ClientHello names no classical group, so no server can choose one."""
+    ctx = pq_ssl_context()
+    assert ctx.minimum_version == ssl.TLSVersion.TLSv1_3
+    groups, shares = transport.parse_client_hello_groups(transport._client_hello(ctx))
+    assert groups == [transport.GROUP_CODES["X25519MLKEM768"]]
+    assert shares == groups
+
+
+def test_a_group_that_cannot_be_set_is_refused(monkeypatch):
+    def refuse(self, groups):
+        raise ssl.SSLError("unknown group")
+
+    monkeypatch.setattr(ssl.SSLContext, "set_groups", refuse)
+    with pytest.raises(TransportSecurityError, match="could not be set"):
+        pq_ssl_context()
+
+
+def _python_server(certificate, groups: str):
+    """A TLS 1.3 server in this process (Python's ssl), key exchange restricted to ``groups``."""
+    import threading
+
+    key, cert = certificate
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    context.load_cert_chain(str(cert), str(key))
+    context.set_groups(groups)
+    listener = socket.create_server(("127.0.0.1", 0))
+    chosen: list[str | None] = []
+
+    def serve() -> None:
+        while True:
+            try:
+                raw, _ = listener.accept()
+            except OSError:
+                return
+            try:
+                with context.wrap_socket(raw, server_side=True) as tls:
+                    chosen.append(tls.group())
+            except (ssl.SSLError, OSError):
+                chosen.append(None)
+
+    threading.Thread(target=serve, daemon=True).start()
+    return listener, chosen
+
+
+@pytest.mark.skipif(not pq_tls_support()[0], reason="needs ML-KEM: " + ssl.OPENSSL_VERSION)
+def test_the_client_never_negotiates_without_ml_kem(certificate):
+    """Against a Python server: ML-KEM when it accepts it, no connection when it does not."""
+    ctx = pq_ssl_context(cafile=str(certificate[1]))
+    listener, chosen = _python_server(certificate, "X25519MLKEM768:X25519")
+    try:
+        port = listener.getsockname()[1]
+        assert _handshake(ctx, port) == "TLSv1.3 X25519MLKEM768"
+    finally:
+        listener.close()
+    listener, chosen = _python_server(certificate, "X25519:secp256r1")
+    try:
+        with pytest.raises(ssl.SSLError):
+            _handshake(ctx, listener.getsockname()[1])
+    finally:
+        listener.close()

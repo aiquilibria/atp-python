@@ -21,18 +21,11 @@ Requirements:
   (``offered_groups``). ``pq_tls_support`` and ``pq_ssl_context`` refuse a
   configuration that does not offer it, naming the crypto policy as the likely cause.
 
-Note on enforcement:
-
-* On Python 3.15 and later, the client restricts key exchange to the chosen ML-KEM
-  groups with ``SSLContext.set_groups``, so it refuses a server without ML-KEM.
-* On earlier Pythons the ``ssl`` module offers no way to restrict key exchange
-  groups. The client then uses OpenSSL's default groups, which from OpenSSL 3.5
-  offer X25519MLKEM768 first, so it negotiates ML-KEM with every server that
-  supports it. Enforcement rests with the server: ATP servers accept only ML-KEM
-  key exchange (§7.7), and TLS 1.3 binds the negotiated group into the signed
-  handshake, so an attacker in the path cannot downgrade it. What the client does
-  not do on these Pythons is refuse a non-compliant server that still accepts
-  classical key exchange.
+Enforcement: the SDK requires Python 3.15, whose ``SSLContext.set_groups`` restricts
+key exchange to the chosen ML-KEM groups, so the client offers nothing else and
+refuses a server that does not accept ML-KEM (the handshake fails). It never falls
+back: without OpenSSL 3.5, or with a configuration that does not offer the group, it
+builds no context at all.
 
 Deployments that configure TLS another way (for example an OpenSSL configuration
 file with ``Groups = X25519MLKEM768``) pass that context as
@@ -242,11 +235,6 @@ def pq_tls_support() -> tuple[bool, str]:
     return True, "ok"
 
 
-def client_enforces_groups() -> bool:
-    """Whether the client can itself refuse key exchange without ML-KEM (Python 3.15+)."""
-    return hasattr(ssl.SSLContext, "set_groups")
-
-
 def pq_ssl_context(
     groups: Iterable[str] = DEFAULT_GROUPS,
     *,
@@ -254,8 +242,9 @@ def pq_ssl_context(
 ) -> ssl.SSLContext:
     """
     A client ``SSLContext`` for ATP transport (spec §7.7): certificate and hostname
-    verification, TLS 1.3 only, and ML-KEM key exchange — restricted to ``groups``
-    on Python 3.15 and later, OpenSSL's defaults (X25519MLKEM768 first) before that.
+    verification, TLS 1.3 only, and key exchange restricted to the ML-KEM ``groups``
+    (``SSLContext.set_groups``): the client offers no classical group, so it never
+    negotiates a key exchange without ML-KEM.
 
     Args:
         groups: Key exchange groups, each one of ``PERMITTED_GROUPS``.
@@ -281,18 +270,20 @@ def pq_ssl_context(
         cafile = certifi.where()
     context = ssl.create_default_context(cafile=cafile)
     context.minimum_version = ssl.TLSVersion.TLSv1_3
-    if client_enforces_groups():
-        context.set_groups(":".join(chosen))  # type: ignore[attr-defined]
-        if not any(GROUP_CODES[g] in offered_groups(context) for g in chosen):
-            raise TransportSecurityError(
-                "ATP requires TLS 1.3 with X25519MLKEM768 (spec §7.7), but "
-                + _policy_reason("the TLS context")
-            )
-    else:
-        logger.debug(
-            "Python %s has no SSLContext.set_groups; using OpenSSL's default groups "
-            "(X25519MLKEM768 first) and relying on the server to require ML-KEM",
-            ".".join(map(str, __import__("sys").version_info[:3])),
+    try:
+        context.set_groups(":".join(chosen))
+    except ssl.SSLError as e:
+        raise TransportSecurityError(
+            "ATP requires TLS 1.3 with X25519MLKEM768 (spec §7.7), but the key exchange "
+            f"groups {chosen} could not be set: {e}"
+        ) from e
+    offered = offered_groups(context)
+    if any(code not in {GROUP_CODES[g] for g in PERMITTED_GROUPS} for code in offered) or not any(
+        GROUP_CODES[g] in offered for g in chosen
+    ):
+        raise TransportSecurityError(
+            "ATP requires TLS 1.3 with X25519MLKEM768 (spec §7.7), but "
+            + _policy_reason("the TLS context")
         )
     return context
 
@@ -310,7 +301,6 @@ __all__ = [
     "GROUP_CODES",
     "TransportSecurityError",
     "X25519MLKEM768",
-    "client_enforces_groups",
     "is_loopback",
     "offered_groups",
     "parse_client_hello_groups",
