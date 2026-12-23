@@ -155,6 +155,7 @@ class HttpRequest:
     headers: dict[str, str] = field(default_factory=dict)
     body: bytes = b""
     host: str | None = None  # the hostname it arrived on (default: the Host header)
+    query: str = ""  # the query string, without "?" (never logged: it may carry an id)
 
     @property
     def hostname(self) -> str | None:

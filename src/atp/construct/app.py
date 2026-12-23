@@ -67,6 +67,8 @@ import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from typing import Any, Protocol
 
+from atp.construct.conversation import PATH as CONVERSATION_PATH
+from atp.construct.conversation import Conversations
 from atp.construct.ports import HttpRequest, HttpResponse
 from atp.construct.runtime import (
     DENIED,
@@ -249,6 +251,10 @@ class ConstructApp:
         challenge_policy: Optional policy that may bar registered challengers (§12.2).
         base_path: The path under which the Construct is served (``/<construct-id>``
             when Constructs share a hostname); the endpoints are below it.
+        conversations: The conversation page and its API at ``/conversation``
+            (``atp.construct.conversation``): ``None`` (the default) configures them
+            from the environment when first asked (``conversations_from_env``; not
+            configured: ``/conversation`` answers 404), ``False`` serves none.
     """
 
     def __init__(
@@ -257,11 +263,32 @@ class ConstructApp:
         *,
         challenge_policy: ChallengePolicy | None = None,
         base_path: str = "",
+        conversations: Conversations | bool | None = None,
     ):
         self.construct = construct
         self.challenge_policy = challenge_policy
         self.base_path = base_path
         self._challenges: ChallengeHandler | None = None
+        self._conversations: Conversations | bool | None = conversations
+
+    @property
+    def conversations(self) -> Conversations | None:
+        """The conversation page and API, or ``None`` when the Construct serves none."""
+        if self._conversations is None:
+            from atp.construct.conversation import conversations_from_env
+
+            self._conversations = conversations_from_env(self.construct) or False
+        found = self._conversations
+        return found if isinstance(found, Conversations) else None
+
+    async def settle(self) -> None:
+        """
+        Wait for the work a request started that must end before its instance may be
+        frozen (a conversation's turn whose stream the principal left): a per-request
+        host (``atp.construct.lambda_runtime``) calls it after each answer.
+        """
+        if isinstance(self._conversations, Conversations):
+            await self._conversations.settle()
 
     @property
     def heartbeat(self) -> float | None:
@@ -283,6 +310,14 @@ class ConstructApp:
         """A scheduled event (see ``Construct.handle_event``)."""
         return await self.construct.handle_event(event)
 
+    def _below(self, path: str, base_path: str | None) -> str:
+        """``path`` relative to the base path, as sent (trailing slash kept)."""
+        base = (self.base_path if base_path is None else base_path).rstrip("/")
+        path = path or "/"
+        if base and (path == base or path.startswith(base + "/")):
+            path = path[len(base) :]
+        return path or "/"
+
     def endpoint(self, path: str, base_path: str | None = None) -> str:
         """``path`` relative to the base path (``/`` for the base path itself)."""
         base = (self.base_path if base_path is None else base_path).rstrip("/")
@@ -293,6 +328,15 @@ class ConstructApp:
 
     async def handle(self, request: HttpRequest, *, base_path: str | None = None) -> HttpResponse:
         """Answer one inbound call (``base_path`` overrides the app's)."""
+        conversations = self.conversations
+        base = self.base_path if base_path is None else base_path
+        if not base and conversations is not None:
+            base = conversations.base_path  # served behind a proxy that keeps the path
+        below = self._below(request.path, base)
+        if below == CONVERSATION_PATH or below.startswith(CONVERSATION_PATH + "/"):
+            if conversations is None:
+                return _json(404, {"error": {"code": "not_found", "message": "Not found"}})
+            return await conversations.handle(request, below)
         if request.method.upper() != "POST":
             return _json(405, {"error": {"code": INVALID_REQUEST, "message": "POST only"}})
         lenient = self.construct.settings.is_lenient(request.hostname)
@@ -684,7 +728,10 @@ def asgi(app: HttpApp) -> Any:
             if not event.get("more_body"):
                 break
         headers = {k.decode("latin-1"): v.decode("latin-1") for k, v in scope["headers"]}
-        response = await app.handle(HttpRequest(scope["method"], scope["path"], headers, body))
+        query = scope.get("query_string", b"").decode("latin-1")
+        response = await app.handle(
+            HttpRequest(scope["method"], scope["path"], headers, body, query=query)
+        )
         await send(
             {
                 "type": "http.response.start",

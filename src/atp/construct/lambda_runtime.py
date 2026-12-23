@@ -150,7 +150,12 @@ async def answer(api: RuntimeApi, invocation: Invocation, app: ConstructApp) -> 
     event = invocation.event
     if isinstance(event, dict) and is_http_event(event):
         response = await http_response(event, app)
-        await api.stream(invocation.request_id, http_chunks(response), HTTP_INTEGRATION)
+        try:
+            await api.stream(invocation.request_id, http_chunks(response), HTTP_INTEGRATION)
+        finally:
+            # A conversation's turn runs on after its principal left its stream: it is
+            # recorded before the instance may be frozen (the next invocation/next).
+            await app.settle()
         return
     lines = None
     if isinstance(event, dict) and event.get(EVENT) not in (REGISTER_EVENT, CHANGE_KEY_EVENT):

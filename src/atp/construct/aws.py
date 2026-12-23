@@ -40,6 +40,7 @@ import time
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import urlencode
 
 import boto3
 from botocore.exceptions import ClientError
@@ -727,14 +728,26 @@ def _http_request(event: dict[str, Any]) -> HttpRequest:
     context = event.get("requestContext") or {}
     if "httpMethod" in event:  # API Gateway REST API, Lambda proxy integration (1.0)
         method, path = str(event["httpMethod"]), str(event.get("path") or "/")
+        multi = event.get("multiValueQueryStringParameters") or {}
+        single = event.get("queryStringParameters") or {}
+        pairs = [(str(k), str(v)) for k, vs in multi.items() for v in (vs or [])] or [
+            (str(k), str(v)) for k, v in single.items() if v is not None
+        ]
+        query = urlencode(pairs)
     else:  # a Lambda function URL (2.0)
         method = context.get("http", {}).get("method", "POST")
         path = str(event.get("rawPath", "/"))
+        query = str(event.get("rawQueryString") or "")
     # The hostname the request arrived on, as the platform saw it (the custom domain,
     # whose TLS handshake and Host header API Gateway matched in STRICT mode).
     host = context.get("domainName")
     return HttpRequest(
-        method, path, _header_values(event), raw, str(host) if isinstance(host, str) else None
+        method,
+        path,
+        _header_values(event),
+        raw,
+        str(host) if isinstance(host, str) else None,
+        query=query,
     )
 
 
@@ -789,11 +802,16 @@ async def handle_lambda_event(
         body = response.body
         if response.stream is not None:  # answered whole (a buffered integration)
             body = b"".join([chunk async for chunk in response.stream])
+        await app.settle()
+        try:
+            text, encoded = body.decode("utf-8"), False
+        except UnicodeDecodeError:  # a font of the conversation page, say
+            text, encoded = base64.b64encode(body).decode("ascii"), True
         return {
             "statusCode": response.status,
             "headers": response.headers,
-            "body": body.decode("utf-8"),
-            "isBase64Encoded": False,
+            "body": text,
+            "isBase64Encoded": encoded,
         }
     if event.get(EVENT) == REGISTER_EVENT:
         return registration_result(app)
