@@ -1,7 +1,7 @@
 // A cross-implementation check of the Proof archive (atp-python's
-// atp.construct.archive_service) with atp-go's clients: construct.HTTPArchive
+// atp.construct.archive_service) with aiquilibria-desktop's clients: construct.HTTPArchive
 // uploads, challenge.Client retrieves and verifies. Run by
-// tests/construct/test_archive_cross.py from inside the atp-go repository
+// tests/construct/test_archive_cross.py from inside the aiquilibria-desktop repository
 // (go run <this file>), with the addresses of a local Exchange and archive:
 //
 //	ATP_TEST_EXCHANGE_URL  the Exchange (plain HTTP on this host)
@@ -20,11 +20,11 @@ import (
 	"os"
 	"time"
 
-	"github.com/aiquilibria/atp-go/challenge"
-	"github.com/aiquilibria/atp-go/construct"
-	"github.com/aiquilibria/atp-go/exchange"
-	"github.com/aiquilibria/atp-go/keys"
-	"github.com/aiquilibria/atp-go/proof"
+	"github.com/aiquilibria/aiquilibria-desktop/challenge"
+	"github.com/aiquilibria/aiquilibria-desktop/construct"
+	"github.com/aiquilibria/aiquilibria-desktop/exchange"
+	"github.com/aiquilibria/aiquilibria-desktop/keys"
+	"github.com/aiquilibria/aiquilibria-desktop/proof"
 )
 
 type system struct {

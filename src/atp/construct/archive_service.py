@@ -13,7 +13,7 @@ challenger verifies against the committed Proof Sketch.
 
 ==============================  =====================================================
 ``PUT {url}/proofs/{task_id}``  store a Proof (the upload of ``HttpProofArchive`` and
-                                of atp-go's ``HTTPArchive``)
+                                of aiquilibria-desktop's ``HTTPArchive``)
 ``POST {url}``                  JSON-RPC ``atp.challenge`` for any system whose
                                 Proofs are stored here (spec v0.3 §12.2)
 ``GET {url}/did.json``          the archive's DID document (no keys)

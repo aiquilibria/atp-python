@@ -1,16 +1,17 @@
-"""The Proof archive against atp-go's clients (cross-implementation): atp-go's
-``construct.HTTPArchive`` uploads Proofs it built to ``ArchiveService`` served over
-HTTP on this host, and atp-go's ``challenge.Client`` retrieves and verifies them
-against the commits at a local Exchange.
+"""The Proof archive against the Go implementation's clients (cross-implementation):
+aiquilibria-desktop's ``construct.HTTPArchive`` uploads Proofs it built to
+``ArchiveService`` served over HTTP on this host, and its ``challenge.Client``
+retrieves and verifies them against the commits at a local Exchange.
 
-Skipped unless ``ATP_GO_REPO`` names a checkout of atp-go and ``go`` is installed::
+Skipped unless ``ATP_GO_REPO`` names a checkout of aiquilibria-desktop and ``go`` is
+installed::
 
-    ATP_GO_REPO=~/Documents/atp-go uv run --extra dev --extra serve \\
+    ATP_GO_REPO=~/Documents/aiquilibria-desktop uv run --extra dev --extra serve \\
         pytest tests/construct/test_archive_cross.py
 
-The Go side is ``tests/go/archive_roundtrip/main.go``, run from inside the atp-go
-checkout (``go run <file>``) so that it builds against that checkout; nothing in
-atp-go is changed.
+The Go side is ``tests/go/archive_roundtrip/main.go``, run from inside the
+aiquilibria-desktop checkout (``go run <file>``) so that it builds against that
+checkout; nothing in aiquilibria-desktop is changed.
 """
 
 import json
@@ -39,7 +40,7 @@ HELPER = Path(__file__).resolve().parents[1] / "go" / "archive_roundtrip" / "mai
 
 pytestmark = pytest.mark.skipif(
     not GO_REPO or shutil.which("go") is None,
-    reason="set ATP_GO_REPO to a checkout of atp-go (and install go) to run this",
+    reason="set ATP_GO_REPO to a checkout of aiquilibria-desktop (and install go) to run this",
 )
 
 
@@ -73,7 +74,7 @@ def test_atp_go_uploads_and_challenges(tmp_path: Path) -> None:
     stored = json.loads(done.stdout)["stored"]
     assert [exchange.systems[s["system_id"]]["type"] for s in stored] == ["construct", "agent"]
     for entry in stored:
-        # What atp-go uploaded is what the archive holds, byte for byte, and what
+        # What aiquilibria-desktop uploaded is what the archive holds, byte for byte, and what
         # the Exchange holds a commit for.
         key = f"proofs/{entry['system_id']}/{entry['task_id']}"
         assert objects.get(key) == entry["proof"].encode("utf-8")

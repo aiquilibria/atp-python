@@ -1054,7 +1054,7 @@ and Challenges together, and answers `429` beyond it.
 ### The DID document
 
 `did:web:<slug>.<parent>:archive` resolves at `{archive_url}/did.json`. Neither the SDK
-nor atp-go resolves it: a receiver compares `aud` with its own DID as a string, and a
+nor aiquilibria-desktop resolves it: a receiver compares `aud` with its own DID as a string, and a
 sender takes the DID from its configuration. It is served for other resolvers, with no
 verification method (the archive holds no key and signs nothing) and two services:
 `ATPChallenge` (`{archive_url}`) and `ATPProofArchive` (`{archive_url}/proofs`).
