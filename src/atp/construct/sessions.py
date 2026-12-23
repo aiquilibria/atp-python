@@ -251,7 +251,7 @@ def session_index(record: dict[str, Any]) -> list[dict[str, Any]] | None:
     """
     try:
         tasks = record["outcome"]["result"]["response"]["tasks"]
-    except (KeyError, TypeError):
+    except KeyError, TypeError:
         return None
     return tasks if isinstance(tasks, list) else None
 
@@ -332,7 +332,7 @@ class Turn:
 
     def __init__(
         self,
-        sessions: "Sessions",
+        sessions: Sessions,
         session_id: str,
         seq: int,
         opened: OpenedTask,
@@ -403,7 +403,7 @@ class Turn:
         record = self.sessions.construct.task_record(self.session_id) or {}
         return record.get("stop") == self.seq
 
-    async def events(self) -> AsyncGenerator[dict[str, Any], None]:
+    async def events(self) -> AsyncGenerator[dict[str, Any]]:
         sessions, construct = self.sessions, self.sessions.construct
         settings = construct.settings
         agent = self.opened.agent
@@ -507,7 +507,7 @@ class Turn:
 
 
 def _answer_of(
-    invoked: "asyncio.Future[Any]",
+    invoked: asyncio.Future[Any],
     agent: AgentTarget,
     stream: UseStream,
     abort_reason: str | None,
@@ -534,7 +534,7 @@ def _answer_of(
 class Sessions:
     """The sessions of a ``Construct`` (``construct.sessions``); see the module docstring."""
 
-    def __init__(self, construct: "Construct"):
+    def __init__(self, construct: Construct):
         self.construct = construct
         self.instance = uuid.uuid4().hex  # this process, as the owner of the turns it runs
 

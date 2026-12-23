@@ -666,3 +666,65 @@ async def test_the_lambda_handler_delivers_the_idle_event(gateway, standin, cloc
     clock.advance(61)
     assert await aws.handle_lambda_event(dict(event), gateway.app) == {"closed": True}
     committed_sketch(exchange, construct.system_id, session)
+
+
+def test_a_standin_agent_serves_tls_with_ml_kem_only(tmp_path):
+    """examples/standin_agents/token_agent.py as a process with --tls-cert: an answer over
+    TLS 1.3 with X25519MLKEM768, and the alert insufficient_security for a client that
+    offers no ML-KEM group (spec §7.7)."""
+    pytest.importorskip("uvicorn")
+    import socket
+    import ssl
+    import subprocess
+    import time
+
+    from atp.core.transport import pq_ssl_context
+    from tests._tls import write_certificate
+
+    from ._served import free_port
+
+    key, cert = write_certificate(tmp_path)
+    port = free_port()
+    script = Path(__file__).parents[2] / "examples" / "standin_agents" / "token_agent.py"
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            str(script),
+            "--port",
+            str(port),
+            "--tls-cert",
+            cert,
+            "--tls-key",
+            key,
+            "--delay",
+            "0",
+            "--log-level",
+            "warning",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    url = f"https://localhost:{port}/"
+    try:
+        verify = pq_ssl_context(cafile=cert)
+        until = time.monotonic() + 30
+        while True:
+            try:
+                answer = httpx.post(url, json={"query": "over TLS"}, timeout=5, verify=verify)
+                break
+            except httpx.HTTPError:
+                if time.monotonic() > until or process.poll() is not None:
+                    raise
+                time.sleep(0.2)
+        assert answer.json() == {"text": "Echo: over TLS"}
+        classical = ssl.create_default_context(cafile=cert)
+        classical.minimum_version = ssl.TLSVersion.TLSv1_3
+        classical.set_groups("X25519")
+        with socket.create_connection(("localhost", port), timeout=5) as raw:
+            with pytest.raises(ssl.SSLError) as refused:
+                classical.wrap_socket(raw, server_hostname="localhost").do_handshake()
+        assert refused.value.reason == "TLSV1_ALERT_INSUFFICIENT_SECURITY"
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
