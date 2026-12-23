@@ -169,6 +169,40 @@ The Proof archive of local Constructs (`atp-archive`, `atp.construct.archive_aws
 its organization's API key for these reads (`deploy/local/LOCAL.md`,
 `deploy/aws/HOSTED.md`).
 
+### Routes and their authentication
+
+Every route the SDK serves is authenticated, or answered without authentication for a
+stated reason (`tests/construct/test_route_auth.py` probes each service without a
+credential, with paths and JSON-RPC methods taken from the dispatching code, and fails
+on any route that serves something and is not on its service's allowlist):
+
+| Service | Route | Authentication |
+|---|---|---|
+| Construct | `POST /` with `ATP-Invocation` (HTTP), A2A `message/send`/`message/stream` | signed request (§7.5) |
+| Construct | `POST /` `atp.challenge` | signed Challenge (§10, §12.2); unsigned is `-32003` |
+| Construct | `POST /mcp<cmd>` `tools/call` | signed request, or a token (`Authorization: Bearer`) |
+| Construct | `POST /mcp<cmd>` `tools/list` | the presented delegation chains or token; nothing listed without |
+| Construct | `POST /mcp<cmd>` `initialize`, `ping`, notifications | none: MCP's handshake, names no tool |
+| Construct | lenient address | MCP endpoints only, to a lenient token |
+| Construct | `GET /conversation/…` (the page's files) | none: the bundled page, no data; it opens the session |
+| Construct | `POST /conversation/api/session` | a grant signed by the Exchange, and the page's header |
+| Construct | every other `/conversation/api/…` | the page session cookie, and the page's header |
+| Construct on AWS | events other than HTTP (schedules, `register`, `change_key`) | IAM (`lambda:InvokeFunction`) |
+| Proof archive | `PUT {url}/proofs/{task_id}` | signed upload |
+| Proof archive | `POST {url}` `atp.challenge` | signed Challenge |
+| Proof archive | `GET {url}/did.json` | none: the archive's own DID document, no keys |
+| `atp-archive` | `/_admin/…` | `ATP_ARCHIVE_ADMIN_TOKEN` (off when unset) |
+| `atp-archive` | `GET /healthz` | none: liveness |
+| `atp-construct-host` | `/_admin/…` | `ATP_HOST_ADMIN_TOKEN` (off when unset) |
+| `atp-construct-host` | `PUT /_atp-host/secrets` | an upload grant; its CORS preflight carries nothing |
+| `atp-construct-host` | `/_atp-host/tls-ask` | none: tells the TLS terminator whether a hostname is served |
+| `atp-construct-host` | `GET /healthz` | none: liveness |
+| `atp-construct-host` child | `POST /_atp-host/control` | the control token, on the loopback address |
+| `atp-construct-host` child | `/_atp-host/ready` | none: on the loopback address, for the supervisor |
+
+A JSON-RPC notification (no `id`) is answered with nothing (`204`), as JSON-RPC
+requires; nothing is read or released.
+
 ## 🔌 Framework adapters
 
 ATP is deliberately framework-agnostic: an existing agent becomes an ATP participant through a
