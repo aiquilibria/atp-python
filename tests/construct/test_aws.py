@@ -1089,3 +1089,19 @@ def test_hosted_construct_refuses_local_servers(aws_env, route):
             function_arn=FUNCTION_ARN,
         )
     assert route["cmd"] in str(raised.value) and "local server" in str(raised.value)
+
+
+def test_session_settings_come_from_the_environment(aws_env):
+    construct = aws.construct_from_env(
+        hosted_env(
+            ATP_SESSION_IDLE_SECONDS="120",
+            ATP_SESSION_TURN_SECONDS="480",
+            ATP_SESSION_POLL_SECONDS="0.5",
+            ATP_MAX_SESSION_TURNS="50",
+        ),
+        clients=aws_clients(aws_env, FakeKms()),
+        function_arn=FUNCTION_ARN,
+    )
+    settings = construct.settings
+    assert (settings.session_idle_seconds, settings.session_turn_seconds) == (120.0, 480.0)
+    assert (settings.session_poll_seconds, settings.max_session_turns) == (0.5, 50)

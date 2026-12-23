@@ -2621,7 +2621,9 @@ class Construct:
         ``close_task`` (close ``R`` with the agent's ``response``, or an ``error``).
         ``agent`` is ``{"did", "url", "transport"}`` or ``{"token": {"label",
         "lenient"}, "url", "transport"}``; ``grants`` is a list of ``{"cmd", "pol",
-        "max_depth", "exp"}``; ``deadline_seconds`` defaults to 300.
+        "max_depth", "exp"}``; ``deadline_seconds`` defaults to 300. The events of
+        sessions (``session_idle``, ``session_turn``, ``session_commit``,
+        ``session_recover``, ``session_close``) go to ``Sessions.handle_event``.
         """
         kind = event.get(EVENT)
         task_id = str(event.get("task_id", ""))

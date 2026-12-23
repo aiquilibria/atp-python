@@ -493,6 +493,11 @@ def construct_from_env(
                                     none)
     ``ATP_STREAM_LEASE_SECONDS``    the longest a streamed response runs
                                     (``Settings.stream_lease_seconds``, 900)
+    ``ATP_SESSION_IDLE_SECONDS``,   sessions (``atp.construct.sessions``): idle
+    ``ATP_SESSION_TURN_SECONDS``,   period (300), a turn's default deadline (600,
+    ``ATP_SESSION_POLL_SECONDS``,   at most the stream lease), how often a running
+    ``ATP_MAX_SESSION_TURNS``       turn reads its record (0.25), turns per
+                                    session (1000)
     ==============================  ================================================
 
     ``clients`` maps service names (``dynamodb``, ``s3``, ``kms``,
@@ -538,6 +543,10 @@ def construct_from_env(
         hold_seconds=float(env.get("ATP_HOLD_SECONDS", "5")),
         lenient_hosts=lenient_hosts(env),
         stream_lease_seconds=float(env.get("ATP_STREAM_LEASE_SECONDS", "900")),
+        session_idle_seconds=float(env.get("ATP_SESSION_IDLE_SECONDS", "300")),
+        session_turn_seconds=float(env.get("ATP_SESSION_TURN_SECONDS", "600")),
+        session_poll_seconds=float(env.get("ATP_SESSION_POLL_SECONDS", "0.25")),
+        max_session_turns=int(env.get("ATP_MAX_SESSION_TURNS", "1000")),
     )
     return Construct(
         client=atp_client,

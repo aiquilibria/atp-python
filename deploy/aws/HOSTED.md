@@ -870,6 +870,59 @@ answer as received. Refusals: an unknown, expired, or invalidated token is HTTP 
 (`WWW-Authenticate: Bearer error="invalid_token"`), a call outside the permitted
 `cmd`/`pol` HTTP 403, both JSON-RPC `-32007`.
 
+## Sessions (a Task kept open)
+
+A conversation with an agent is a *session* (spec v0.3 §8.5, "A Task kept open"):
+the Construct's Task `R` stays open across the agent's invocations (*turns*) and is
+committed when it closes (`atp.construct.sessions`; README, "Sessions"). The hosted
+conversation API is built on it; this section says where its state lives and how the
+two hosting models run it.
+
+**Where the state lives.** Only in the organization's own storage, never in the
+platform's: the shared table (each item under `<construct-id>#`, `GetItem` and `PutItem`
+only, every change a conditional write) and the Proof bucket.
+
+| Item (under `<construct-id>#`) | Holds |
+|---|---|
+| `task:<R>` | the session: open or closed, its capability, the turn under way and its lease (the turn's deadline) and owner, the current turn's delegation CIDs or token hash, the uses and chain head, the stop flag, the idle period and last activity, the Task it continues and the one that continues it, the principal |
+| `turn:<R>:<n>` | each turn: state, timing, its uses, the agent Task with its evaluations and `proof_hash` (or the hash of the outcome received while the commit is unreadable), the stream's `{count, chain}`, the omission check's findings |
+| `answer:<R>:<n>` (and `.k` pieces) | an agent with token access: the answer as received, every message of it |
+| `stream:<R>.turn<n>` … | a token agent's answer in progress, each message stored before it is forwarded (§7.8) |
+| `sessions` | the register of open sessions and of held commits |
+| `commit:<R>`, `proof:<R>`, `proofs/<construct-id>/<R>` | `R`'s commit state (`pending` with `held` while an agent Task's commit cannot be read), its Proof's index and the Proof, as for every Task |
+
+**AWS (per-request Lambda).** No process lives between requests. A turn runs inside the
+request that streams it (API Gateway response streaming; a turn's deadline is at most
+`ATP_STREAM_LEASE_SECONDS`, 870). A stop may arrive in another request, on another
+instance: it sets the stop flag in `task:<R>`, which the running turn reads every
+`ATP_SESSION_POLL_SECONDS` (0.25; one strongly consistent `GetItem`), together with the
+uses its agent's calls claimed (served by other requests). Scheduled events are one-time
+EventBridge schedules (`atp-<name>`, the same role and group as the deadline events):
+
+| Event | When | What it does |
+|---|---|---|
+| `{"atp_construct": "session_idle", "task_id"}` | armed at open and at each turn's end, `ATP_SESSION_IDLE_SECONDS` (300) later; cancelled when a turn begins | closes `R` if no turn is under way and it has been idle that long, else re-arms |
+| `{"atp_construct": "session_turn", "task_id", "seq"}` | at a turn's deadline + 1 s | a turn still under way then belongs to an instance that stopped: it ends as interrupted (§7.8); the session stays open |
+| `{"atp_construct": "session_commit", "task_id"}` | after a held close, with backoff | commits `R` once every agent Task's `proof_hash` can be read |
+| `{"atp_construct": "session_recover", "orphaned": false}` | on demand | all of the above for every open session |
+| `{"atp_construct": "session_close", "task_id", "reason"}` | on demand | closes `R` now |
+
+Schedules fire to the minute, so idle close can be up to a minute late. A turn's
+delegations or token expire at its deadline; between turns no call is served.
+
+**One computer (the Exchange's local hosting provider).** One long-lived process per
+Construct, with the same stores on SQLite and files: the same code paths, the same
+events (kept by the host's scheduler across restarts). A process that starts again
+recovers: `Construct.recover_streams` also recovers sessions (turns whose lease ended end
+as interrupted, idle events are re-armed, held commits retried), and a host whose process
+alone serves a Construct's state calls `sessions.recover(orphaned=True)` to end at once
+every turn a stopped process left under way (`atp-construct serve` does).
+
+**Why a restart does not close the session.** §8.5 keeps `R` open across invocations and
+§7.8 records a broken stream as an interrupted answer; neither closes `R` because one
+invocation broke off. The interrupted turn's uses stay on `R`'s chain and are checked for
+omission; an agent Task it never named is not in `R`'s index.
+
 ## Attaching a shell
 
 A hosted Construct can attach a shell running on the member's machine: the shell MCP

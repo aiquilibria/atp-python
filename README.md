@@ -553,6 +553,81 @@ uv run --with-requirements deploy/aws/requirements.txt --extra dev python -m pyt
 > policy leaves ML-KEM out of the default groups; there `pq_tls_support()` reports why
 > and https requests raise `TransportSecurityError`.
 
+### Sessions: a Task kept open across invocations
+
+A Construct may keep its Task `R` open across the successive requests of one
+conversation (spec v0.3 §8.5, "A Task kept open"). `atp.construct.sessions`
+(`construct.sessions`, with shortcuts on `Construct`) runs such a *session*: each
+request is a *turn*, one invocation of the agent within `R`.
+
+```python
+from atp.construct import AgentTarget, Grant
+from atp.construct.sessions import SESSION_CLASSIFICATION
+
+info = await construct.open_session(
+    AgentTarget(did="did:web:…:systems:a1b2b3", url="https://agent.example.com/", transport="a2a"),
+    [Grant("/crm", pol=[["like", ".name", "contacts.*"]]), Grant("/kb")],  # R's capability
+    principal="member-42",                   # kept in the session's state, not its record
+    classification=SESSION_CLASSIFICATION,   # "conversational"; the default is unclassified
+)
+turn = await construct.begin_turn(info.task_id, "Summarize our EU accounts")  # refusals raise here
+async for event in turn.events():
+    ...  # turn_opened, message, use_started, use_committed, heartbeat, turn_result
+await construct.stop_turn(info.task_id)      # from any request or instance: a flag in R's record
+closed = await construct.close_session(info.task_id)
+later = await construct.open_session(agent, grants, continues=info.task_id)  # R' lists R first
+history = await construct.session_history(info.task_id)  # index, turns, every Proof verified
+```
+
+| Event (`type`) | Members |
+|---|---|
+| `turn_opened` | `session_id`, `seq` (from 1), `deadline`, `started_at` |
+| `message` | `seq`, `message`: the agent's message as forwarded, with `atp/stream` (`T` is `R`, counted from 1 in each turn); uncommitted until `turn_result` |
+| `use_started` | `use_id`, `cmd`, `tool`, `by` (the caller's DID, or a token agent's label), `at` |
+| `use_committed` | `use_id`, `cmd`, `tool`, `request` (as received), `outcome` (as recorded), `status`, `committed`, `commit_pending` |
+| `heartbeat` | nothing for `Settings.stream_heartbeat_seconds` |
+| `turn_result` | `session_id`, `seq`, `state` (`answered`, `failed`, `interrupted`), `response`, `outcome`, `error`, `agent_task` (`{system_uri, task_id, proof_hash}` or `null`), `verification` (`integrity`: `verified`, `compromised`, `pending`; `stream_mismatch`; `omitted`; `omission_pending`), `atp_metadata` (`responder_task_id` `R`, `stream` `{count, chain}`), `uses`, `commit` (`{session: open, turn: recorded}`), `timing` |
+
+Each turn signs fresh UCAN delegations rooted in `R` (or issues a fresh token to an agent
+with token access), within `R`'s capability and expiring with the turn
+(`deadline_seconds`, default `Settings.session_turn_seconds`); no call is served between
+turns. At each turn's end the agent's outcome is verified against its commit (§8.2), a
+streamed answer against its record (§7.8), and the omission check (§9.5) runs over the
+turn's uses; at close it runs once more over every use. A session closes on
+`close_session`, or after `idle_seconds` (default `Settings.session_idle_seconds`, 300)
+with no turn under way; `Settings.max_session_turns` (1000) caps the turns of one `R`
+(`SessionFullError`: close it and continue it).
+
+`R` is committed at close with dependencies `[R_prev, A_1, …, A_n, U_last]` and records
+the agent Tasks by id and hash, as aiquilibria-desktop does, so either implementation
+verifies the other's sessions (`check_session_index`; `tests/go/session_index`):
+
+```json
+{"result": {"response": {"tasks": [
+   {"system_uri": "https://exchange.example.com/systems/a1b2b3",
+    "task_id": "4c1f…", "proof_hash": "9f2c…(64 hex)"}]}, "actions": []},
+ "status": "success", "error": null}
+```
+
+A `proof_hash` is never null: while an agent Task's commit cannot be read, `R`'s commit
+is held (its commit state is `pending` with `held` naming the Tasks awaited) and retried
+until every hash is known. A turn in which the agent named no Task (unreachable,
+stopped, interrupted) has no entry. For an agent with token access there is no agent
+Task: `R`'s invocation input is `{"label", "permitted", "parts": []}`, its dependencies
+`[R_prev, U_last]` (or fewer), and its `outcome.result.response` is `{"answers":
+[{"request", "permitted", "outcome"}, …]}`, each turn's answer as received with every
+message of a streamed answer in its `outcome.stream`.
+
+The session's state lives only in the key-value store (`task:<R>`, `turn:<R>:<n>`,
+`answer:<R>:<n>`, the register `sessions`) and its Proofs in the object store, so the
+same code runs in a long-lived process and on a per-request host: a turn runs inside
+the request that streams it, a stop from another request sets a flag the running turn
+polls (`Settings.session_poll_seconds`), idle close is a one-time `session_idle` event
+re-armed at each turn's end, and a turn whose process stopped ends as interrupted
+(§7.8, broken streams) when its lease passes (`session_turn` event) or at startup
+(`atp-construct serve` calls `sessions.recover(orphaned=True)`); the session stays open.
+Stand-in agents for tests and local runs are in `examples/standin_agents`.
+
 ---
 
 ## 🧭 Running a Construct
