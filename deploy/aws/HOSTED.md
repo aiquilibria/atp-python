@@ -968,7 +968,9 @@ Construct's own address and nothing else),
 **The grant.** The console opens `<Url>/conversation/#grant=<grant>`; the page hands
 the grant over once. It is `base64url(claims_json) "." base64url(signature)`,
 unpadded, the signature ML-DSA-65 by the Exchange's key (`GET <ExchangeUrl>/api/v1/exchange/keys`,
-cached five minutes and read again for a `kid` not listed) over
+read with the Construct's API key, since a v0.3 Exchange serves its keys only with a
+credential, spec §11.4; cached five minutes and read again for a `kid` not listed; a key
+the Exchange refuses opens no page session, `503` `not_serving`) over
 `"aiquilibria-conversation-grant/v1\n"` and `claims_json`, which must be the claims'
 canonical JSON. The Construct refuses (`401`) a grant whose form or signature fails, whose
 `typ` is not `aiquilibria-conversation-grant` or `v` not `1`, whose `iss` is not
@@ -1124,18 +1126,18 @@ registers.
 a system of this organization when
 
 1. its DID is a system of the organization's Exchange (`ExchangeUrl`);
-2. that system's public record (`GET /systems/{id}`, served without authentication,
-   spec §12.1) has `status` `active`; and
+2. that system's record (`GET /systems/{id}`, read with the archive's Exchange API
+   key, spec §4.6, §12.1) has `status` `active`; and
 3. the record's `url` is `{archive_url}`.
 
-The archive therefore needs no Exchange API key and no list of the organization's
-systems, and a system uploads from its first Task, before the Exchange has recorded
+The archive needs no list of the organization's systems, and a system uploads from its
+first Task, before the Exchange has recorded
 which Construct it is. A removed Construct (its system deprecated, its keys retired)
 stops uploading within a minute (the record is cached for 60 seconds; a key history for
 five minutes).
 
 > **What the Exchange must guarantee.** Rule 3 identifies the organization only if no
-> other organization can register a `url` under `<slug>.<parent>`. The public record
+> other organization can register a `url` under `<slug>.<parent>`. The record
 > carries no organization, so the archive cannot check this itself: the Exchange must
 > refuse a registration (and a re-registration) whose `url` is under an organization's
 > hosted hostname unless the API key belongs to that organization. Until it does, a
@@ -1231,9 +1233,12 @@ signs for the target system (`aud` and `sub` its DID, `cmd` `/atp/challenge`, `a
 `{"task_id"}`), exactly as if the target answered itself. The archive
 
 - validates the challenger as a Construct's own handler does: `iss` is a registered
-  system of the organization's Exchange (or of one named in
-  `ATP_ARCHIVE_RECOGNIZED_EXCHANGES`; none by default), its key valid at `iat` verifies
-  the signature, and the nonce was not seen before; all before it looks for the Proof;
+  system of the organization's Exchange, its key valid at `iat` (read with the
+  archive's Exchange API key, spec §4.6) verifies the signature, and the nonce was not
+  seen before; all before it looks for the Proof. A challenger of another Exchange,
+  even one named in `ATP_ARCHIVE_RECOGNIZED_EXCHANGES`, is denied (`-32004`): the
+  archive holds no credential for that Exchange, so it cannot read the challenger's
+  keys (public reads between Exchanges belong to spec §16);
 - applies the challenge policy: by default every such challenger is answered, as for a
   hosted Construct (`ArchiveService(policy=…)` bars challengers in a custom build;
   the templates have no per-Construct policy);
@@ -1304,7 +1309,7 @@ encrypted "with the user's key". The member's key in the user stack is an ML-DSA
 (`SIGN_VERIFY`); S3 encrypts with a symmetric key, so a per-member choice would mean a
 second key per member, a user stack for members who host nothing (an organization with
 only local Constructs deploys none), and a way for the archive to learn which member a
-system belongs to, which the public record does not say. The organization template
+system belongs to, which the system's record does not say. The organization template
 therefore has one symmetric key, `ArchiveKey`, used by the archive's role alone and only
 through S3 (`kms:ViaService`); the account administers the key but cannot decrypt with
 it, so no other principal of the account reads a stored Proof. What is given up: members
@@ -1329,10 +1334,32 @@ no member's key admits it) may:
 - `kms:Decrypt`, `kms:GenerateDataKey` on `ArchiveKey`, through S3 only;
 - `dynamodb:GetItem`, `PutItem` on the shared table, only for keys `archive#…`
   (`dynamodb:LeadingKeys`; no Construct is named `archive`);
+- `ssm:GetParameter` on one parameter, `/atp/archive/exchange-api-key`
+  (`ATP_API_KEY_PARAMETER`), its Exchange API key (below);
 - write its logs.
 
-It has no signing key, no parameter, and no Exchange API key: it reads the Exchange's
-public records only.
+It has no signing key, and no other parameter.
+
+**The archive's Exchange credential.** A v0.3 Exchange serves a system's key history,
+DID document, and record only with a credential (spec §4.6), and the archive reads all
+three to verify every upload and Challenge. Its credential is an Exchange API key of the
+organization, which **the Exchange writes** as the `SecureString` parameter
+`/atp/archive/exchange-api-key` (the organization template's output
+`ArchiveApiKeyParameterName`; CloudFormation cannot create a `SecureString`, and a
+template never holds a secret), in the organization's account, with the AWS managed key
+`aws/ssm`, when it provisions the organization unit, and again when it rotates the key.
+Least privilege: the key is used for reads only (key histories, records, and the
+archive's own commit lookups of `GET /systems/{id}/tasks/{task_id}/commit`); an Exchange
+that can scope a key should issue one that reads and does nothing else, and one that is
+not a member's personal key (the archive acts for the organization, and a member who
+leaves must not take the archive's access along). The function reads the parameter when
+an instance starts and again every `ATP_PARAMETER_CACHE_SECONDS` (default 300), so a
+rotated key is picked up within five minutes; it never logs the key.
+
+Until the parameter exists, or while the Exchange refuses the key, the archive refuses
+every upload and every Challenge it cannot verify, with `503` and `-32005`, and logs why;
+it never stores or answers anything unverified. A local Construct's uploads are retried
+(`503` is retryable).
 
 **Limits.** A Proof of at most 4 MiB: it passes through API Gateway into a Lambda
 event (6 MB, base64) and back in a Challenge's answer. The function answers `413` up to

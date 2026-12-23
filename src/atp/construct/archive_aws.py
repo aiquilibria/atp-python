@@ -18,8 +18,14 @@ Records and nonces         the organization's table, under the keys ``archive#โ€
 The function's role may get objects of that bucket, by version too, and put them
 with a retention date, use that KMS key through S3, and get and put its own items of the table:
 nothing else. It cannot delete a Proof or a version of one, and no one can before
-the retention date. It holds no signing key and no Exchange API key
-(``PublicExchange``).
+the retention date. It holds no signing key. It reads the Exchange with one API key,
+the organization's archive credential, a ``SecureString`` the Exchange writes at
+``/atp/archive/exchange-api-key`` (``ATP_API_KEY_PARAMETER``; the role may get that
+parameter and no other): a v0.3 Exchange serves key histories and system records only
+with a credential (spec ยง4.6). Without it the archive starts, logs the error, and
+refuses every upload and Challenge (503, ``-32005``), reading the parameter again at
+the next invocation; with it, again every ``ATP_PARAMETER_CACHE_SECONDS`` (a rotated
+key is picked up).
 
 The container image is the Construct's; this module is the archive function's entry
 point (``python -m atp.construct.archive_aws``), a client of the Lambda Runtime API
@@ -32,6 +38,7 @@ import base64
 import json
 import logging
 import os
+import time
 from collections.abc import Mapping
 from typing import Any
 
@@ -42,9 +49,15 @@ from atp.construct.archive_service import (
     MAX_PROOF_BYTES,
     ArchiveService,
     ArchiveSettings,
-    PublicExchange,
+    ExchangeReader,
 )
-from atp.construct.aws import DynamoKeyValueStore, S3ObjectStore, _http_request, is_http_event
+from atp.construct.aws import (
+    DynamoKeyValueStore,
+    ParameterStoreSecrets,
+    S3ObjectStore,
+    _http_request,
+    is_http_event,
+)
 from atp.construct.lambda_runtime import RuntimeApi
 
 logger = logging.getLogger(__name__)
@@ -79,9 +92,18 @@ def service_from_env(
                                          Exchanges whose systems may challenge
     ``ATP_ARCHIVE_SYSTEM_URI_BASE``      the base of the Exchange's System URIs, when
                                          it is not ``ATP_EXCHANGE_URL``
+    ``ATP_API_KEY_PARAMETER``            Parameter Store name of the archive's
+                                         Exchange API key, a ``SecureString``
+                                         (``/atp/archive/exchange-api-key``)
+    ``ATP_API_KEY``                      the key itself (development; the parameter
+                                         is preferred)
     ===================================  ============================================
 
-    ``clients`` maps ``dynamodb`` and ``s3`` to boto3 clients (default: new clients).
+    A missing parameter (the Exchange has not written it yet) leaves the archive
+    without a credential: it refuses what it cannot verify.
+
+    ``clients`` maps ``dynamodb``, ``s3``, and ``ssm`` to boto3 clients (default: new
+    clients). The key is never logged.
     """
     env = os.environ if env is None else env
     clients = dict(clients or {})
@@ -100,10 +122,24 @@ def service_from_env(
     recognized = [
         e.strip() for e in env.get("ATP_ARCHIVE_RECOGNIZED_EXCHANGES", "").split(",") if e.strip()
     ]
+    api_key = env.get("ATP_API_KEY") or None
+    if not api_key and env.get("ATP_API_KEY_PARAMETER"):
+        try:
+            api_key = ParameterStoreSecrets(client=client("ssm"), ttl=0).get(
+                env["ATP_API_KEY_PARAMETER"]
+            )
+        except KeyError:
+            logger.error(
+                f"The archive's Exchange API key parameter {env['ATP_API_KEY_PARAMETER']} "
+                "does not exist (yet)"
+            )
+            api_key = None
     return ArchiveService(
         settings,
-        PublicExchange(
-            env["ATP_EXCHANGE_URL"], system_uri_base=env.get("ATP_ARCHIVE_SYSTEM_URI_BASE") or None
+        ExchangeReader(
+            env["ATP_EXCHANGE_URL"],
+            system_uri_base=env.get("ATP_ARCHIVE_SYSTEM_URI_BASE") or None,
+            api_key=api_key,
         ),
         S3ObjectStore(
             env["ATP_BUCKET"],
@@ -139,10 +175,25 @@ async def handle_event(event: Any, service: ArchiveService) -> dict[str, Any]:
 _service: ArchiveService | None = None
 
 
+_built_at = 0.0
+
+
 def _instance() -> ArchiveService:
-    global _service
-    if _service is None:
+    """
+    The archive of this instance: built again while it holds no Exchange credential
+    (the Exchange may write it later), and every ``ATP_PARAMETER_CACHE_SECONDS``
+    (default 300) when its key comes from Parameter Store, so a rotated key is read.
+    """
+    global _service, _built_at
+    now = time.monotonic()
+    ttl = float(os.environ.get("ATP_PARAMETER_CACHE_SECONDS", "300"))
+    stale = _service is not None and (
+        not getattr(_service.exchange, "has_credential", True)
+        or (bool(os.environ.get("ATP_API_KEY_PARAMETER")) and now - _built_at >= ttl)
+    )
+    if _service is None or stale:
         _service = service_from_env()
+        _built_at = now
     return _service
 
 

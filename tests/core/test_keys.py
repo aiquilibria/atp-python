@@ -4,7 +4,13 @@ from datetime import UTC, datetime
 
 import pytest
 
-from atp.core.exceptions import ATPKeyError, ATPNotFoundError, ATPUnrecognizedExchangeError
+from atp.core.exceptions import (
+    ATPCredentialRequiredError,
+    ATPForeignExchangeError,
+    ATPKeyError,
+    ATPNotFoundError,
+    ATPUnrecognizedExchangeError,
+)
 from atp.core.identity import (
     ExchangeResolver,
     StaticResolver,
@@ -317,27 +323,26 @@ async def test_exchange_resolver_refuses_other_exchanges():
     assert resolver.system_id(DID) == "a1b2b3"
 
 
-async def test_exchange_resolver_reads_public_history_at_recognized_exchanges():
+async def test_exchange_resolver_reads_no_keys_at_another_exchange():
+    """Spec v0.3 §4.6, §16: keys are read with an Exchange credential, and the resolver
+    holds one for its own Exchange only. A system of another recognized Exchange is
+    located, but its key history and record raise ATPForeignExchangeError (an
+    ATPUnrecognizedExchangeError and an ATPCredentialRequiredError) without a read."""
     key = SigningKey(SEED)
     entry = parse_key_entry(key.registration_entry())
     exchange = _Exchange([entry])
     resolver = ExchangeResolver(exchange, recognized_exchanges=["https://other.example.org/api"])
     other = "did:web:other.example.org:api:systems:x1"
-    assert await resolver.key_history(other) == [entry]
-    assert exchange.public == ["https://other.example.org/api/systems/x1"]
-    assert exchange.calls == 0  # no API key needed
     assert resolver.locate(other) == ("x1", False)
+    for read in (resolver.key_history, resolver.system_type):
+        with pytest.raises(ATPForeignExchangeError) as refused:
+            await read(other)
+        assert isinstance(refused.value, ATPUnrecognizedExchangeError)
+        assert isinstance(refused.value, ATPCredentialRequiredError)
+        assert "credential" in str(refused.value)
+    assert exchange.public == [] and exchange.records == [] and exchange.calls == 0
     with pytest.raises(ATPUnrecognizedExchangeError):
         await resolver.key_history("did:web:unknown.example.net:systems:x1")
-
-
-async def test_exchange_resolver_reads_public_system_records_with_caching():
-    exchange = _Exchange([])
-    resolver = ExchangeResolver(exchange, recognized_exchanges=["https://other.example.org"])
-    other = "did:web:other.example.org:systems:c0ffee"
-    assert await resolver.system_type(other) == "construct"
-    assert await resolver.system_type(other + "#k1") == "construct"
-    assert exchange.records == ["https://other.example.org/systems/c0ffee"]
 
 
 class _HeldElsewhere:

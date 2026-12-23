@@ -32,7 +32,10 @@ def exchange_asgi(exchange: FakeExchange) -> Any:
                 break
         query = scope.get("query_string", b"").decode()
         url = exchange.base + scope["path"] + (f"?{query}" if query else "")
-        response = await exchange(httpx.Request(scope["method"], url, content=body))
+        headers = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in scope["headers"]]
+        response = await exchange(
+            httpx.Request(scope["method"], url, content=body, headers=headers)
+        )
         await send(
             {
                 "type": "http.response.start",

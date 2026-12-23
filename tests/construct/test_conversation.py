@@ -118,15 +118,8 @@ def mount_app(router, host: str, app) -> None:
 
 @pytest.fixture
 def platform(router, exchange):
-    """The Exchange also publishes its key."""
-
-    async def handler(request: httpx.Request) -> httpx.Response:
-        path = request.url.path
-        if path == "/api/v1/exchange/keys":
-            return httpx.Response(200, json={"keys": [EXCHANGE_KEY.to_jwk()]})
-        return await exchange(request)
-
-    router.mount("exchange.test", handler)
+    """The Exchange also publishes its key (to a holder of a credential, §11.4)."""
+    exchange.exchange_keys = [EXCHANGE_KEY.to_jwk()]
     return exchange
 
 
@@ -427,6 +420,26 @@ async def test_a_page_session_from_a_grant_and_the_grants_refused(world, clock):
     response = await page.call("DELETE", "session")
     assert response.status == 204 and "Max-Age=0" in response.headers["set-cookie"]
     assert (await page.json("GET", "state"))[0] == 401
+
+
+async def test_the_exchanges_keys_are_read_with_the_constructs_credential(
+    world, platform, router, clock
+):
+    """Spec v0.3 §11.4: the Exchange serves its countersignature keys only with a
+    credential. The Construct reads them with its API key; when the Exchange refuses
+    it, no grant is verified and no page session opens (503), never one unverified."""
+    before = len(router.requests)
+    assert await Page(world).open(sign_grant(**claims_for(clock()))) == 204
+    reads = [r for r in router.requests[before:] if r.url.path == "/api/v1/exchange/keys"]
+    assert reads and reads[0].headers["authorization"] == "Bearer test-key"
+
+    platform.api_keys = {"another-key"}
+    world.conversations._keys = None  # read the keys again
+    page = Page(world)
+    response = await page.call("POST", "session", {"grant": sign_grant(**claims_for(clock()))})
+    assert response.status == 503
+    assert json.loads(response.body)["error"]["code"] == "not_serving"
+    assert "set-cookie" not in response.headers
 
 
 async def test_the_cookie_and_the_lifetimes_of_a_page_session(world, clock):

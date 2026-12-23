@@ -619,13 +619,19 @@ def test_archive_role_is_least_privilege(org: dict[str, Any]) -> None:
             assert "*" not in a, s
             assert a not in by_action, a
             by_action[a] = s
-    # Its bucket, its key for that bucket, and its items of the table: nothing else.
+    # Its bucket, its key for that bucket, its items of the table, and its one
+    # parameter, the Exchange API key it reads keys with (spec v0.3 §4.6): nothing else.
     assert set(by_action) == {
         "dynamodb:GetItem",
         "dynamodb:PutItem",
         *PROOF_OBJECT_ACTIONS,
         "kms:Decrypt",
         "kms:GenerateDataKey",
+        "ssm:GetParameter",
+    }
+    assert by_action["ssm:GetParameter"]["Resource"] == {
+        "Fn::Sub": "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:"
+        "parameter/atp/archive/exchange-api-key"
     }
     dynamo = by_action["dynamodb:PutItem"]
     assert dynamo["Resource"] == {"Fn::GetAtt": ["State", "Arn"]}
@@ -641,15 +647,17 @@ def test_archive_role_is_least_privilege(org: dict[str, Any]) -> None:
         assert by_action[action]["Condition"] == {
             "StringEquals": {"kms:ViaService": {"Fn::Sub": "s3.${AWS::Region}.amazonaws.com"}}
         }
-    # Neither the hosted Constructs' bucket, nor a signature, a parameter, or a delete;
+    # Neither the hosted Constructs' bucket, nor a signature, another parameter, or a
+    # delete;
     # and nothing that ends a retention early: no delete of an object or a version,
     # no bypass, no legal hold, no change to the bucket's lock, lifecycle, or policy;
     # and no listing, of objects or of versions.
     text = json.dumps(_policy(org, "ArchiveRole"))
     assert '"Proofs"' not in text
+    assert text.count("ssm:") == 1  # GetParameter of its API key, above
     for absent in (
         "kms:Sign",
-        "ssm:",
+        "ssm:GetParametersByPath",
         "s3:Delete",
         "s3:BypassGovernanceRetention",
         "s3:PutObjectLegalHold",
@@ -696,10 +704,12 @@ def test_archive_function(org: dict[str, Any]) -> None:
         "ATP_BUCKET": {"Ref": "Archive"},
         "ATP_ARCHIVE_KMS_KEY_ID": {"Fn::GetAtt": ["ArchiveKey", "Arn"]},
         "ATP_ARCHIVE_RETENTION_DAYS": {"Ref": "ProofRetentionDays"},
+        # The parameter of its Exchange API key, never the key (spec v0.3 §4.6).
+        "ATP_API_KEY_PARAMETER": "/atp/archive/exchange-api-key",
     }
-    # No signing key, no API key, no parameter path.
+    # No signing key, no key in the template, no parameter path.
     text = json.dumps(function)
-    for absent in ("ATP_KMS_KEY_ID", "ATP_API_KEY", "ATP_PARAMETER", "ATP_KID"):
+    for absent in ("ATP_KMS_KEY_ID", '"ATP_API_KEY"', "ATP_PARAMETER_PREFIX", "ATP_KID"):
         assert absent not in text
 
 
@@ -801,6 +811,8 @@ def test_archive_outputs(org: dict[str, Any]) -> None:
     assert outputs["ArchiveKeyArn"]["Value"] == {"Fn::GetAtt": ["ArchiveKey", "Arn"]}
     assert outputs["ArchiveFunctionArn"]["Value"] == {"Fn::GetAtt": ["ArchiveFunction", "Arn"]}
     assert outputs["ArchiveRestApiId"]["Value"] == {"Ref": "ArchiveApi"}
+    # Where the Exchange writes the archive's API key (a SecureString).
+    assert outputs["ArchiveApiKeyParameterName"]["Value"] == "/atp/archive/exchange-api-key"
 
 
 def test_archive_url_and_did_agree_with_the_sdk() -> None:

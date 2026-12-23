@@ -53,7 +53,12 @@ from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from atp.core.dagcbor import DagCborError, encode
-from atp.core.exceptions import ATPError, ATPNotFoundError, ATPUnrecognizedExchangeError
+from atp.core.exceptions import (
+    ATPCredentialRequiredError,
+    ATPError,
+    ATPNotFoundError,
+    ATPUnrecognizedExchangeError,
+)
 from atp.core.identity import KeyResolver, resolve_keys_valid_at, same_principal, split_did_url
 from atp.core.keys import Signer
 from atp.core.policy import PolicyError, evaluate
@@ -135,6 +140,16 @@ class IssuerResolutionUnavailableError(SignedRequestError):
     """The Exchange could not be reached to resolve ``iss`` (-32005, transient)."""
 
     code = VALIDATION_UNAVAILABLE
+
+
+class IssuerKeysUnreadableError(IssuerResolutionUnavailableError):
+    """
+    The receiver cannot read the keys or record of ``iss`` at its Exchange: it holds
+    no Exchange credential, or the Exchange refused it (spec v0.3 §4.6). A key the
+    receiver cannot read is a signature it cannot verify, so the request is refused
+    (-32005); unlike an unreachable Exchange, a retry does not help until the
+    receiver's credential is fixed.
+    """
 
 
 # ---------------------------------------------------------------------------
@@ -515,6 +530,10 @@ async def _verify_token_signature(
         raise UnrecognizedIssuerExchangeError(str(e), check="signature") from e
     except ATPNotFoundError as e:
         raise UnregisteredIssuerError(f"{did} is not a registered system", check="signature") from e
+    except ATPCredentialRequiredError as e:
+        raise IssuerKeysUnreadableError(
+            f"cannot verify the signature of {did}: {e}", check="signature"
+        ) from e
     except ATPError as e:
         raise IssuerResolutionUnavailableError(
             f"could not resolve {did}: {e}", check="signature"
@@ -564,6 +583,10 @@ async def verify_chain(
         raise UnrecognizedIssuerExchangeError(str(e), check="authority") from e
     except ATPNotFoundError as e:
         raise DelegationChainError(2, f"{root.iss} is not a registered system") from e
+    except ATPCredentialRequiredError as e:
+        raise IssuerKeysUnreadableError(
+            f"cannot confirm that {root.iss} is a registered Construct: {e}", check="authority"
+        ) from e
     except ATPError as e:
         raise IssuerResolutionUnavailableError(f"could not resolve {root.iss}: {e}") from e
     if system_type != CONSTRUCT:
@@ -848,6 +871,7 @@ __all__ = [
     "InMemoryReplayCache",
     "InvalidSignedRequestError",
     "IssuerResolutionUnavailableError",
+    "IssuerKeysUnreadableError",
     "JSONRPC_INVOCATION_PARAM",
     "JSONRPC_PROOFS_PARAM",
     "META_INVOCATION_KEY",

@@ -28,7 +28,9 @@ objects:
 ``-32002`` Proof retention window (TTL) has expired
 ``-32003`` Challenge denied — unsigned, sender unregistered, or barred by policy
 ``-32004`` Challenge denied — the sender's DID names an unrecognized Exchange
-``-32005`` Challenger validation unavailable — Exchange unreachable (transient)
+``-32005`` Challenger validation unavailable — Exchange unreachable (transient), or
+           this system cannot read the challenger's keys (no Exchange credential,
+           or a refused one, spec v0.3 §4.6)
 ``-32006`` Invalid signed request — signature, key validity, audience, time
            window, nonce, or args check failed
 ``-32007`` Delegated call refused (not a Challenge code; served calls, §7.5)
@@ -50,10 +52,12 @@ from typing import Any
 
 from atp.core.client import ATPClient
 from atp.core.exceptions import (
+    ATPCredentialRequiredError,
     ATPError,
     ATPNotFoundError,
     ATPProofExpiredError,
     ATPStorageError,
+    ATPUnrecognizedExchangeError,
 )
 from atp.core.hashing import parse_json
 from atp.core.identity import ExchangeResolver, split_did_url
@@ -61,6 +65,7 @@ from atp.core.models import Proof, System
 from atp.core.signed_requests import (
     CHALLENGE_COMMAND,
     INVALID_SIGNED_REQUEST,
+    IssuerKeysUnreadableError,
     RequestVerifier,
     SignedRequestError,
     from_jsonrpc_params,
@@ -116,7 +121,8 @@ class ChallengeHandler:
     Args:
         proof_store: Where the full proofs are kept.
         exchange: An ``ATPClient`` for the Exchange this system is registered
-            with; used to resolve challengers' keys (``GET /systems/{id}/keys``).
+            with, holding its API key; used to resolve challengers' keys
+            (``GET /systems/{id}/keys``, read with that key, spec v0.3 §4.6).
         policy: Optional challenge policy. Called with the challenger's
             registration and identity; returning ``False`` denies the challenge
             with ``-32003``. May be async.
@@ -126,9 +132,10 @@ class ChallengeHandler:
         verifier: The ``RequestVerifier`` for signed requests. Defaults to one
             for this system's DID that resolves keys through ``exchange``, with
             an in-memory replay cache.
-        recognized_exchanges: Base URIs of further Exchanges whose systems may
-            challenge (the challenger's Exchange is the host of its DID); others
-            are denied with -32004.
+        recognized_exchanges: Base URIs of further Exchanges (the challenger's
+            Exchange is the host of its DID). In v0.3 this system holds no
+            credential for them, so their systems' Challenges cannot be verified
+            and are denied with -32004, as are those of unrecognized Exchanges.
     """
 
     def __init__(
@@ -268,6 +275,17 @@ class ChallengeHandler:
                 signed, args={"task_id": task_id}, cmd=CHALLENGE_COMMAND
             )
         except SignedRequestError as e:
+            if isinstance(e, IssuerKeysUnreadableError):
+                # Not transient: this system cannot read keys at its Exchange (no
+                # credential, or a refused one, spec v0.3 §4.6). Refused, never
+                # answered unverified.
+                logger.error(f"Cannot verify the Challenge: {e}")
+                return _error(
+                    request_id,
+                    VALIDATION_UNAVAILABLE,
+                    "Challenger validation unavailable",
+                    "the target cannot read the challenger's keys at its Exchange",
+                )
             if e.code == VALIDATION_UNAVAILABLE:
                 logger.error(f"Challenger validation unavailable: {e}")
                 return _error(
@@ -285,9 +303,19 @@ class ChallengeHandler:
             iss = split_did_url(verified.invocation.iss)[0]
             try:
                 system = await self.resolver.system(iss)
+            except ATPUnrecognizedExchangeError as e:
+                return _error(request_id, EXCHANGE_NOT_RECOGNIZED, "Challenge denied", str(e))
             except ATPNotFoundError:
                 return _error(
                     request_id, CHALLENGE_DENIED, "Challenge denied", "challenger not registered"
+                )
+            except ATPCredentialRequiredError as e:
+                logger.error(f"Challenger lookup for {iss} refused: {e}")
+                return _error(
+                    request_id,
+                    VALIDATION_UNAVAILABLE,
+                    "Challenger validation unavailable",
+                    "the target cannot read the challenger's record at its Exchange",
                 )
             except ATPError as e:
                 logger.error(f"Challenger lookup for {iss} failed: {e}")

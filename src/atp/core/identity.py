@@ -8,14 +8,21 @@ A registered system's DID is its System URI rewritten by the did:web method::
     Document:    https://exchange.example.com/systems/a1b2b3/did.json
 
 The Exchange keeps every key a system registered, with ``valid_from``,
-``valid_until``, and ``compromised_since`` times, and serves the history publicly at
+``valid_until``, and ``compromised_since`` times, and serves the history at
 ``GET /systems/{id}/keys`` as a JWK Set. A signature is valid only if its key was
 valid at the signing time the signed object asserts (``iat``) and that time precedes
-the key's ``compromised_since``. The Exchange's
-countersignature keys are published the same way at ``GET /exchange/keys``.
+the key's ``compromised_since``. The Exchange's countersignature keys are published
+the same way at ``GET /exchange/keys``.
+
+**Reading keys (v0.3 §4.6, §11.4).** A system's DID document, key history, and
+metadata, and the Exchange's countersignature keys, are read with an Exchange
+credential (an API key, ``Authorization: Bearer <key>``): an Exchange does not serve
+them without one. A generic did:web resolver, which holds
+none, cannot resolve these DIDs, and a verifier that is not a participant of a
+system's Exchange cannot verify that system's signatures; it refuses them.
 
 ``KeyResolver`` answers "which keys of DID D were valid at time t"; the
-``ExchangeResolver`` answers it from the Exchange a system is registered with,
+``ExchangeResolver`` answers it from the verifier's own Exchange with its API key,
 caching each history for a short time.
 """
 
@@ -26,7 +33,12 @@ from datetime import UTC, datetime
 from typing import Any, Protocol
 from urllib.parse import quote, unquote, urlsplit
 
-from atp.core.exceptions import ATPKeyError, ATPNotFoundError, ATPUnrecognizedExchangeError
+from atp.core.exceptions import (
+    ATPForeignExchangeError,
+    ATPKeyError,
+    ATPNotFoundError,
+    ATPUnrecognizedExchangeError,
+)
 from atp.core.hashing import canonical_json, parse_timestamp
 from atp.core.keys import Signer, VerifyingKey, b64url_decode, b64url_encode, validate_kid
 
@@ -318,7 +330,10 @@ class KeyResolver(Protocol):
 
     ``key_history`` raises ``ATPNotFoundError`` for a DID that is not a registered
     system, ``ATPUnrecognizedExchangeError`` for a DID at an Exchange the resolver
-    does not serve, and another ``ATPError`` when the Exchange cannot be reached.
+    does not serve (``ATPForeignExchangeError`` when it recognizes that Exchange but
+    holds no credential for it), ``ATPCredentialRequiredError`` when the resolver's
+    Exchange refuses its credential or it holds none (spec v0.3 §4.6), and another
+    ``ATPError`` when the Exchange cannot be reached.
     """
 
     async def key_history(self, did: str) -> list[RegisteredKey]: ...
@@ -334,22 +349,31 @@ class _Entry:
 
 class ExchangeResolver:
     """
-    A caching ``KeyResolver`` for systems registered at recognized Exchanges.
+    A caching ``KeyResolver`` for systems registered at this client's Exchange.
 
-    Key histories are public (spec §4.6): a system of this client's Exchange is
-    resolved through the client (``GET /systems/{id}/keys``), and a system of another
-    recognized Exchange through its public key history at ``{System URI}/keys``,
-    without an API key. A DID whose host is not a recognized Exchange raises
-    ``ATPUnrecognizedExchangeError`` (-32004). System records, which carry the
-    ``type`` (``GET /systems/{id}``), are likewise read through the client or publicly
-    at the System URI. Entries are cached for
-    ``ttl_seconds``; a lookup that finds no key valid for a signature bypasses the
-    cache once.
+    Key histories and system records are read with an Exchange credential (spec
+    v0.3 §4.6): a system of this client's Exchange is resolved through the client,
+    with its API key (``GET /systems/{id}/keys``; ``GET /systems/{id}`` for the
+    record, which carries the ``type``). The client must hold a credential: a read
+    without one, or one the Exchange refuses, raises ``ATPCredentialRequiredError``,
+    and nothing is resolved without it.
+
+    A system of another recognized Exchange cannot be resolved: this resolver holds
+    no credential for that Exchange, and a v0.3 Exchange serves no key history to
+    one who has none. Its key history and record raise ``ATPForeignExchangeError``
+    (an ``ATPUnrecognizedExchangeError``, refused with -32004) without a request, so
+    its signatures are refused as unverifiable rather than accepted; public reads
+    between Exchanges belong to interoperation (§16). A DID whose host is not a
+    recognized Exchange raises ``ATPUnrecognizedExchangeError`` (-32004). Entries
+    are cached for ``ttl_seconds``; a lookup that finds no key valid for a signature
+    bypasses the cache once.
 
     Args:
-        client: An ``ATPClient`` for this system's Exchange.
+        client: An ``ATPClient`` for this system's Exchange, holding its API key.
         recognized_exchanges: Base URIs (``https://host[/path]``, the part of a
-            System URI before ``/systems/``) of further Exchanges to accept.
+            System URI before ``/systems/``) of further Exchanges whose DIDs are
+            recognized: ``locate`` names their systems, and their key histories and
+            records raise ``ATPForeignExchangeError``.
         ttl_seconds: How long resolved entries are reused.
         clock: Monotonic clock (for tests).
     """
@@ -415,12 +439,21 @@ class ExchangeResolver:
         cache[did] = _Entry(value, now + self.ttl_seconds)
         return value
 
-    async def _fetch_history(self, did: str) -> list[RegisteredKey]:
+    def _own(self, did: str, what: str) -> str:
+        """The system id of ``did`` at this client's Exchange; raises for another."""
         system_id, own = self.locate(did)
-        if own:
-            result: list[RegisteredKey] = await self.client.get_key_history(system_id)
-        else:
-            result = await self.client.get_public_key_history(system_uri_from_did(did))
+        if not own:
+            raise ATPForeignExchangeError(
+                f"cannot read the {what} of {did}: it is a system of another Exchange, "
+                "and this verifier holds no credential for it; a v0.3 Exchange serves "
+                "keys and system records only with its own credential (spec §4.6, §16), "
+                "so its signatures cannot be verified here"
+            )
+        return system_id
+
+    async def _fetch_history(self, did: str) -> list[RegisteredKey]:
+        system_id = self._own(did, "key history")
+        result: list[RegisteredKey] = await self.client.get_key_history(system_id)
         return result
 
     async def key_history(self, did: str, *, refresh: bool = False) -> list[RegisteredKey]:
@@ -430,13 +463,15 @@ class ExchangeResolver:
         return result
 
     async def system(self, did: str) -> Any:
-        """The registration record of ``did`` (cached), from any recognized Exchange."""
+        """
+        The registration record of ``did`` (cached), read with the client's API key
+        from this client's Exchange; ``ATPForeignExchangeError`` for a system of
+        another Exchange.
+        """
 
         async def fetch(did: str) -> Any:
-            system_id, own = self.locate(did)
-            if own:
-                return await self.client.get_system(system_id)
-            return await self.client.get_public_system(system_uri_from_did(did))
+            system_id = self._own(did, "record")
+            return await self.client.get_system(system_id)
 
         return await self._cached(self._types, did, fetch, False)
 

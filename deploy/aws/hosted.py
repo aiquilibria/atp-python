@@ -46,7 +46,10 @@ asset or bootstrap stack is referenced (the runtime image comes from ``ImageUri`
   template, hence ``CAPABILITY_IAM``) may get objects of that bucket, by version
   too, and put them with a retention date, use that key through S3, and get and put
   items ``archive#…`` of
-  the table; it deletes nothing, and it holds no signing key and no Exchange API key.
+  the table, and get one parameter, the organization's archive credential
+  ``/atp/archive/exchange-api-key`` (a ``SecureString`` the Exchange writes: a v0.3
+  Exchange serves key histories and system records only with a credential, §4.6); it
+  deletes nothing, and it holds no signing key.
 
 ``UserStack`` (``atp-user.template.json``), one per member who hosts Constructs:
 
@@ -221,6 +224,8 @@ RUNTIME_ROLE_PATH = "/atp-construct-runtime/"
 # Parameter Store root: /atp/<owner>/exchange-api-key, /atp/<owner>/<construct-id>/<name>.
 PARAMETER_ROOT = "/atp/"
 API_KEY_PARAMETER = "exchange-api-key"
+# The archive's Exchange API key: a key owner that is never a member's id (a UUID).
+ARCHIVE_API_KEY_PARAMETER = PARAMETER_ROOT + ARCHIVE + "/" + API_KEY_PARAMETER
 SIGN_ACTIONS = ["kms:Sign", "kms:GetPublicKey"]
 
 # Synthesis context: no construct paths, no CDK version reporting in the templates.
@@ -824,7 +829,8 @@ class OrganizationStack(Stack):
         # Under the runtime role path, in a segment that is no member's id: the
         # Exchange's guardrail policy lets only its deploying roles create or change
         # roles under that path. The role signs with no key (no member's key policy
-        # admits this segment, and the role has no kms:Sign) and reads no parameter.
+        # admits this segment, and the role has no kms:Sign) and reads one parameter,
+        # its Exchange API key (ARCHIVE_API_KEY_PARAMETER).
         role = iam.Role(
             self,
             "ArchiveRole",
@@ -908,7 +914,11 @@ class OrganizationStack(Stack):
         # its own items of the shared table (the record of each Proof, and nonces).
         # No s3:ListBucket (the table says whether a Proof exists), no
         # s3:DeleteObject or s3:DeleteObjectVersion, no s3:BypassGovernanceRetention,
-        # no change to the bucket's configuration, no signing key, no parameter.
+        # no change to the bucket's configuration, no signing key, and one parameter:
+        # the archive's Exchange API key, with which it reads the key histories and
+        # system records it verifies (spec v0.3 §4.6). The AWS managed key aws/ssm
+        # decrypts through SSM for any principal of the account, so ssm:GetParameter
+        # on this one parameter is what confines it.
         policy = iam.Policy(self, "ArchiveRolePolicy", roles=[role])
         _logical_id(policy, "ArchiveRolePolicy")
         policy.add_statements(
@@ -927,6 +937,10 @@ class OrganizationStack(Stack):
             ),
             iam.PolicyStatement(
                 actions=ARCHIVE_KEY_USE_ACTIONS, resources=[key.attr_arn], conditions=via_s3
+            ),
+            iam.PolicyStatement(
+                actions=["ssm:GetParameter"],
+                resources=[Fn.sub(arn % ("ssm", "parameter" + ARCHIVE_API_KEY_PARAMETER))],
             ),
         )
 
@@ -956,6 +970,7 @@ class OrganizationStack(Stack):
                     "ATP_BUCKET": proofs.ref,
                     "ATP_ARCHIVE_KMS_KEY_ID": key.attr_arn,
                     "ATP_ARCHIVE_RETENTION_DAYS": retention.value_as_string,
+                    "ATP_API_KEY_PARAMETER": ARCHIVE_API_KEY_PARAMETER,
                 }
             ),
         )
@@ -1057,6 +1072,10 @@ class OrganizationStack(Stack):
             "ArchiveKeyArn": (key.attr_arn, "The KMS key of the archive's bucket"),
             "ArchiveFunctionArn": (function.attr_arn, "The archive's function"),
             "ArchiveRestApiId": (api.ref, "The archive's REST API"),
+            "ArchiveApiKeyParameterName": (
+                ARCHIVE_API_KEY_PARAMETER,
+                "SecureString the Exchange writes with the archive's Exchange API key",
+            ),
         }
 
 

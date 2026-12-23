@@ -1,16 +1,23 @@
 """Target-side atp.challenge handling (spec v0.3 §7.5, §8.3, §10, §12.2): Challenges
 are signed requests, verified before the proof store is touched."""
 
+import asyncio
 import json
 import time
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from atp.adapters.base import MinimalAdapter
 from atp.core import ATPClient, ATPConfig, ChallengeHandler, InMemoryProofStore
-from atp.core.exceptions import ATPNetworkError, ATPNotFoundError, ATPQueryError
+from atp.core.exceptions import (
+    ATPCredentialRequiredError,
+    ATPNetworkError,
+    ATPNotFoundError,
+    ATPQueryError,
+)
 from atp.core.hashing import hash_with_prefix
 from atp.core.identity import RegisteredKey
 from atp.core.keys import SigningKey
@@ -401,38 +408,64 @@ async def test_minimal_adapter_commits_failed_task(config):
         await adapter.proof_store.stop()
 
 
-async def test_challenger_at_a_recognized_exchange_resolves_publicly(store, exchange):
+async def test_challenger_at_a_recognized_exchange_cannot_be_verified(store, exchange):
+    """Spec v0.3 §4.6, §12.2, §16: the target holds no credential for another
+    Exchange, recognized or not, so it cannot read the challenger's keys there: the
+    Challenge is denied (-32004) without a read, never answered unverified."""
     other_did = "did:web:other.example.org:systems:c9d8e7"
     exchange.get_public_key_history = AsyncMock(
         return_value=[RegisteredKey("k1", CHALLENGER_KEY.public_key)]
     )
-    handler = ChallengeHandler(store, exchange, recognized_exchanges=["https://other.example.org"])
-    response = await handler.handle(_request(iss=other_did))
-    assert "result" in response
-    exchange.get_public_key_history.assert_awaited_once_with(
-        "https://other.example.org/systems/c9d8e7"
-    )
-    exchange.get_key_history.assert_not_awaited()
-
-
-async def test_policy_sees_the_public_registration_at_another_exchange(store, exchange):
-    exchange.get_public_key_history = AsyncMock(
-        return_value=[RegisteredKey("k1", CHALLENGER_KEY.public_key)]
-    )
     exchange.get_public_system = AsyncMock(return_value=REGISTERED)
-    seen = []
     handler = ChallengeHandler(
         store,
         exchange,
         recognized_exchanges=["https://other.example.org"],
-        policy=lambda system, identity: seen.append((system, identity["did"])) or True,
+        policy=lambda system, identity: True,
     )
-    assert "result" in await handler.handle(
-        _request(iss="did:web:other.example.org:systems:c9d8e7")
+    response = await handler.handle(_request(iss=other_did))
+    assert response["error"]["code"] == -32004 and "result" not in response
+    assert "credential" in response["error"]["data"]["reason"]
+    exchange.get_public_key_history.assert_not_awaited()
+    exchange.get_public_system.assert_not_awaited()
+    exchange.get_key_history.assert_not_awaited()
+
+
+@pytest.mark.parametrize("credential", ["refused", "missing"])
+async def test_a_target_without_a_credential_refuses_the_challenge(handler, exchange, credential):
+    """A key history the target cannot read (its API key refused, or none) is a
+    signature it cannot verify: refused with -32005 and a reason that names it, never
+    answered."""
+    exchange.get_key_history = AsyncMock(
+        side_effect=ATPCredentialRequiredError(f"credential {credential}")
     )
-    assert seen == [(REGISTERED, "did:web:other.example.org:systems:c9d8e7")]
-    exchange.get_public_system.assert_awaited_once_with("https://other.example.org/systems/c9d8e7")
-    exchange.get_system.assert_not_awaited()
+    response = await handler.handle(_request())
+    assert response["error"]["code"] == -32005 and "result" not in response
+    assert "cannot read" in response["error"]["data"]["reason"]
+
+
+async def test_the_challenger_keys_are_read_with_the_api_key(store):
+    """The ExchangeResolver reads a challenger's key history through the client, which
+    sends its API key: a 401 from the Exchange is ATPCredentialRequiredError."""
+    seen: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(401, json={"error": "an API key is required"})
+
+    client = as_challenge_target(ATPClient(ATPConfig(api_key="the-key", exchange_url=EXCHANGE)))
+    del client.get_key_history  # the real read, not the factory's stand-in
+    client._http_client = httpx.AsyncClient(
+        base_url=EXCHANGE,
+        transport=httpx.MockTransport(answer),
+        headers={"Authorization": "Bearer the-key"},
+    )
+    client._client_loop = asyncio.get_running_loop()
+    response = await ChallengeHandler(store, client).handle(_request())
+    assert response["error"]["code"] == -32005
+    assert seen and seen[0].headers["authorization"] == "Bearer the-key"
+    with pytest.raises(ATPCredentialRequiredError):
+        await client.get_key_history("c9d8e7")
 
 
 # ---------------------------------------------------------------------------

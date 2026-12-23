@@ -93,6 +93,28 @@ class ATPAuthError(ATPError):
     pass
 
 
+class ATPCredentialRequiredError(ATPAuthError):
+    """
+    A read the Exchange serves only with a credential was made without one, or the
+    Exchange refused the credential (401). In v0.3 a system's DID document, key
+    history, and metadata are read with an Exchange credential (spec §4.6, §12.1):
+    a verifier that cannot read a key cannot verify the signature, and refuses.
+    """
+
+    pass
+
+
+class ATPForeignExchangeError(ATPUnrecognizedExchangeError, ATPCredentialRequiredError):
+    """
+    A DID names a system of another Exchange, for which this verifier holds no
+    credential: its keys and record cannot be read, so its signatures cannot be
+    verified (spec v0.3 §4.6; public reads between Exchanges belong to §16). Refused
+    as a system of an Exchange the receiver does not recognize (``-32004``).
+    """
+
+    pass
+
+
 class ATPStorageError(ATPError):
     """Base exception for storage-related errors."""
 

@@ -27,7 +27,7 @@ from atp.construct.archive_local import (
     main,
     put_tenant,
 )
-from atp.construct.archive_service import PublicExchange
+from atp.construct.archive_service import ExchangeReader
 from atp.construct.local import SQLiteKeyValueStore
 from atp.construct.ports import ArchiveError, ConditionFailedError
 from atp.core.exceptions import ATPStorageError
@@ -39,6 +39,9 @@ from ._world import EXCHANGE, FakeExchange, Participant
 HOST = "localhost:8090"
 PUBLIC = f"http://{HOST}"
 TOKEN = "admin-token-for-tests"
+# Each organization's Exchange credential (spec v0.3 §4.6): a tenant reads with its own.
+ACME_KEY = "acme-exchange-api-key"
+GLOBEX_KEY = "globex-exchange-api-key"
 TTL = 3600
 
 
@@ -174,7 +177,7 @@ def test_the_public_url_is_https_or_loopback_http():
         with pytest.raises(ValueError):
             check_public_url(url)
     with pytest.raises(ValueError):
-        LocalArchive("/nonexistent", "http://archive.example", PublicExchange(EXCHANGE))
+        LocalArchive("/nonexistent", "http://archive.example", ExchangeReader(EXCHANGE))
 
 
 def test_a_tenant_keeps_the_retention_it_was_created_with(tmp_path):
@@ -198,7 +201,7 @@ def test_a_tenant_keeps_the_retention_it_was_created_with(tmp_path):
 @pytest.fixture
 def local(tmp_path, router, exchange, clock) -> LocalArchive:
     archive = LocalArchive(
-        tmp_path / "data", PUBLIC, PublicExchange(EXCHANGE), admin_token=TOKEN, clock=clock
+        tmp_path / "data", PUBLIC, ExchangeReader(EXCHANGE), admin_token=TOKEN, clock=clock
     )
     router.mount_asgi(HOST, asgi(archive))
     return archive
@@ -234,6 +237,7 @@ async def test_the_admin_api_creates_and_reports_tenants(local):
     assert (await admin(local, "PUT", "/tenants/Not_A_Name", {"retention_days": 31}))[0] == 400
     assert (await admin(local, "PUT", "/tenants/acme", {"retention_days": "x"}))[0] == 400
     assert (await admin(local, "DELETE", "/tenants/acme"))[0] == 405
+    assert tenant["exchange_credential"] is False
     status, listing = await admin(local, "GET", "/tenants")
     assert status == 200 and [t["name"] for t in listing["tenants"]] == ["acme"]
     assert (await admin(local, "GET", "/health")) == (200, {"ok": True, "public_url": PUBLIC})
@@ -245,7 +249,7 @@ async def test_the_admin_api_needs_its_token(local, tmp_path):
         assert status == 401
     assert list_tenants(local.data_dir) == []
     # Without a configured token there is no admin API at all.
-    closed = LocalArchive(tmp_path / "closed", PUBLIC, PublicExchange(EXCHANGE))
+    closed = LocalArchive(tmp_path / "closed", PUBLIC, ExchangeReader(EXCHANGE))
     status, answer = await admin(closed, "PUT", "/tenants/acme", {"retention_days": 31})
     assert status == 403 and ADMIN_TOKEN_ENV in answer["error"]["message"]
     # Health without a token says nothing about the archive.
@@ -305,8 +309,8 @@ def uploader(who: Participant, tenant: str) -> HttpProofArchive:
 
 @pytest.fixture
 async def acme(local) -> str:
-    local.create_tenant("acme", 31)
-    local.create_tenant("globex", 31)
+    local.create_tenant("acme", 31, api_key=ACME_KEY)
+    local.create_tenant("globex", 31, api_key=GLOBEX_KEY)
     return "acme"
 
 
@@ -364,7 +368,7 @@ async def test_a_tenant_stores_only_its_own_organizations_systems(local, constru
 
 
 async def test_a_proof_beyond_the_tenants_retention_is_refused(local, exchange):
-    local.create_tenant("short", 2)
+    local.create_tenant("short", 2, api_key=ACME_KEY)
     who = await Participant("brief", "construct", url=tenant_url("short")).register()
     task_id = new_task_id()
     raw = make_proof(who, task_id, ttl=3 * 86400).model_dump_json().encode()
@@ -481,7 +485,7 @@ def test_atp_archive_serves_uploads_and_challenges_over_http(tmp_path):
                 time.sleep(0.1)
             created = httpx.put(
                 f"{public}/_admin/tenants/acme",
-                json={"retention_days": 31, "release": "local"},
+                json={"retention_days": 31, "release": "local", "exchange_api_key": ACME_KEY},
                 headers={"authorization": f"Bearer {TOKEN}"},
             )
             assert created.status_code == 201, created.text
@@ -588,3 +592,59 @@ def test_atp_archive_serves_tls_with_ml_kem_only(tmp_path):
     finally:
         process.terminate()
         process.wait(timeout=20)
+
+
+async def test_a_tenant_keeps_its_exchange_credential_apart(local):
+    """The admin API takes a tenant's Exchange API key, keeps it beside tenant.json
+    (0600, never in it), reports only whether there is one, and replaces it when given
+    again (rotation)."""
+    status, tenant = await admin(
+        local, "PUT", "/tenants/acme", {"retention_days": 31, "exchange_api_key": ACME_KEY}
+    )
+    assert status == 201 and tenant["exchange_credential"] is True
+    assert ACME_KEY not in json.dumps(tenant)
+    directory = local.data_dir / "tenants" / "acme"
+    key_file = directory / "exchange-api-key"
+    assert key_file.read_text() == ACME_KEY
+    assert stat.S_IMODE(key_file.stat().st_mode) == 0o600
+    assert ACME_KEY not in (directory / "tenant.json").read_text()
+    listing = (await admin(local, "GET", "/tenants"))[1]
+    assert ACME_KEY not in json.dumps(listing)
+    status, again = await admin(
+        local, "PUT", "/tenants/acme", {"retention_days": 31, "exchange_api_key": "rotated"}
+    )
+    assert status == 200 and key_file.read_text() == "rotated"
+    assert local.service("acme").exchange.with_api_key  # rebuilt with the new key
+    for bad in ("", "   ", 7, "a\nb"):
+        status, _ = await admin(
+            local, "PUT", "/tenants/acme", {"retention_days": 31, "exchange_api_key": bad}
+        )
+        assert status == 400
+    assert key_file.read_text() == "rotated"
+
+
+async def test_each_tenant_reads_the_exchange_with_its_own_key(local, router, construct, exchange):
+    task_id = new_task_id()
+    raw = make_proof(construct, task_id).model_dump_json().encode()
+    before = len(router.requests)
+    await uploader(construct, "acme").put(task_id, raw)
+    reads = [
+        r for r in router.requests[before:] if r.url.host == "exchange.test" and r.method == "GET"
+    ]
+    assert reads and all(r.headers["authorization"] == f"Bearer {ACME_KEY}" for r in reads)
+
+
+async def test_a_tenant_without_a_credential_refuses_what_it_cannot_verify(local, router, exchange):
+    local.create_tenant("bare", 31)
+    who = await Participant("laptop", "construct", url=tenant_url("bare")).register()
+    task_id = new_task_id()
+    raw = make_proof(who, task_id).model_dump_json().encode()
+    before = len(router.requests)
+    with pytest.raises(ArchiveError) as refused:
+        await uploader(who, "bare").put(task_id, raw)
+    assert "503" in str(refused.value) and refused.value.retryable
+    assert not (local.data_dir / "tenants" / "bare" / "objects" / "proofs").exists()
+    assert not [r for r in router.requests[before:] if r.url.host == "exchange.test"]
+    # Given its key, it stores.
+    local.create_tenant("bare", 31, api_key=ACME_KEY)
+    await uploader(who, "bare").put(task_id, raw)

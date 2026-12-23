@@ -27,7 +27,12 @@ from atp.core.hashing import (
     hash_with_prefix,
     proof_hash_formula,
 )
-from atp.core.identity import RegisteredKey, did_from_system_uri, verify_key_proof
+from atp.core.identity import (
+    RegisteredKey,
+    build_did_document,
+    did_from_system_uri,
+    verify_key_proof,
+)
 from atp.core.keys import SigningKey, VerifyingKey, b64url_decode, b64url_encode
 from atp.core.models import Dependency, Proof, check_classification
 from atp.core.proof import build_invocation, build_outcome, build_proof, new_task_id
@@ -59,6 +64,19 @@ class FakeExchange:
         self.down = False  # answer every commit with 503
         self.rejected: list[str] = []
         self.key_proofs: set[str] = set()
+        # Spec v0.3 §4.6, §11.4: a system's record, DID document, and key history, and
+        # the Exchange's countersignature keys, are served only with a credential.
+        # ``api_keys`` None accepts any bearer key; a set accepts only those.
+        self.api_keys: set[str] | None = None
+        self.unauthorized: list[str] = []  # paths refused for want of a credential
+        self.exchange_keys: list[dict[str, Any]] = []  # JWKs served at /exchange/keys
+
+    def authorized(self, request: httpx.Request) -> bool:
+        scheme, _, token = request.headers.get("authorization", "").partition(" ")
+        token = token.strip()
+        if scheme.lower() != "bearer" or not token or token == "-":
+            return False
+        return self.api_keys is None or token in self.api_keys
 
     def system_uri(self, system_id: str) -> str:
         return f"{self.base}/systems/{system_id}"
@@ -69,9 +87,17 @@ class FakeExchange:
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
-        # Public reads are also served at the System URI ({base}/systems/{id}/…).
+        # Reads are also served at the System URI ({base}/systems/{id}/…), with a credential.
         parts = (path[len(API) :] if path.startswith(API) else path).strip("/").split("/")
         body = json.loads(request.content) if request.content else None
+        if request.method == "GET" and (
+            parts == ["exchange", "keys"] or (parts[0] == "systems" and len(parts) >= 2)
+        ):
+            if not self.authorized(request):
+                self.unauthorized.append(path)
+                return _json(401, {"error": "an API key is required"})
+        if parts == ["exchange", "keys"]:
+            return _json(200, {"keys": list(self.exchange_keys)})
         if request.method == "POST" and parts == ["register"]:
             return self._register(body)
         if request.method == "POST" and parts == ["commit"]:
@@ -88,6 +114,8 @@ class FakeExchange:
                 return self._change_keys(system, body)
             if parts[2:] == ["keys"]:
                 return _json(200, {"keys": system["keys"]})
+            if parts[2:] == ["did.json"]:
+                return _json(200, self._did_document(system))
             if parts[2:] == ["commits"]:
                 limit = int(request.url.params.get("limit", "10"))
                 offset = int(request.url.params.get("offset", "0"))
@@ -106,6 +134,11 @@ class FakeExchange:
                     200, {"system_id": parts[1], "task_id": parts[3], "assessments": found}
                 )
         return _json(404, {"error": "not found"})
+
+    def _did_document(self, system: dict[str, Any]) -> dict[str, Any]:
+        did = did_from_system_uri(self.system_uri(system["system_id"]))
+        keys = {k["kid"]: VerifyingKey.from_jwk(k) for k in system["keys"]}
+        return build_did_document(did, keys, system.get("url"))
 
     def _public(self, system: dict[str, Any]) -> dict[str, Any]:
         return {

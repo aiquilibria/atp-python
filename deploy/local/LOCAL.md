@@ -31,7 +31,7 @@ path. With `--public-url http://localhost:8090`:
 - A request that arrives with another `Host` than the public URL's is answered `404`,
   as the cloud archive answers a request on another hostname.
 
-A tenant accepts an upload from a system whose public record at the Exchange is
+A tenant accepts an upload from a system whose record at the Exchange is
 `active` with the tenant's archive URL as its `url`, exactly as in the cloud. The
 archive cannot tell organizations apart by anything else, so the Exchange must refuse
 a registration at `<public url>/<tenant>/…` unless the API key belongs to that
@@ -50,9 +50,9 @@ uv run --extra serve atp-archive serve \
 |---|---|---|
 | `--data-dir` | `ATP_ARCHIVE_DATA_DIR` | Where tenants are kept |
 | `--public-url` | `ATP_ARCHIVE_PUBLIC_URL` | Where clients reach the archive |
-| `--exchange-url` | `ATP_EXCHANGE_URL` | The Exchange, read without credentials |
+| `--exchange-url` | `ATP_EXCHANGE_URL` | The Exchange, which each tenant reads with its own organization's API key (below) |
 | `--system-uri-base` | `ATP_ARCHIVE_SYSTEM_URI_BASE` | The base of the Exchange's System URIs, when it is not `--exchange-url` (for example the Exchange is reached at `http://nginx` inside a container network and names its systems `http://localhost:8080/systems/<id>`) |
-| `--recognized-exchange` | `ATP_ARCHIVE_RECOGNIZED_EXCHANGES` (comma-separated) | Further Exchanges whose systems may challenge |
+| `--recognized-exchange` | `ATP_ARCHIVE_RECOGNIZED_EXCHANGES` (comma-separated) | Further Exchanges whose DIDs are recognized. The archive holds no credential for them, so their systems' Challenges cannot be verified and are denied (`-32004`), as in the cloud (spec v0.3 §4.6, §16) |
 | `--host`, `--port` | | Listen address (default `127.0.0.1`) and port (default: the public URL's) |
 | `--immutable` | | Also set the user-immutable file flag on stored Proofs (macOS, BSD) |
 | `--sweep-interval` | | Seconds between removals of expired Proofs (default 3600; 0: never) |
@@ -62,7 +62,8 @@ uv run --extra serve atp-archive serve \
 `deploy/local/Dockerfile` (it listens on `0.0.0.0:8090` inside the container; publish the
 port as `127.0.0.1:8090:8090`).
 
-Other commands: `atp-archive tenant add <name> [--retention-days n]` and
+Other commands: `atp-archive tenant add <name> [--retention-days n]
+[--exchange-api-key-file PATH]` and
 `atp-archive tenant list` (tenants without the admin API; a running archive serves a new
 one at once), `atp-archive sweep` (remove expired Proofs now).
 
@@ -78,10 +79,25 @@ organization gets its first Construct. Requests carry `Authorization: Bearer <to
 | `GET /_admin/health` | `{"ok": true, "public_url": "…"}` |
 | `GET /_admin/tenants` | `{"tenants": [ … ]}` |
 | `GET /_admin/tenants/<name>` | The tenant, or `404` |
-| `PUT /_admin/tenants/<name>` with `{"retention_days": n, "release": "…"}` | Creates it (`201`). The same retention again is accepted (`200`; `release` is recorded). Another retention is refused (`409`): a tenant keeps the retention it was created with |
+| `PUT /_admin/tenants/<name>` with `{"retention_days": n, "release": "…", "exchange_api_key": "…"}` | Creates it (`201`). The same retention again is accepted (`200`; `release` is recorded, and `exchange_api_key`, when given, replaces the tenant's key: rotation). Another retention is refused (`409`): a tenant keeps the retention it was created with |
 
 A tenant: `{"name", "archive_url", "archive_did", "upstream_host", "retention_days",
-"release", "created_at"}`. `GET /healthz` needs no token and answers `{"ok": true}`.
+"release", "created_at", "exchange_credential"}`, the last whether the tenant holds an
+Exchange API key (never the key). `GET /healthz` needs no token and answers
+`{"ok": true}`.
+
+**The tenant's Exchange credential.** A v0.3 Exchange serves a system's key history, DID
+document, and record only with a credential (spec §4.6), and the archive reads them to
+verify every upload and Challenge. **The Exchange passes the organization's API key as
+`exchange_api_key`** in the `PUT` that creates the tenant (and again in a `PUT` when it
+rotates the key). The archive keeps it in `<data-dir>/tenants/<tenant>/exchange-api-key`
+(mode `0600`), never in `tenant.json`, never in an answer, never in its logs, and reads
+the Exchange for that tenant with it alone: one organization's key never serves another
+organization's archive. Least privilege: the key is used only to read (key histories,
+system records, and the tenant's own commit lookups); an Exchange that can scope keys
+should issue one that reads and does nothing else, and not a member's personal key. A
+tenant without a key refuses every upload and Challenge with `503` and `-32005` (it never
+stores or answers anything unverified) until it is given one.
 
 The admin API is not ATP traffic. It is meant for the Exchange on the same computer
 (or the same container network); do not publish the port beyond the loopback address.
@@ -90,6 +106,7 @@ The admin API is not ATP traffic. It is meant for the Exchange on the same compu
 
 ```
 <data-dir>/tenants/<tenant>/tenant.json                              name, retention, release
+<data-dir>/tenants/<tenant>/exchange-api-key                         its Exchange API key (0600)
 <data-dir>/tenants/<tenant>/objects/proofs/<system_id>/<task_id>     a Proof, as uploaded
 <data-dir>/tenants/<tenant>/objects/proofs/<system_id>/<task_id>.retention
 <data-dir>/tenants/<tenant>/archive.db                               records of Proofs, nonces

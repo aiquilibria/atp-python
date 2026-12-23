@@ -28,7 +28,7 @@ from atp.construct.app import asgi  # noqa: E402
 from atp.construct.archive_service import (  # noqa: E402
     ArchiveService,
     ArchiveSettings,
-    PublicExchange,
+    ExchangeReader,
 )
 from atp.construct.local import FileObjectStore, SQLiteKeyValueStore  # noqa: E402
 
@@ -52,7 +52,7 @@ def test_atp_go_uploads_and_challenges(tmp_path: Path) -> None:
     objects = FileObjectStore(tmp_path / "objects")
     service = ArchiveService(
         ArchiveSettings(url=archive_url),
-        PublicExchange(exchange_url),
+        ExchangeReader(exchange_url, api_key="archive-api-key"),
         objects,
         SQLiteKeyValueStore(tmp_path / "archive.db"),
     )

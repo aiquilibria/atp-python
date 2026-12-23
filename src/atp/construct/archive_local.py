@@ -17,14 +17,24 @@ path::
 other ``public_url`` must be https. A tenant is a directory::
 
     {data_dir}/tenants/{tenant}/tenant.json       its name, retention, and release
+    {data_dir}/tenants/{tenant}/exchange-api-key  its Exchange credential (0600)
     {data_dir}/tenants/{tenant}/objects/          the Proofs (DirectoryObjectStore)
     {data_dir}/tenants/{tenant}/archive.db        records and nonces (SQLite)
 
 Tenants share nothing but the process: each has its own ``ArchiveService`` with its
-own address, DID, retention, object store, and database. As in the cloud, a tenant
-accepts a Proof from a system whose public record at the Exchange is active with the
-tenant's ``archive_url`` as its ``url``; the Exchange guarantees that only the
-tenant's organization registers that address.
+own address, DID, retention, object store, database, and Exchange credential. As in
+the cloud, a tenant accepts a Proof from a system whose record at the Exchange is
+active with the tenant's ``archive_url`` as its ``url``; the Exchange guarantees that
+only the tenant's organization registers that address.
+
+**The Exchange credential.** A v0.3 Exchange serves key histories and system records
+only with a credential (spec §4.6), and the archive reads both to verify every upload
+and Challenge. Each tenant reads with its own organization's key, the
+``exchange_api_key`` its creator gave (admin API, or ``tenant add
+--exchange-api-key-file``), kept in ``exchange-api-key`` (mode 0600) beside
+``tenant.json``, never in it, and never reported or logged: one organization's key
+is never used for another's archive. A tenant without one refuses every upload and
+Challenge (503, ``-32005``) until it is given one.
 
 **One process, not one per organization.** A local Exchange usually runs in a
 container and cannot start or supervise processes on the computer, and a process (and
@@ -41,14 +51,17 @@ that carry ``Authorization: Bearer <token>``:
 ``GET /_admin/tenants``             every tenant
 ``GET /_admin/tenants/{tenant}``    one tenant, or 404
 ``PUT /_admin/tenants/{tenant}``    create it (201) with ``{"retention_days": n,
-                                    "release": "…"}``; the same retention again is
-                                    accepted (200, ``release`` updated); another
-                                    retention is refused (409): a tenant keeps the
-                                    retention it was created with
+                                    "release": "…", "exchange_api_key": "…"}``; the
+                                    same retention again is accepted (200,
+                                    ``release`` updated, and the key replaced when
+                                    given); another retention is refused (409): a
+                                    tenant keeps the retention it was created with
 ==================================  ================================================
 
 A tenant is ``{"name", "archive_url", "archive_did", "upstream_host",
-"retention_days", "release", "created_at"}``. ``GET /healthz`` needs no token.
+"retention_days", "release", "created_at", "exchange_credential"}``, the last
+whether it holds an Exchange API key (never the key). ``GET /healthz`` needs no
+token.
 
 **What a directory does not give** (and S3 Object Lock in COMPLIANCE mode does):
 
@@ -93,7 +106,7 @@ from urllib.parse import urlsplit
 from atp.construct.archive_service import (
     ArchiveService,
     ArchiveSettings,
-    PublicExchange,
+    ExchangeReader,
 )
 from atp.construct.local import SQLiteKeyValueStore
 from atp.construct.ports import ConditionFailedError, HttpRequest, HttpResponse, StoredObject
@@ -397,18 +410,57 @@ def tenants_root(data_dir: str | Path) -> Path:
     return Path(data_dir).expanduser() / "tenants"
 
 
+API_KEY_FILE = "exchange-api-key"
+MAX_API_KEY_LENGTH = 1024
+
+
+def check_api_key(value: Any) -> str:
+    """An Exchange API key as a tenant keeps it: a non-empty printable string."""
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or len(value) > MAX_API_KEY_LENGTH
+        or not value.strip().isprintable()
+    ):
+        raise TenantError(400, "exchange_api_key is a non-empty string (an Exchange API key)")
+    return value.strip()
+
+
+def put_tenant_api_key(data_dir: str | Path, name: str, api_key: str) -> None:
+    """Keep ``api_key`` as the Exchange credential of the tenant ``name`` (mode 0600)."""
+    directory = tenants_root(data_dir) / check_tenant_name(name)
+    directory.mkdir(parents=True, exist_ok=True)
+    tmp = directory / f"{_TMP_PREFIX}{secrets.token_hex(8)}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(check_api_key(api_key))
+    os.replace(tmp, directory / API_KEY_FILE)
+
+
+def tenant_api_key(data_dir: str | Path, name: str) -> str | None:
+    """The Exchange credential of the tenant ``name``; ``None`` when it has none."""
+    try:
+        value = (tenants_root(data_dir) / name / API_KEY_FILE).read_text().strip()
+    except FileNotFoundError:
+        return None
+    return value or None
+
+
 def put_tenant(
     data_dir: str | Path,
     name: str,
     retention_days: int,
     release: str = "",
     *,
+    api_key: str | None = None,
     clock: Callable[[], float] = time.time,
 ) -> tuple[Tenant, bool]:
     """
     Create the tenant ``name`` under ``data_dir``, or confirm it; returns the tenant
     and whether it was created. An existing tenant keeps its retention: the same
     value is accepted (and ``release`` recorded when given), another is refused.
+    ``api_key``, when given, becomes the tenant's Exchange credential (replacing the
+    one it held).
 
     Raises:
         TenantError: 400 for a bad name or retention, 409 for another retention.
@@ -420,11 +472,15 @@ def put_tenant(
         raise TenantError(
             400, f"retention_days is between {MIN_RETENTION_DAYS} and {MAX_RETENTION_DAYS}"
         )
+    if api_key is not None:
+        api_key = check_api_key(api_key)
     directory = tenants_root(data_dir) / name
     existing = _read_tenant(directory)
     if existing is None:
         created = datetime.fromtimestamp(clock(), tz=UTC).isoformat(timespec="seconds")
         tenant = Tenant(name, retention_days, release, created)
+        if api_key is not None:
+            put_tenant_api_key(data_dir, name, api_key)
         _write_tenant(directory, tenant)
         return tenant, True
     if existing.retention_days != retention_days:
@@ -433,6 +489,8 @@ def put_tenant(
             f"the tenant {name} keeps Proofs {existing.retention_days} days, as it was created; "
             f"a retention of {retention_days} days is refused",
         )
+    if api_key is not None:
+        put_tenant_api_key(data_dir, name, api_key)
     if release and release != existing.release:
         existing = Tenant(name, existing.retention_days, release, existing.created_at)
         _write_tenant(directory, existing)
@@ -467,7 +525,8 @@ class LocalArchive:
     Args:
         data_dir: Where the tenants are kept.
         public_url: Where clients reach this process (``check_public_url``).
-        exchange: The Exchange, read without credentials.
+        exchange: The Exchange (``ExchangeReader``); each tenant reads it with its
+            own Exchange credential (``with_api_key``), never with another's.
         admin_token: The bearer token of the admin API; ``None`` turns it off.
         recognized_exchanges: Base URIs of further Exchanges whose systems may
             challenge.
@@ -479,7 +538,7 @@ class LocalArchive:
         self,
         data_dir: str | Path,
         public_url: str,
-        exchange: PublicExchange,
+        exchange: ExchangeReader,
         *,
         admin_token: str | None = None,
         recognized_exchanges: Iterable[str] = (),
@@ -494,7 +553,7 @@ class LocalArchive:
         self.immutable = immutable
         self._clock = clock
         self._lock = threading.Lock()
-        self._services: dict[str, tuple[Tenant, ArchiveService]] = {}
+        self._services: dict[str, tuple[Tenant, str | None, ArchiveService]] = {}
         tenants_root(self.data_dir).mkdir(parents=True, exist_ok=True)
 
     # -- tenants --------------------------------------------------------------------
@@ -519,6 +578,9 @@ class LocalArchive:
             "retention_days": tenant.retention_days,
             "release": tenant.release,
             "created_at": tenant.created_at,
+            "exchange_credential": service.exchange.has_credential
+            if isinstance(service.exchange, ExchangeReader)
+            else True,
         }
 
     def tenant(self, name: str) -> Tenant | None:
@@ -534,15 +596,25 @@ class LocalArchive:
             tenant = self.tenant(name)
             if tenant is None:
                 return None
-            if cached is not None and cached[0].retention_days == tenant.retention_days:
-                return cached[1]
+            api_key = tenant_api_key(self.data_dir, name)
+            if (
+                cached is not None
+                and cached[0].retention_days == tenant.retention_days
+                and cached[1] == api_key
+            ):
+                return cached[2]
             directory = tenants_root(self.data_dir) / name
+            exchange = (
+                self.exchange.with_api_key(api_key)
+                if isinstance(self.exchange, ExchangeReader)
+                else self.exchange
+            )
             service = ArchiveService(
                 ArchiveSettings(
                     url=self.archive_url(name),
                     retention_seconds=float(tenant.retention_days) * DAY_SECONDS,
                 ),
-                self.exchange,
+                exchange,
                 DirectoryObjectStore(
                     directory / "objects", clock=self._clock, immutable=self.immutable
                 ),
@@ -550,14 +622,16 @@ class LocalArchive:
                 recognized_exchanges=self.recognized_exchanges,
                 clock=self._clock,
             )
-            self._services[name] = (tenant, service)
+            self._services[name] = (tenant, api_key, service)
             return service
 
     def create_tenant(
-        self, name: str, retention_days: int, release: str = ""
+        self, name: str, retention_days: int, release: str = "", api_key: str | None = None
     ) -> tuple[Tenant, bool]:
         """``put_tenant`` in this archive's directory."""
-        return put_tenant(self.data_dir, name, retention_days, release, clock=self._clock)
+        return put_tenant(
+            self.data_dir, name, retention_days, release, api_key=api_key, clock=self._clock
+        )
 
     def sweep(self) -> int:
         """Remove expired Proofs and expired records of every tenant."""
@@ -626,8 +700,11 @@ class LocalArchive:
                 release = body.get("release", "")
                 if not isinstance(release, str) or len(release) > 200:
                     raise TenantError(400, "release is a string of at most 200 characters")
+                api_key = body.get("exchange_api_key")
+                if api_key is not None:
+                    api_key = check_api_key(api_key)
                 tenant, created = self.create_tenant(
-                    name, body.get("retention_days", DEFAULT_RETENTION_DAYS), release
+                    name, body.get("retention_days", DEFAULT_RETENTION_DAYS), release, api_key
                 )
                 return _json(201 if created else 200, self.describe(tenant))
             response = _refusal(405, "Method not allowed; use GET or PUT")
@@ -665,7 +742,7 @@ def archive_from_args(args: argparse.Namespace) -> LocalArchive:
         return LocalArchive(
             _setting(args, "data_dir", "ATP_ARCHIVE_DATA_DIR"),
             _setting(args, "public_url", "ATP_ARCHIVE_PUBLIC_URL"),
-            PublicExchange(exchange_url, system_uri_base=base or None),
+            ExchangeReader(exchange_url, system_uri_base=base or None),
             admin_token=os.environ.get(ADMIN_TOKEN_ENV) or None,
             recognized_exchanges=recognized,
             immutable=bool(args.immutable),
@@ -759,8 +836,17 @@ def cmd_tenant_add(args: argparse.Namespace) -> int:
     try:
         if public_url:
             public_url = check_public_url(public_url)
+        api_key = None
+        if args.exchange_api_key_file:
+            try:
+                api_key = Path(args.exchange_api_key_file).expanduser().read_text()
+            except OSError as e:
+                raise CLIError(f"cannot read --exchange-api-key-file: {e.strerror}") from e
         tenant, created = put_tenant(
-            _setting(args, "data_dir", "ATP_ARCHIVE_DATA_DIR"), args.name, args.retention_days
+            _setting(args, "data_dir", "ATP_ARCHIVE_DATA_DIR"),
+            args.name,
+            args.retention_days,
+            api_key=api_key,
         )
     except (TenantError, ValueError) as e:
         raise CLIError(str(e)) from e
@@ -855,6 +941,13 @@ def build_parser() -> argparse.ArgumentParser:
     common(add)
     add.add_argument("name")
     add.add_argument("--retention-days", type=int, default=DEFAULT_RETENTION_DAYS)
+    add.add_argument(
+        "--exchange-api-key-file",
+        metavar="PATH",
+        help="a file holding the organization's Exchange API key, with which the tenant "
+        "reads the key histories and system records it verifies (spec v0.3 §4.6); "
+        "without one, the tenant refuses every upload and Challenge",
+    )
     add.set_defaults(run=cmd_tenant_add)
     listing = tenant_sub.add_parser("list", help="list the tenants")
     common(listing)
@@ -886,8 +979,11 @@ __all__ = [
     "LocalArchive",
     "Tenant",
     "TenantError",
+    "check_api_key",
     "check_public_url",
     "list_tenants",
     "main",
     "put_tenant",
+    "put_tenant_api_key",
+    "tenant_api_key",
 ]

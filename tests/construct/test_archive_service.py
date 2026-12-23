@@ -21,6 +21,7 @@ from atp.construct.archive import ARCHIVE_COMMAND  # noqa: E402
 from atp.construct.archive_service import (  # noqa: E402
     ArchiveService,
     ArchiveSettings,
+    ExchangeReader,
     PublicExchange,
     archive_did,
 )
@@ -54,6 +55,8 @@ URL = f"https://{HOST}/archive"
 DID = f"did:web:{HOST}:archive"
 RETENTION_DAYS = 31
 TTL = 3600
+# The organization's archive credential (spec v0.3 §4.6: keys are read with one).
+ARCHIVE_KEY = "archive-api-key"
 
 
 class Clock:
@@ -168,7 +171,7 @@ class Archive:
 def make_service(stores: dict[str, Any], clock: Clock, **kwargs: Any) -> ArchiveService:
     return ArchiveService(
         ArchiveSettings(url=URL, retention_seconds=RETENTION_DAYS * 86400),
-        PublicExchange(EXCHANGE),
+        ExchangeReader(EXCHANGE, api_key=ARCHIVE_KEY),
         S3ObjectStore(BUCKET, client=stores["s3"], kms_key_id=KMS_KEY),
         DynamoKeyValueStore(TABLE, client=stores["dynamodb"], clock=clock, prefix="archive#"),
         clock=clock,
@@ -571,7 +574,7 @@ async def test_a_failing_store_is_retryable(archive, construct, monkeypatch):
 async def test_oversize_proof_is_refused_with_413(stores, router, clock, exchange, construct):
     service = ArchiveService(
         ArchiveSettings(url=URL, max_proof_bytes=2048),
-        PublicExchange(EXCHANGE),
+        ExchangeReader(EXCHANGE, api_key=ARCHIVE_KEY),
         S3ObjectStore(BUCKET, client=stores["s3"]),
         DynamoKeyValueStore(TABLE, client=stores["dynamodb"], prefix="archive#"),
         clock=clock,
@@ -912,7 +915,6 @@ async def test_an_exchange_that_keeps_commits_private_reads_as_not_found(
 
     async def private_commits(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/commit"):
-            assert "authorization" not in request.headers
             return httpx.Response(401, json={"error": "unauthorized"})
         return await exchange(request)
 
@@ -923,14 +925,57 @@ async def test_an_exchange_that_keeps_commits_private_reads_as_not_found(
     assert answer["error"]["code"] == -32001
 
 
-async def test_the_archive_sends_no_credentials(archive, router, construct, challenger):
+async def test_the_archive_reads_with_its_own_credential(archive, router, construct, challenger):
+    """Spec v0.3 §4.6: every read of the Exchange carries the archive's API key, and the
+    archive holds no signing key."""
     task_id = new_task_id()
     assert (await archive.put(construct, task_id, proof_bytes(construct, task_id)))[0] == 201
     await archive.challenge(challenger, construct.did, task_id)
     await archive.challenge(challenger, construct.did, new_task_id())
     sent = [r for r in router.requests if r.url.host == "exchange.test" and r.method == "GET"]
-    assert sent and all("authorization" not in r.headers for r in sent)
+    assert sent and all(r.headers["authorization"] == f"Bearer {ARCHIVE_KEY}" for r in sent)
     assert archive.service.exchange.signing_key is None
+    assert ARCHIVE_KEY not in repr(archive.service.exchange)
+
+
+async def test_without_a_credential_nothing_is_verified_or_stored(
+    stores, router, clock, exchange, construct, challenger
+):
+    """An archive without an Exchange credential refuses every upload and Challenge
+    (503, -32005): it never stores or answers what it cannot verify, and sends no
+    request it knows the Exchange refuses."""
+    assert PublicExchange is ExchangeReader  # the former name
+    service = ArchiveService(
+        ArchiveSettings(url=URL, retention_seconds=RETENTION_DAYS * 86400),
+        ExchangeReader(EXCHANGE),
+        S3ObjectStore(BUCKET, client=stores["s3"], kms_key_id=KMS_KEY),
+        DynamoKeyValueStore(TABLE, client=stores["dynamodb"], clock=clock, prefix="archive#"),
+        clock=clock,
+    )
+    archive = Archive(service, stores, clock)
+    router.mount(HOST, archive)
+    before = len(router.requests)
+    task_id = new_task_id()
+    status, answer = await archive.put(construct, task_id, proof_bytes(construct, task_id))
+    assert status == 503 and answer["error"]["code"] == -32005
+    assert "credential" in answer["error"]["message"]
+    assert stores["s3"].list_objects_v2(Bucket=BUCKET)["KeyCount"] == 0
+    answer = await archive.challenge(challenger, construct.did, task_id)
+    assert answer["error"]["code"] == -32005
+    assert "cannot read" in answer["error"]["data"]["reason"]
+    assert not [r for r in router.requests[before:] if r.url.host == "exchange.test"]
+
+
+async def test_a_refused_credential_is_not_an_outage(archive, exchange, construct, challenger):
+    """A key the Exchange refuses (401) refuses the upload and the Challenge, saying so."""
+    exchange.api_keys = {"some-other-key"}
+    task_id = new_task_id()
+    status, answer = await archive.put(construct, task_id, proof_bytes(construct, task_id))
+    assert status == 503 and answer["error"]["code"] == -32005
+    assert "refused" in answer["error"]["message"] or "credential" in answer["error"]["message"]
+    answer = await archive.challenge(challenger, construct.did, task_id)
+    assert answer["error"]["code"] == -32005
+    assert exchange.unauthorized
 
 
 async def test_unsigned_challenge_is_denied(archive, construct):
@@ -954,7 +999,9 @@ async def test_challenger_must_be_registered_and_its_signature_valid(
     foreign = await Participant("foreign", "agent", base="https://elsewhere.test").register()
     answer = await archive.challenge(foreign, construct.did, task_id)
     assert answer["error"]["code"] == -32004
-    # Recognized: answered.
+    # Recognized, but the archive holds no credential for that Exchange (spec v0.3
+    # §4.6, §16): its keys cannot be read, so the Challenge cannot be verified and is
+    # refused, without a request to that Exchange.
     recognizing = Archive(
         make_service(
             archive.stores, archive.clock, recognized_exchanges=["https://elsewhere.test"]
@@ -962,7 +1009,11 @@ async def test_challenger_must_be_registered_and_its_signature_valid(
         archive.stores,
         archive.clock,
     )
-    assert "result" in await recognizing.challenge(foreign, construct.did, task_id)
+    before = len(router.requests)
+    answer = await recognizing.challenge(foreign, construct.did, task_id)
+    assert answer["error"]["code"] == -32004
+    assert "credential" in answer["error"]["data"]["reason"]
+    assert not [r for r in router.requests[before:] if r.url.host == "elsewhere.test"]
 
 
 async def test_challenge_policy_may_bar_a_challenger(stores, router, clock, exchange, construct):
@@ -1060,6 +1111,7 @@ def test_the_function_locks_what_it_stores(stores):
 
 ENV = {
     "ATP_EXCHANGE_URL": EXCHANGE,
+    "ATP_API_KEY": ARCHIVE_KEY,
     "ATP_ARCHIVE_URL": URL,
     "ATP_TABLE": TABLE,
     "ATP_BUCKET": BUCKET,
@@ -1079,6 +1131,61 @@ def proxy_event(method: str, path: str, headers: dict[str, str], body: bytes, ho
         "isBase64Encoded": True,
         "requestContext": {"domainName": host, "stage": "live"},
     }
+
+
+async def test_function_reads_its_api_key_from_parameter_store(
+    stores, router, exchange, construct, monkeypatch, caplog
+):
+    """The hosted archive's Exchange credential is the SecureString the Exchange writes
+    at /atp/archive/exchange-api-key (ATP_API_KEY_PARAMETER). Before it exists the
+    archive refuses what it cannot verify, and is built again at the next invocation;
+    the key is never logged."""
+    ssm = boto3.client("ssm", region_name=REGION)
+    clients = {**stores, "ssm": ssm}
+    name = "/atp/archive/exchange-api-key"
+    env = {k: v for k, v in ENV.items() if k != "ATP_API_KEY"} | {"ATP_API_KEY_PARAMETER": name}
+    service = archive_aws.service_from_env(env, clients=clients)
+    assert not service.exchange.has_credential
+    clock = Clock()
+    task_id = new_task_id()
+    proof = proof_bytes(construct, task_id)
+    url, headers = upload(construct, task_id, proof, clock)
+    answer = await archive_aws.handle_event(
+        proxy_event("PUT", httpx.URL(url).path, headers, proof), service
+    )
+    assert answer["statusCode"] == 503
+    ssm.put_parameter(Name=name, Value="hosted-archive-key", Type="SecureString")
+    service = archive_aws.service_from_env(env, clients=clients)
+    assert service.exchange.has_credential
+    answer = await archive_aws.handle_event(
+        proxy_event("PUT", httpx.URL(url).path, headers, proof), service
+    )
+    assert answer["statusCode"] == 201
+    sent = [r for r in router.requests if r.url.host == "exchange.test" and r.method == "GET"]
+    assert sent[-1].headers["authorization"] == "Bearer hosted-archive-key"
+    assert "hosted-archive-key" not in caplog.text
+
+    # The instance's archive is built again while it has no credential.
+    built: list[bool] = []
+
+    def from_env(*args: Any, **kwargs: Any) -> ArchiveService:
+        built.append(True)
+        return make_service(stores, Clock()) if len(built) > 1 else service_without_key()
+
+    def service_without_key() -> ArchiveService:
+        return ArchiveService(
+            ArchiveSettings(url=URL),
+            ExchangeReader(EXCHANGE),
+            S3ObjectStore(BUCKET, client=stores["s3"]),
+            DynamoKeyValueStore(TABLE, client=stores["dynamodb"], prefix="archive#"),
+        )
+
+    monkeypatch.setattr(archive_aws, "service_from_env", from_env)
+    monkeypatch.setattr(archive_aws, "_service", None)
+    assert not archive_aws._instance().exchange.has_credential
+    assert archive_aws._instance().exchange.has_credential
+    first = archive_aws._instance()
+    assert archive_aws._instance() is first and len(built) == 2
 
 
 async def test_function_from_its_environment(stores, router, exchange, construct, challenger):

@@ -26,6 +26,7 @@ from atp.core.exceptions import (
     ATPAuthError,
     ATPChallengeError,
     ATPCommitError,
+    ATPCredentialRequiredError,
     ATPError,
     ATPNetworkError,
     ATPNotFoundError,
@@ -89,6 +90,25 @@ def _network_error(message: str, error: httpx.RequestError) -> ATPError:
     except RuntimeError:  # no request attached
         url = None
     return transport_security_error(error, url) or ATPNetworkError(message)
+
+
+def _credential_refused(what: str) -> ATPCredentialRequiredError:
+    """The error for a read of the Exchange that refused this client's API key (401)."""
+    return ATPCredentialRequiredError(
+        f"The Exchange refused the API key reading {what} (401): the key is missing, "
+        "invalid, or revoked. A v0.3 Exchange serves a system's DID document, key "
+        "history, and metadata, and its own countersignature keys, only with a "
+        "credential (spec §4.6, §11.4)."
+    )
+
+
+def _credential_required(url: str) -> ATPCredentialRequiredError:
+    """The error for a read made without a credential that the Exchange refused."""
+    return ATPCredentialRequiredError(
+        f"{url} is not served without a credential: a v0.3 Exchange serves a system's "
+        "DID document, key history, and metadata only with its own credential "
+        "(spec §4.6); public reads between Exchanges belong to §16"
+    )
 
 
 def _json(response: Any) -> Any:
@@ -827,7 +847,9 @@ class ATPClient:
 
     async def get_system(self, system_id: str) -> System:
         """
-        Get system details by ID.
+        Get system details by ID (``GET /systems/{id}``), read with this client's API
+        key: a v0.3 Exchange serves a system's metadata only with a credential
+        (spec §4.6, §12.1).
 
         Args:
             system_id: System identifier
@@ -838,7 +860,8 @@ class ATPClient:
         Raises:
             ATPQueryError: If system not found or query fails
             ATPNetworkError: If network communication fails
-            ATPAuthError: If API key authentication fails
+            ATPCredentialRequiredError: If the Exchange refuses the API key (401);
+                an ``ATPAuthError``
         """
         client = self._get_client()
 
@@ -847,7 +870,7 @@ class ATPClient:
             response = await client.get(f"/api/v1/systems/{system_id}")
 
             if response.status_code == 401:
-                raise ATPAuthError("Invalid API key")
+                raise _credential_refused(f"the record of system {system_id}")
 
             if response.status_code == 404:
                 raise ATPNotFoundError(f"System {system_id} not found")
@@ -1502,9 +1525,11 @@ class ATPClient:
         """
         Get the key history of a system (spec §4.6, ``GET /systems/{id}/keys``):
         every key it registered, with ``valid_from``, ``valid_until``, and
-        ``compromised_since`` times (a public JWK Set).
+        ``compromised_since`` times (a JWK Set), read with this client's API key
+        (v0.3 Exchanges serve it only with a credential, §4.6).
 
         Raises:
+            ATPCredentialRequiredError: If the Exchange refuses the API key (401)
             ATPNotFoundError: If the system is not registered
             ATPQueryError: If the query fails or a key is malformed
             ATPNetworkError: If network communication fails
@@ -1517,11 +1542,14 @@ class ATPClient:
 
     async def get_public_system(self, system_uri: str) -> System:
         """
-        Get a system's metadata, including its ``type``, at any Exchange from
-        ``GET {system_uri}`` (spec §12.1), served without authentication so that a
-        receiver can confirm a delegation chain is rooted in a Construct (§9.4).
+        Get a system's metadata, including its ``type``, from ``GET {system_uri}``
+        without a credential. A v0.3 Exchange does not serve it so (spec §4.6, §12.1:
+        it is read with an Exchange credential, ``get_system``); only an Exchange
+        that offers public reads between Exchanges (§16) does. ``ExchangeResolver``
+        does not use it.
 
         Raises:
+            ATPCredentialRequiredError: If the Exchange requires a credential (401, 403)
             ATPNotFoundError: If the system is not registered there
             ATPQueryError: If the query fails or the record is malformed
             ATPNetworkError: If network communication fails
@@ -1534,6 +1562,8 @@ class ATPClient:
                 response = await public.get(url)
         except httpx.RequestError as e:
             raise _network_error(f"Network error querying {url}: {e}", e) from e
+        if response.status_code in (401, 403):
+            raise _credential_required(url)
         if response.status_code == 404:
             raise ATPNotFoundError(f"{system_uri} not found")
         if response.status_code != 200:
@@ -1545,10 +1575,14 @@ class ATPClient:
 
     async def get_public_key_history(self, system_uri: str) -> list[RegisteredKey]:
         """
-        Get the key history of a system at any Exchange from its public JWK Set at
-        ``{system_uri}/keys`` (spec §4.6), without an API key.
+        Get the key history of a system from ``{system_uri}/keys`` without a
+        credential. A v0.3 Exchange does not serve it so (spec §4.6: it is read with
+        an Exchange credential, ``get_key_history``); only an Exchange that offers
+        public reads between Exchanges (§16) does. ``ExchangeResolver`` does not use
+        it.
 
         Raises:
+            ATPCredentialRequiredError: If the Exchange requires a credential (401, 403)
             ATPNotFoundError: If the system is not registered there
             ATPQueryError: If the query fails or a key is malformed
             ATPNetworkError: If network communication fails
@@ -1561,6 +1595,8 @@ class ATPClient:
                 response = await public.get(url)
         except httpx.RequestError as e:
             raise _network_error(f"Network error querying {url}: {e}", e) from e
+        if response.status_code in (401, 403):
+            raise _credential_required(url)
         if response.status_code == 404:
             raise ATPNotFoundError(f"{system_uri} not found")
         if response.status_code != 200:
@@ -1573,8 +1609,12 @@ class ATPClient:
     async def get_did_document(self, system_id: str) -> dict[str, Any]:
         """
         Get the DID document of a system (spec §4.6, ``GET /systems/{id}/did.json``),
-        which lists the keys currently valid. Parse its keys with
+        which lists the keys currently valid, read with this client's API key (v0.3
+        Exchanges serve it only with a credential). Parse its keys with
         ``atp.core.identity.parse_did_document``.
+
+        Raises:
+            ATPCredentialRequiredError: If the Exchange refuses the API key (401)
         """
         data = await self._get_json(f"/api/v1/systems/{system_id}/did.json", f"System {system_id}")
         if not isinstance(data, dict):
@@ -1695,7 +1735,7 @@ class ATPClient:
         except httpx.RequestError as e:
             raise _network_error(f"Network error querying {path}: {e}", e) from e
         if response.status_code == 401:
-            raise ATPAuthError("Invalid API key")
+            raise _credential_refused(what)
         if response.status_code == 404:
             raise ATPNotFoundError(f"{what} not found")
         if response.status_code != 200:
@@ -1707,12 +1747,15 @@ class ATPClient:
 
     async def get_exchange_keys(self) -> list[RegisteredKey]:
         """
-        Get the Exchange's countersignature keys (spec §11.4, ``GET /exchange/keys``).
+        Get the Exchange's countersignature keys (spec §11.4, ``GET /exchange/keys``),
+        read with this client's API key: a v0.3 Exchange serves them only with a
+        credential (§4.6, §11.4).
 
         Returns:
             The keys, each with its algorithm and validity period
 
         Raises:
+            ATPCredentialRequiredError: If the Exchange refuses the API key (401)
             ATPQueryError: If the query fails or a key is malformed
             ATPNetworkError: If network communication fails
         """
@@ -1722,6 +1765,8 @@ class ATPClient:
             logger.debug("Fetching exchange countersignature keys...")
             response = await client.get("/api/v1/exchange/keys")
 
+            if response.status_code == 401:
+                raise _credential_refused("the Exchange's countersignature keys")
             if response.status_code != 200:
                 error_detail = (
                     response.json().get("error", response.text)

@@ -104,7 +104,8 @@ Serving the challenge side is one route: mount `ChallengeHandler` at your regist
 verifies the signed Challenge (a UCAN invocation signed with the challenger's registered key),
 returns the stored proof, and answers denials with the spec's JSON-RPC error codes (`-32001` not
 found, `-32002` expired — also after the Proof is deleted, `-32003` denied, `-32004` unrecognized
-Exchange, `-32005` Exchange unreachable, `-32006` invalid signed request):
+Exchange, `-32005` Exchange unreachable or the challenger's keys unreadable, `-32006` invalid
+signed request):
 
 ```python
 from atp import ChallengeHandler
@@ -143,6 +144,30 @@ See [`examples`](https://github.com/aiquilibria/atp-examples) for a complete Fas
 | `atp.core.utils` | `atp_task` context manager — proof lifecycle without boilerplate |
 | `atp.construct` | Construct runtime: attached servers at one MCP endpoint each, access by UCAN delegation or token, every use recorded (spec §4.3, §8.5) |
 | `atp.adapters.base` | `FrameworkAdapter` — the extension point for framework integrations |
+
+### Reading keys needs a credential (spec v0.3 §4.6, §11.4)
+
+An Exchange serves a system's DID document (`/systems/{id}/did.json`), key history
+(`/systems/{id}/keys`), and metadata (`/systems/{id}`), and its own countersignature keys
+(`/exchange/keys`), only with a credential. Every verifier in the SDK reads them with the
+API key of its `ATPClient` (`Authorization: Bearer <key>`): `ExchangeResolver` (signed
+requests, delegation chains and the "is a registered Construct" check, Challenges),
+`ATPClient.verify_assessment`, countersignature and grant verification. Nothing is
+accepted unverified:
+
+- a key the Exchange refuses (`401`) raises `ATPCredentialRequiredError` (an
+  `ATPAuthError`); a signed request or Challenge whose keys cannot be read is refused
+  (`-32005`, `IssuerKeysUnreadableError`);
+- a system of another Exchange cannot be verified, since the verifier holds no
+  credential there: `ExchangeResolver` raises `ATPForeignExchangeError` without a
+  request, and the request is refused as from an unrecognized Exchange (`-32004`),
+  even when that Exchange is listed in `recognized_exchanges`. Public reads between
+  Exchanges belong to their interoperation (spec §16);
+- a generic did:web resolver, which holds no credential, cannot resolve these DIDs.
+
+The Proof archive of local Constructs (`atp-archive`, `atp.construct.archive_aws`) holds
+its organization's API key for these reads (`deploy/local/LOCAL.md`,
+`deploy/aws/HOSTED.md`).
 
 ## 🔌 Framework adapters
 
@@ -316,8 +341,8 @@ the Construct answers its MCP and A2A callers in the same binding.
 committed sketch (§8.2), runs the omission check (§9.5: every caller Task named by a use
 must list it in its public dependencies, and a caller Task still uncommitted at the end
 of its registered retention window after the use counts as missing; a missing listing is
-reported as Integrity `compromised`. Callers at another Exchange are checked from its
-public commits where it serves them, and otherwise only logged), draws the challenge coin
+reported as Integrity `compromised`. A caller at another Exchange cannot be checked:
+the Construct holds no credential there, so the check is logged as not possible), draws the challenge coin
 (`Settings.challenge_probability`), and commits `R` last with dependencies `[A, U_last]`.
 Scheduled events (`handle_event`) close Tasks whose agent never returns and retry pending
 commits; the events `run_task`, `open_task`, and `close_task` invoke an agent.

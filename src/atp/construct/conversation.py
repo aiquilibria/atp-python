@@ -33,8 +33,8 @@ every record against what it reads from the Exchange, and the page shows its res
 
 **The grant** (the integrator's decision D3): ``base64url(claims_json) "."
 base64url(signature)``, unpadded; the signature is ML-DSA-65 by the Exchange's key (its
-``GET /api/v1/exchange/keys``) over ``"aiquilibria-conversation-grant/v1\\n"`` and
-``claims_json``, itself the claims' canonical JSON. The Construct checks the signature,
+``GET /api/v1/exchange/keys``, read with the Construct's API key, spec v0.3 §11.4) over
+``"aiquilibria-conversation-grant/v1\\n"`` and ``claims_json``, itself the claims' canonical JSON. The Construct checks the signature,
 ``typ`` and ``v``, ``iss`` (the Exchange's public base URL), ``aud`` (its own address) and
 ``construct_id``, ``iat``/``exp`` (60 s of skew, a lifetime of at most 300 s), ``org``
 (its organization) and ``sub`` (its owner, or any member for a shared Construct), and
@@ -107,7 +107,7 @@ from atp.construct.sessions import (
     SessionNotFoundError,
     check_session_index,
 )
-from atp.core.exceptions import ATPError
+from atp.core.exceptions import ATPCredentialRequiredError, ATPError
 from atp.core.hashing import canonical_json, compute_proof_hash, hash_with_prefix, parse_json
 from atp.core.identity import RegisteredKey, parse_key_list, system_uri_from_did
 from atp.core.keys import b64url_decode
@@ -866,6 +866,14 @@ class Conversations:
         try:
             try:
                 keys = await self._exchange_keys()
+            except ATPCredentialRequiredError:
+                # The grant cannot be verified without the Exchange's keys, which a
+                # v0.3 Exchange serves only with the Construct's API key (§11.4).
+                logger.error(
+                    "The Exchange refused the Construct's API key reading its "
+                    "countersignature keys: no grant can be verified"
+                )
+                return self._error(503, "not_serving", "The platform refused this Construct.")
             except ATPError as e:
                 logger.warning(f"The Exchange's keys cannot be read: {type(e).__name__}")
                 return self._error(503, "not_serving", "The platform could not be reached.")

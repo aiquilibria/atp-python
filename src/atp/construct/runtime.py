@@ -2210,42 +2210,29 @@ class Construct:
 
     async def _caller_commit(self, iss: str, caller_task_id: str) -> Commit | None:
         """
-        The commit of a caller's Task, from public data where available: through this
-        Construct's Exchange, or ``GET {System URI}/tasks/{task_id}/commit`` at another
-        recognized Exchange. ``None`` when not committed (yet).
+        The commit of a caller's Task, read through this Construct's Exchange with its
+        API key. ``None`` when not committed (yet).
 
         Raises:
-            _UnverifiableError: the caller's Exchange is not recognized, or does not serve
-                its commits without authentication.
+            _UnverifiableError: the caller is a system of another Exchange (recognized
+                or not): this Construct holds no credential for it, and a v0.3
+                Exchange serves its reads only with one (spec §4.6, §12.1; public
+                reads between Exchanges belong to §16), so nothing is read there.
             ATPError: the Exchange could not be reached.
         """
         try:
             system_id, here = self.resolver.locate(iss)
         except ATPError as e:
             raise _UnverifiableError(str(e)) from e
-        if here:
-            try:
-                return await self.client.get_commit_by_system_and_task(system_id, caller_task_id)
-            except ATPNotFoundError:
-                return None
-        url = f"{system_uri_from_did(iss)}/tasks/{caller_task_id}/commit"
+        if not here:
+            raise _UnverifiableError(
+                f"{iss} is a system of another Exchange, for which this Construct holds no "
+                "credential (spec v0.3 §4.6, §16)"
+            )
         try:
-            async with self.http(url, 30.0) as http:
-                response = await http.get(url)
-        except httpx.HTTPError as e:
-            raise (
-                transport_security_error(e, url) or ATPError(f"could not reach {url}: {e}")
-            ) from e
-        if response.status_code == 404:
+            return await self.client.get_commit_by_system_and_task(system_id, caller_task_id)
+        except ATPNotFoundError:
             return None
-        if response.status_code in (401, 403):
-            raise _UnverifiableError(f"{url} is not served without authentication")
-        if response.status_code != 200:
-            raise ATPError(f"{url} answered {response.status_code}")
-        try:
-            return Commit.from_api_response(response.json())
-        except (KeyError, ValueError) as e:
-            raise ATPError(f"malformed commit from {url}: {e}") from e
 
     async def _retention_end(self, iss: str, used_at: float) -> float | None:
         """The end of the caller's registered retention window after a use (§9.5)."""
@@ -2275,9 +2262,9 @@ class Construct:
         through the Assessment API. Caller Tasks not yet committed are checked again
         by the scheduler, at doubling intervals up to that end.
 
-        Callers registered at another Exchange are checked from its public data when
-        it serves commits without authentication; otherwise the check is not possible
-        for the Construct and is logged. ``name`` names the scheduled recheck
+        Callers registered at another Exchange cannot be checked: this Construct holds
+        no credential for that Exchange (spec v0.3 §4.6, §16), so the check is not
+        possible and is logged as a warning. ``name`` names the scheduled recheck
         (default ``omission-<task_id>``; a Task kept open checks each invocation's uses
         under its own name, so that one recheck does not replace another).
         """
@@ -2295,7 +2282,7 @@ class Construct:
             try:
                 commit = await self._caller_commit(iss, caller_task_id)
             except _UnverifiableError as e:
-                logger.info(f"Omission check of {caller_task_id} of {iss} not possible: {e}")
+                logger.warning(f"Omission check of {caller_task_id} of {iss} not possible: {e}")
                 continue
             except ATPError as e:
                 logger.warning(f"Omission check of {caller_task_id} deferred: {e}")

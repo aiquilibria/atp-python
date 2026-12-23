@@ -7,9 +7,14 @@ organization's hosting, before committing them (``atp.construct.archive``, the
 client), and the archive answers ``atp.challenge`` for them. ``ArchiveService`` is
 that archive: one HTTP application at ``{archive_url}``
 (``https://<slug>.<parent>/archive`` in the hosted deployment, ``deploy/aws/HOSTED.md``)
-with the DID ``did:web:<slug>.<parent>:archive``. It holds no signing key and no
-Exchange API key: every answer is either a status or a stored Proof, which the
-challenger verifies against the committed Proof Sketch.
+with the DID ``did:web:<slug>.<parent>:archive``. It holds no signing key: every
+answer is either a status or a stored Proof, which the challenger verifies against
+the committed Proof Sketch. It holds one Exchange API key, the organization's
+archive credential (``ExchangeReader``), with which it reads what it verifies: the
+uploaders' and challengers' key histories and system records, which a v0.3 Exchange
+serves only with a credential (spec §4.6). Without that credential the archive
+refuses every upload and Challenge it cannot verify (503, ``-32005``); it never
+accepts one unverified. See ``HOSTED.md`` for how the Exchange delivers it.
 
 ==============================  =====================================================
 ``PUT {url}/proofs/{task_id}``  store a Proof (the upload of ``HttpProofArchive`` and
@@ -31,9 +36,9 @@ runs the receiver checks of §7.5 and then requires that
   Proofs only as itself (a Construct, or an agent a local Construct runs);
 - ``iss`` is a system of this organization: registered at the organization's
   Exchange, not deprecated, and with this archive as its registered ``url`` (its
-  challenge address). The archive reads this from the system's public record
-  (``GET /systems/{id}``, served without authentication, §12.1), so it needs no API
-  key; see ``HOSTED.md`` for what the Exchange guarantees about that ``url``;
+  challenge address). The archive reads this from the system's record
+  (``GET /systems/{id}``, read with the archive's credential, §4.6, §12.1); see
+  ``HOSTED.md`` for what the Exchange guarantees about that ``url``;
 - the Proof's ``storage.expires_at`` is within the archive's retention.
 
 The bytes are stored unchanged under ``proofs/<system_id>/<task_id>``, where the
@@ -91,6 +96,7 @@ from atp.core.challenge import (
 from atp.core.client import ATPClient
 from atp.core.config import ATPConfig
 from atp.core.exceptions import (
+    ATPCredentialRequiredError,
     ATPError,
     ATPNotFoundError,
     ATPProofExpiredError,
@@ -124,7 +130,7 @@ MAX_CHALLENGE_BYTES = 64 * 1024  # a Challenge is a task_id and one signed invoc
 PROOFS_PATH = "/proofs/"
 DID_DOCUMENT_PATH = "/did.json"
 SYSTEM_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-# How long a system's public record is reused: a removed Construct (its system
+# How long a system's record is reused: a removed Construct (its system
 # deprecated at the Exchange) stops uploading within this time.
 RECORD_TTL_SECONDS = 60.0
 
@@ -191,11 +197,21 @@ class ArchiveSettings:
         return urlsplit(self.url).netloc.lower()
 
 
-class PublicExchange(ATPClient):
+NO_CREDENTIAL = (
+    "the archive holds no Exchange credential: a v0.3 Exchange serves key histories and "
+    "system records only with one (spec §4.6), so nothing can be verified; give the "
+    "archive its organization's archive API key"
+)
+
+
+class ExchangeReader(ATPClient):
     """
-    An Exchange read without credentials: key histories and system records, which
-    an Exchange serves without authentication (spec §4.6, §12.1). It holds no API
-    key and no signing key, and sends no ``Authorization`` header.
+    The organization's Exchange as the archive reads it: key histories and system
+    records (spec §4.6, §12.1), read with ``api_key``, the archive's Exchange
+    credential (``Authorization: Bearer <api_key>``). It holds no signing key.
+
+    Without ``api_key`` it sends nothing: every read raises
+    ``ATPCredentialRequiredError``, and the archive refuses what it cannot verify.
 
     ``system_uri_base``: the base of the Exchange's System URIs (and so of its
     systems' DIDs) when it differs from ``exchange_url``.
@@ -208,24 +224,56 @@ class PublicExchange(ATPClient):
         system_uri_base: str | None = None,
         timeout: int = 10,
         tls_context: Any = None,
+        api_key: str | None = None,
     ):
         super().__init__(
             ATPConfig(
-                api_key="-",  # required by ATPConfig; never sent (see _get_client)
+                # ATPConfig requires a key; "-" stands for none and is never sent.
+                api_key=api_key or "-",
                 exchange_url=exchange_url.rstrip("/"),
                 commit_timeout=timeout,
                 tls_context=tls_context,
             )
         )
+        self._api_key = api_key or None
         self._signing_key = None
         self._base = (system_uri_base or exchange_url).rstrip("/")
         self._public: httpx.AsyncClient | None = None
         self._public_loop: asyncio.AbstractEventLoop | None = None
 
+    def __repr__(self) -> str:  # never the key
+        return (
+            f"{type(self).__name__}({self.config.exchange_url!r}, credential={self.has_credential})"
+        )
+
+    @property
+    def has_credential(self) -> bool:
+        """Whether this reader holds an Exchange credential."""
+        return self._api_key is not None
+
+    def with_api_key(self, api_key: str | None) -> ExchangeReader:
+        """The same Exchange read with another credential (``None``: none)."""
+        return ExchangeReader(
+            self.config.exchange_url or "",
+            system_uri_base=self._base,
+            timeout=self.config.commit_timeout,
+            tls_context=self.config.tls_context,
+            api_key=api_key,
+        )
+
     def exchange_base_uri(self) -> str:
         return self._base
 
+    async def __aenter__(self) -> ExchangeReader:
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        if self._public is not None:
+            await self._public.aclose()
+
     def _get_client(self) -> httpx.AsyncClient:
+        if self._api_key is None:
+            raise ATPCredentialRequiredError(NO_CREDENTIAL)
         try:
             loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
         except RuntimeError:
@@ -233,17 +281,33 @@ class PublicExchange(ATPClient):
         if self._public is None or self._public.is_closed or self._public_loop is not loop:
             url = self.config.exchange_url or ""
             self._public = httpx.AsyncClient(
-                base_url=url, timeout=self.config.commit_timeout, verify=self.tls_verify(url)
+                base_url=url,
+                timeout=self.config.commit_timeout,
+                verify=self.tls_verify(url),
+                headers={"Authorization": f"Bearer {self._api_key}"},
             )
             self._public_loop = loop
         return self._public
 
+    async def get_public_system(self, system_uri: str) -> Any:
+        raise ATPCredentialRequiredError(
+            f"the archive reads no system without a credential: {system_uri}"
+        )
+
+    async def get_public_key_history(self, system_uri: str) -> Any:
+        raise ATPCredentialRequiredError(
+            f"the archive reads no keys without a credential: {system_uri}"
+        )
+
     async def public_record(self, system_id: str) -> dict[str, Any]:
         """
-        The public record of a system (``GET /systems/{id}``): ``system_uri``,
-        ``did``, ``type``, ``name``, ``url``, ``proof_ttl_seconds``, ``status``.
+        The record of a system (``GET /systems/{id}``, read with the archive's
+        credential): ``system_uri``, ``did``, ``type``, ``name``, ``url``,
+        ``proof_ttl_seconds``, ``status``.
 
         Raises:
+            ATPCredentialRequiredError: If the archive holds no credential, or the
+                Exchange refuses it
             ATPNotFoundError: If the system is not registered
             ATPError: If the Exchange cannot be reached or answers otherwise
         """
@@ -253,6 +317,10 @@ class PublicExchange(ATPClient):
         if not isinstance(record, dict):
             raise ATPError(f"Invalid system record of {system_id}")
         return record
+
+
+# The name of v0.2 and early v0.3, when these reads were served without a credential.
+PublicExchange = ExchangeReader
 
 
 class StoredProof(dict[str, Any]):
@@ -466,7 +534,8 @@ class ArchiveService:
 
     Args:
         settings: The archive's address, DID, retention, and size limit.
-        exchange: The organization's Exchange, read without credentials.
+        exchange: The organization's Exchange, read with the archive's credential
+            (``ExchangeReader``; without one every verification is refused).
         objects: Where the Proofs' bytes are kept (create-only).
         kv: The record of each stored Proof, and the nonces seen.
         policy: Optional challenge policy (``atp.core.challenge.ChallengePolicy``);
@@ -480,7 +549,7 @@ class ArchiveService:
     def __init__(
         self,
         settings: ArchiveSettings,
-        exchange: PublicExchange,
+        exchange: ExchangeReader,
         objects: ObjectStore,
         kv: KeyValueStore,
         *,
@@ -490,6 +559,10 @@ class ArchiveService:
     ):
         self.settings = settings
         self.exchange = exchange
+        if not getattr(exchange, "has_credential", True):
+            logger.error(
+                f"Archive {settings.url}: {NO_CREDENTIAL}; every upload and Challenge is refused"
+            )
         self.objects = objects
         self.kv = kv
         self.policy = policy
@@ -519,7 +592,7 @@ class ArchiveService:
         )
 
     async def _record(self, system_id: str) -> dict[str, Any]:
-        """The system's public record at the organization's Exchange (cached briefly)."""
+        """The system's record at the organization's Exchange (cached briefly)."""
         now = self._clock()
         cached = self._records.get(system_id)
         if cached is not None and cached[0] > now:
@@ -551,6 +624,14 @@ class ArchiveService:
             raise ArchiveRefusedError(403, EXCHANGE_NOT_RECOGNIZED, str(e)) from e
         except ATPNotFoundError as e:
             raise ArchiveRefusedError(403, CHALLENGE_DENIED, str(e)) from e
+        except ATPCredentialRequiredError as e:
+            logger.error(f"Cannot read the record of {did}: {e}")
+            raise ArchiveRefusedError(
+                503,
+                VALIDATION_UNAVAILABLE,
+                "the archive cannot read the Exchange: it holds no Exchange credential, or "
+                "the Exchange refused it",
+            ) from e
         except ATPError as e:
             logger.error(f"Looking up {did} at the Exchange failed: {e}")
             raise ArchiveRefusedError(
@@ -861,6 +942,7 @@ __all__ = [
     "ArchiveRefusedError",
     "ArchiveService",
     "ArchiveSettings",
+    "ExchangeReader",
     "ProofConflictError",
     "PublicExchange",
     "StoredProof",

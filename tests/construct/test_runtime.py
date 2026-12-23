@@ -862,40 +862,33 @@ async def test_recheck_is_capped_at_the_end_of_retention(gateway, agent, exchang
     assert at == pytest.approx(used_at + 3600)
 
 
-async def test_omission_check_at_another_exchange(gateway, router, agent, exchange, clock):
-    """A caller of another recognized Exchange is checked from its public commits;
-    where they need authentication, the check is not possible and is logged."""
+async def test_a_caller_of_another_exchange_cannot_be_verified(
+    gateway, router, agent, exchange, clock
+):
+    """Spec v0.3 §4.6, §16: the Construct holds no credential for another Exchange,
+    even a recognized one, so it cannot read a caller's keys there: the delegated call
+    is refused as unverifiable (-32004), never served unverified, and nothing is read
+    there. Its omission check, too, is not possible (logged), without a request."""
     other = FakeExchange("https://other.test")
     router.mount("other.test", other)
     foreigner = Participant("foreign-agent", "agent", base="https://other.test")
     await foreigner.register()
     gateway.construct.resolver.recognized_exchanges.append("https://other.test")
-    public_commits = {"open": True}
-
-    async def other_exchange(request):
-        path = request.url.path
-        if "/tasks/" in path and not request.headers.get("authorization"):
-            if not public_commits["open"]:
-                return httpx.Response(401, json={"error": "authentication required"})
-        return await other(request)
-
-    router.mount("other.test", other_exchange)
     opened = await gateway.construct.open_task(
         AgentTarget(did=foreigner.did, url="https://agent.test/"),
         "q",
         [Grant(CRM, CRM_POLICY)],
         deadline=deadline(clock),
     )
+    before = len(router.requests)
     caller = new_task_id()
     status, body = await call(gateway, foreigner, opened.delegations, caller=caller, clock=clock)
-    assert status == 200, body
-    await foreigner.record(caller, "q", "r", [])  # omits the use
-    uses = gateway.construct.task_record(opened.task_id)["uses"]
+    assert status == 403 and body["error"]["code"] == -32004
+    assert "credential" in body["error"]["message"]
+    assert not [r for r in router.requests[before:] if r.url.host == "other.test"]
+    assert gateway.construct.task_record(opened.task_id)["uses"] == []
 
-    report = await gateway.construct.check_omissions(opened.task_id, uses)
-    assert report.omitted == {caller: [uses[0]["task_id"]]}
-    assert exchange.assessments == [] and other.assessments == []  # not reported there
-
-    public_commits["open"] = False
-    report = await gateway.construct.check_omissions(opened.task_id, uses)
+    use = {"iss": foreigner.did, "caller_task_id": caller, "task_id": new_task_id()}
+    report = await gateway.construct.check_omissions(opened.task_id, [use])
     assert report.checked == [] and report.pending == [] and report.omitted == {}
+    assert not [r for r in router.requests[before:] if r.url.host == "other.test"]
