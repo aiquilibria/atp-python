@@ -488,6 +488,17 @@ class Settings:
             refused (``LocalServerLimitError``).
         local_server_grace_seconds: How long a local server's process group is given
             after ``SIGTERM`` before it is sent ``SIGKILL``.
+        session_idle_seconds: How long a session (a Task kept open across
+            invocations, ``atp.construct.sessions``) stays open with no invocation of
+            its agent under way before it is closed and committed (default 300).
+        session_turn_seconds: The default deadline of one invocation within a
+            session; its delegations or token expire then (at most
+            ``stream_lease_seconds``).
+        session_poll_seconds: How often a running invocation reads the session's
+            record for uses and a stop asked from another request or instance.
+        max_session_turns: The most invocations one session records (as
+            aiquilibria-desktop's ``MaxSessionTurns``); then it is closed and a new
+            session continues it.
     """
 
     challenge_probability: float = 0.0
@@ -504,6 +515,10 @@ class Settings:
     stream_heartbeat_seconds: float = 30.0
     max_local_servers: int = 8
     local_server_grace_seconds: float = 5.0
+    session_idle_seconds: float = 300.0
+    session_turn_seconds: float = 600.0
+    session_poll_seconds: float = 0.25
+    max_session_turns: int = 1000
 
     def __post_init__(self) -> None:
         hosts = self.lenient_hosts
@@ -795,6 +810,10 @@ class Construct:
         self._verifier: RequestVerifier | None = None
         self._background: set[asyncio.Task[Any]] = set()
         self._cache: dict[Any, tuple[float, Any]] = {}
+        self._listeners: dict[str, set[asyncio.Event]] = {}
+        from atp.construct.sessions import Sessions
+
+        self.sessions = Sessions(self)
         bind = getattr(scheduler, "bind", None)
         if callable(bind):
             bind(self.handle_event)
@@ -904,6 +923,28 @@ class Construct:
             raise LocalServerLimitError(str(e)) from None
 
     # -- task records ----------------------------------------------------
+
+    def listen(self, task_id: str) -> asyncio.Event:
+        """
+        An event set, in this process, whenever a use of ``task_id`` is claimed or
+        committed (``notify``); ``unlisten`` it when done. Other instances learn of
+        changes from the key-value store only.
+        """
+        event = asyncio.Event()
+        self._listeners.setdefault(task_id, set()).add(event)
+        return event
+
+    def unlisten(self, task_id: str, event: asyncio.Event) -> None:
+        listeners = self._listeners.get(task_id)
+        if listeners is not None:
+            listeners.discard(event)
+            if not listeners:
+                self._listeners.pop(task_id, None)
+
+    def notify(self, task_id: str) -> None:
+        """Wake the listeners of ``task_id`` in this process (see ``listen``)."""
+        for event in self._listeners.get(task_id, ()):
+            event.set()
 
     def task_record(self, task_id: str) -> dict[str, Any] | None:
         """The stored record of a Task ``R`` the Construct opened."""
@@ -1042,6 +1083,54 @@ class Construct:
                 )
                 for g in grants
             ]
+        body, headers, signed_parts, request_part = self._agent_request(
+            task_id, agent, request, delegations, issued
+        )
+        parts = [*signed_parts, request_part]
+        validate_parts(parts)
+        invocation_input: dict[str, Any] = {"parts": parts}
+        if issued is not None:
+            invocation_input = {"label": issued.label, "permitted": permitted, "parts": parts}
+        invocation = {
+            "method": "query",
+            "trigger": {"source": "construct"},
+            "input": invocation_input,
+        }
+        record = {
+            "task_id": task_id,
+            "state": OPEN,
+            "opened_at": self._clock(),
+            "deadline": deadline.timestamp(),
+            "agent": asdict(agent),
+            "grants": [str(d.cid) for d in delegations],
+            "token": digest,
+            "invocation": invocation,
+            "uses": [],
+            "head": None,
+        }
+        self.kv.put(TASK_PREFIX + task_id, record, expect=None)
+        if self.scheduler is not None:
+            self.scheduler.schedule(
+                f"deadline-{task_id}", deadline, {EVENT: "deadline", "task_id": task_id}
+            )
+        return OpenedTask(task_id, agent, delegations, body, headers, deadline, issued)
+
+    def _agent_request(
+        self,
+        task_id: str,
+        agent: AgentTarget,
+        request: Any,
+        delegations: list[Delegation],
+        issued: IssuedToken | None,
+        *,
+        context_id: str | None = None,
+    ) -> tuple[bytes, dict[str, str], list[dict[str, Any]], dict[str, Any]]:
+        """
+        The request that invokes the agent within ``task_id`` (``R``): its body and
+        headers, the ``ucan/delegation`` parts of ``delegations``, and the request as
+        ``R`` records it (a content part, §5.6; a token left out). ``context_id`` is
+        the A2A ``contextId`` of the message (a Task kept open across invocations).
+        """
         context = build_request_context(task_id, requester_system_uri=self.system_uri)
         proofs = [d.to_base64url() for d in delegations]
         # The UCAN delegations travel as ucan/delegation parts of the request, and also
@@ -1058,6 +1147,8 @@ class Construct:
                 *({"kind": "data", "data": g} for g in signed_parts),
             ]
             message["metadata"] = {**message.get("metadata", {}), **context}
+            if context_id is not None:
+                message.setdefault("contextId", context_id)
             if proofs:
                 message["metadata"][META_PROOFS_KEY] = proofs
             recorded_message = message
@@ -1093,34 +1184,7 @@ class Construct:
             )
         else:
             raise ValueError(f"unknown agent transport {agent.transport!r}")
-        parts = [*signed_parts, request_part]
-        validate_parts(parts)
-        invocation_input: dict[str, Any] = {"parts": parts}
-        if issued is not None:
-            invocation_input = {"label": issued.label, "permitted": permitted, "parts": parts}
-        invocation = {
-            "method": "query",
-            "trigger": {"source": "construct"},
-            "input": invocation_input,
-        }
-        record = {
-            "task_id": task_id,
-            "state": OPEN,
-            "opened_at": self._clock(),
-            "deadline": deadline.timestamp(),
-            "agent": asdict(agent),
-            "grants": [str(d.cid) for d in delegations],
-            "token": digest,
-            "invocation": invocation,
-            "uses": [],
-            "head": None,
-        }
-        self.kv.put(TASK_PREFIX + task_id, record, expect=None)
-        if self.scheduler is not None:
-            self.scheduler.schedule(
-                f"deadline-{task_id}", deadline, {EVENT: "deadline", "task_id": task_id}
-            )
-        return OpenedTask(task_id, agent, delegations, body, headers, deadline, issued)
+        return body, headers, signed_parts, request_part
 
     @staticmethod
     def _a2a_message(request: Any) -> dict[str, Any]:
@@ -1293,6 +1357,9 @@ class Construct:
         def change(record: dict[str, Any]) -> dict[str, Any]:
             if record["state"] != OPEN:
                 raise refused(f"Task {task_id} is closed")
+            if record.get("session") and record.get("turn") is None:
+                # A Task kept open serves no call between invocations (§8.5).
+                raise refused(f"no invocation of the agent is under way in Task {task_id}")
             if now >= record["deadline"]:
                 raise refused(f"Task {task_id} is past its deadline")
             if root is not None and str(root.cid) not in record["grants"]:
@@ -1304,6 +1371,7 @@ class Construct:
 
         before, _ = self._update_task(task_id, change)
         previous: str | None = before["head"]
+        self.notify(task_id)
         return previous
 
     @staticmethod
@@ -1380,6 +1448,8 @@ class Construct:
             "iss": split_did_url(invocation.iss)[0],
             "caller_task_id": verified.caller_task_id,
             "used_at": self._clock(),
+            "cmd": served.cmd,
+            "tool": tool,
         }
         task_id = verified.root_task_id or ""
         self.local_session(task_id, served.cmd)  # a local server: within the limit
@@ -1427,6 +1497,8 @@ class Construct:
             raise TokenInvalidError("unknown or expired token")
         if task["state"] != OPEN or self._clock() >= task["deadline"]:
             raise TokenInvalidError(f"Task {record['task_id']} is closed")
+        if task.get("session") and task.get("turn") is None:
+            raise TokenInvalidError("no invocation of the agent is under way")
         if lenient and not record.get("lenient"):
             raise LenientAddressError(
                 "this address serves only tokens issued for it; use the standard address"
@@ -1484,7 +1556,13 @@ class Construct:
             raise ServeDeniedError(f"the token does not permit this call of {route.cmd}")
         tool, arguments = self._tool_call(route, args, mcp=True)
         use_id = new_task_id()
-        use = {"task_id": use_id, "token": record["label"], "used_at": self._clock()}
+        use = {
+            "task_id": use_id,
+            "token": record["label"],
+            "used_at": self._clock(),
+            "cmd": route.cmd,
+            "tool": tool,
+        }
         task_id = record["task_id"]
         self.local_session(task_id, route.cmd)  # a local server: within the limit
         previous = self._claim(task_id, use, token=digest)
@@ -1565,6 +1643,7 @@ class Construct:
             if sink is not None:
                 self._finish_stream(use_id)
             raise
+        self.notify(task_id)
         meta: dict[str, Any] = {
             "responder_system_uri": self.system_uri,
             "responder_task_id": use_id,
@@ -1643,10 +1722,14 @@ class Construct:
         ``stream_interrupted`` and its stored entries (a use with ``[R, U_(k-1)]``;
         ``R`` closed with the agent's answer as far as it was received). A stream
         whose lease has not ended may still be running; with a scheduler its
-        recovery is scheduled. Returns the Tasks committed.
+        recovery is scheduled. Sessions are recovered first (``Sessions.recover``:
+        turns whose lease ended end as interrupted, idle events are re-armed, held
+        commits retried). Returns the Tasks committed.
         """
         recovered = []
         now = self._clock()
+        # Sessions too: turns whose lease ended, idle events re-armed, held commits.
+        await self.sessions.recover()
         for task_id, lease_until in self.streams.open().items():
             if lease_until < now:
                 if await self.recover_stream(task_id):
@@ -1667,6 +1750,12 @@ class Construct:
         if header is None:
             self.streams.finish(task_id)
             return False
+        if header.get("kind") == "turn":
+            # An invocation of an agent within a Task kept open across invocations:
+            # the invocation ends as interrupted, and the Task stays open.
+            await self.sessions.recover_turn(str(header["session"]), int(header["seq"]))
+            self._finish_stream(task_id)
+            return True
         stream = UseStream.restored(task_id, self.streams.entries(task_id))
         error = {
             "code": STREAM_INTERRUPTED,
@@ -1901,7 +1990,12 @@ class Construct:
         (so not committed): upload and commit it. ``None`` for any other Task.
         """
         record = self.task_record(task_id)
-        if self.archive is None or record is None or record["state"] != CLOSED:
+        if (
+            self.archive is None
+            or record is None
+            or record["state"] != CLOSED
+            or record.get("session")
+        ):
             return None
         if self.is_committed(task_id) or self._is_archived(task_id):
             return None
@@ -1937,6 +2031,11 @@ class Construct:
         mismatch: str | None = None
 
         def change(record: dict[str, Any]) -> dict[str, Any]:
+            if record.get("session"):
+                raise ServeDeniedError(
+                    f"Task {task_id} is kept open across invocations: close it with "
+                    "Sessions.close"
+                )
             if record["state"] != OPEN:
                 raise ServeDeniedError(f"Task {task_id} is already closed")
             return {**record, "state": CLOSED, "closed_at": closed_at}
@@ -2079,6 +2178,7 @@ class Construct:
         *,
         attempt: int = 0,
         only: Iterable[str] | None = None,
+        name: str | None = None,
     ) -> OmissionReport:
         """
         The omission check (§9.5): for each caller Task named by a use of ``R``, once
@@ -2091,7 +2191,9 @@ class Construct:
 
         Callers registered at another Exchange are checked from its public data when
         it serves commits without authentication; otherwise the check is not possible
-        for the Construct and is logged.
+        for the Construct and is logged. ``name`` names the scheduled recheck
+        (default ``omission-<task_id>``; a Task kept open checks each invocation's uses
+        under its own name, so that one recheck does not replace another).
         """
         report = OmissionReport()
         wanted = set(only) if only is not None else None
@@ -2138,14 +2240,16 @@ class Construct:
                 logger.warning(f"Task {caller_task_id} of {iss} omits uses {missing} (§9.5)")
                 await self._report_omission(iss, caller_task_id, task_id)
         if next_check is not None and self.scheduler is not None:
+            name = name or f"omission-{task_id}"
             self.scheduler.schedule(
-                f"omission-{task_id}",
+                name,
                 datetime.fromtimestamp(next_check, tz=UTC),
                 {
                     EVENT: "omission",
                     "task_id": task_id,
                     "attempt": attempt + 1,
                     "pending": report.pending,
+                    "name": name,
                 },
             )
         return report
@@ -2437,6 +2541,73 @@ class Construct:
             self._schedule_commit(task_id, delay)
             return False
 
+    # -- sessions (a Task kept open across invocations, atp.construct.sessions) --
+
+    async def open_session(
+        self,
+        agent: AgentTarget,
+        grants: Iterable[Grant],
+        *,
+        continues: str | None = None,
+        principal: str | None = None,
+        idle_seconds: float | None = None,
+        classification: Capability | None = None,
+    ) -> Any:
+        """``Sessions.open``: open a Task kept open across invocations (§8.5)."""
+        return await self.sessions.open(
+            agent,
+            grants,
+            continues=continues,
+            principal=principal,
+            idle_seconds=idle_seconds,
+            classification=classification,
+        )
+
+    async def begin_turn(
+        self,
+        session_id: str,
+        request: Any,
+        *,
+        grants: Iterable[Grant] | None = None,
+        deadline_seconds: float | None = None,
+    ) -> Any:
+        """``Sessions.begin_turn``: begin one invocation of the agent (run its
+        ``events()``)."""
+        return await self.sessions.begin_turn(
+            session_id, request, grants=grants, deadline_seconds=deadline_seconds
+        )
+
+    def session_turn(
+        self,
+        session_id: str,
+        request: Any,
+        *,
+        grants: Iterable[Grant] | None = None,
+        deadline_seconds: float | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """``Sessions.turn``: one invocation of the agent, as events."""
+        return self.sessions.turn(
+            session_id, request, grants=grants, deadline_seconds=deadline_seconds
+        )
+
+    async def stop_turn(self, session_id: str, seq: int | None = None) -> bool:
+        """``Sessions.stop``: stop the invocation under way."""
+        return await self.sessions.stop(session_id, seq)
+
+    async def close_session(self, session_id: str, *, reason: str = "closed") -> Any:
+        """``Sessions.close``: close the session and commit its Task."""
+        return await self.sessions.close(session_id, reason=reason)
+
+    def session_info(self, session_id: str) -> Any:
+        """``Sessions.info``: the state of a session."""
+        return self.sessions.info(session_id)
+
+    async def session_history(
+        self, session_id: str, *, proofs: bool = True, verify: bool = True
+    ) -> dict[str, Any]:
+        """``Sessions.history``: a session read back, with its Proofs."""
+        return await self.sessions.history(session_id, proofs=proofs, verify=verify)
+
     # -- scheduled events -------------------------------------------------
 
     async def handle_event(self, event: dict[str, Any]) -> dict[str, Any]:
@@ -2454,6 +2625,8 @@ class Construct:
         """
         kind = event.get(EVENT)
         task_id = str(event.get("task_id", ""))
+        if isinstance(kind, str) and kind.startswith("session"):
+            return await self.sessions.handle_event(event)
         if kind == "deadline":
             record = self.task_record(task_id)
             if record is None or record["state"] != OPEN:
@@ -2487,6 +2660,7 @@ class Construct:
                 record["uses"],
                 attempt=int(event.get("attempt", 1)),
                 only=event.get("pending"),
+                name=event.get("name"),
             )
             return {"omitted": report.omitted, "pending": report.pending}
         if kind in ("run_task", "open_task"):

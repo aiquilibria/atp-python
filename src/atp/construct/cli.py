@@ -766,7 +766,8 @@ def serve_app(construct: Construct, config: ConstructConfig) -> Any:
     An ASGI application serving the Construct; on startup it registers (idempotently,
     spec §4.5), checks that the Exchange returns the system the config records, and
     commits the uses whose streams a stopped Construct left open (spec §7.8,
-    ``Construct.recover_streams``).
+    ``Construct.recover_streams``) and ends the session turns it left under way
+    (``Sessions.recover``); idle sessions are closed by the scheduler's events.
     """
     inner = asgi(ConstructApp(construct))
 
@@ -785,6 +786,9 @@ def serve_app(construct: Construct, config: ConstructConfig) -> Any:
                             f"the config records {config.system_id}"
                         )
                     await construct.recover_streams()
+                    # This process alone serves its state directory: a turn another
+                    # process left under way ends now, as interrupted (spec §7.8).
+                    await construct.sessions.recover(orphaned=True)
                 except Exception as e:
                     await send({"type": "lifespan.startup.failed", "message": str(e)})
                     return

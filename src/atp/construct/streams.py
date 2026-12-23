@@ -147,11 +147,15 @@ class UseStream:
         sink: StreamSink | None = None,
         store: StreamStore | None = None,
         lease_until: float = 0.0,
+        store_key: str | None = None,
     ):
         self.task_id = task_id
         self.sink = sink
         self.store = store
         self.lease_until = lease_until
+        # Where the entries are stored: the Task, or one invocation of the agent
+        # within a Task kept open across invocations (``T`` is the Task all the same).
+        self.store_key = store_key or task_id
         self.entries: list[dict[str, Any]] = []
         self.upstream: list[Any] = []
         self.count = 0
@@ -206,7 +210,7 @@ class UseStream:
 
     async def _record(self, entry: dict[str, Any]) -> None:
         if self.store is not None:
-            self.store.append(self.task_id, len(self.entries), entry, self.lease_until)
+            self.store.append(self.store_key, len(self.entries), entry, self.lease_until)
         self.entries.append(entry)
 
     def outcome(self, outcome: dict[str, Any]) -> dict[str, Any]:
