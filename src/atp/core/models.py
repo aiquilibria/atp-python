@@ -126,7 +126,12 @@ def check_classification(classification: Any) -> tuple[bool, str]:
     ``work_activities``, ``capabilities``; an occupation of the form ``NN-NNNN.NN``;
     capability identifiers from the registry of the version the URI names (so
     ``tool-use`` only under v0.3.0, ``unclassified`` under v0.2.1 and v0.3.0); and
-    ``unclassified`` alone. Null and empty members count as absent.
+    ``unclassified`` alone. Null and empty members count as absent, except
+    ``ontology_version``: null (or absent) is not checked, and any other value must be
+    exactly the version string ``ontology_uri`` names (``"0.3.0"`` for
+    ``…/ontology/v0.3.0``), so an empty or non-string value is refused (a point for
+    the specification, whose §6 is silent; the Exchange and aiquilibria-desktop
+    apply the same rule).
 
     Returns:
         ``(ok, message)``

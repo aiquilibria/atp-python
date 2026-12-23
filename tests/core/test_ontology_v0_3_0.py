@@ -321,3 +321,25 @@ async def test_a_commit_of_tool_use_under_v0_2_1_is_refused_before_sending(clien
     with patcher, pytest.raises(ATPCommitError, match="registry of ontology v0.2.1"):
         await client.create_commit(SYSTEM_ID, TASK_ID, proof.to_sketch())
     http.post.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("version", "accepted"),
+    [
+        (None, True),  # absent or null: not checked
+        ("0.3.0", True),  # the version the URI names
+        ("0.2.1", False),  # another accepted version
+        ("", False),  # empty: present, and not the version
+        ("v0.3.0", False),
+        ("0.3", False),
+        (0.3, False),  # not a string
+    ],
+)
+def test_ontology_version_must_be_the_version_the_uri_names(version, accepted):
+    ontology = {"ontology_uri": ONTOLOGY_URI_0_3_0, "capabilities": [TOOL_USE]}
+    if version is not None:
+        ontology["ontology_version"] = version
+    ok, reason = check_classification({"ontology": ontology})
+    assert ok is accepted, reason
+    if not accepted:
+        assert "is not the version of" in reason
