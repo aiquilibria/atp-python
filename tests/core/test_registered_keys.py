@@ -112,7 +112,7 @@ async def test_key_proof_covers_the_whole_request():
     client = _client()
     patcher, http = _mock_http(client, post=_response(200, REGISTERED))
     with patcher:
-        await client.register_system("Agent")
+        await client.register_system("Agent", url="https://agent.test/challenge")
     payload = http.post.call_args[1]["json"]
     tampered = {**payload, "name": "Other"}
     assert not verify_key_proof(tampered, registration_keys(payload))
@@ -125,7 +125,7 @@ async def test_registration_with_several_keys_proves_each():
     keys = [SigningKey.generate(kid="a"), SigningKey.generate(kid="b")]
     patcher, http = _mock_http(client, post=_response(200, REGISTERED))
     with patcher:
-        await client.register_system("Agent", keys=keys)
+        await client.register_system("Agent", keys=keys, url="https://agent.test/challenge")
     payload = http.post.call_args[1]["json"]
     assert [k["kid"] for k in payload["keys"]] == ["a", "b"]
     assert verify_key_proof(payload, registration_keys(payload))
@@ -139,14 +139,16 @@ async def test_registration_without_a_key_is_refused(monkeypatch):
     monkeypatch.delenv("ATP_SIGNING_KEY")
     client = _client()
     with pytest.raises(ATPRegistrationError, match="signing key"):
-        await client.register_system("Agent")
+        await client.register_system("Agent", url="https://agent.test/challenge")
 
 
 async def test_registration_refuses_duplicate_kids():
     client = _client()
     with pytest.raises(ATPRegistrationError, match="distinct"):
         await client.register_system(
-            "Agent", keys=[SigningKey.generate(kid="a"), SigningKey.generate(kid="a")]
+            "Agent",
+            keys=[SigningKey.generate(kid="a"), SigningKey.generate(kid="a")],
+            url="https://agent.test/challenge",
         )
 
 

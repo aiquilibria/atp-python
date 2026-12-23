@@ -4,8 +4,9 @@
 ======================  ==================================================================
 ``init``                generate an ML-DSA-65 key (a private JWK file, mode 0600) or name
                         a KMS key, and write the config file and a grants file skeleton
-``register``            register the Construct (type ``construct``) with its key and a
-                        ``key_proof`` (spec §4.5); records the system id and DID
+``register``            register the Construct (type ``construct``) with its key, a
+                        ``key_proof``, and its ``url`` (spec §4.5); records the system
+                        id and DID
 ``rotate-key``          add a key and retire the current one (``POST /systems/{id}/keys``,
                         spec §4.6)
 ``serve``               run the Construct on the local backend under uvicorn
@@ -37,6 +38,10 @@ written to the config file. The config file (default ``atp-construct.json``, or
       "max_local_servers": 8,
       "local_server_grace_seconds": 5
     }
+
+``url`` is REQUIRED to register (spec §4.5): the endpoint at which the Construct's
+Challenges are answered, its public URL; ``register`` and ``serve`` refuse a config
+without one (set it with ``init --url`` or ``register --url``).
 
 ``lenient_hosts`` (optional; ``ATP_CONSTRUCT_LENIENT_HOSTS``, comma-separated, takes
 precedence) names the hostnames of a lenient address: requests arriving there (by their
@@ -571,10 +576,21 @@ async def _register(config: ConstructConfig, key: str, signer: Signer) -> dict[s
     }
 
 
+def require_url(config: ConstructConfig) -> str:
+    """The config's ``url``, which a registration MUST include (spec §4.5)."""
+    if not config.url:
+        raise CLIError(
+            "a registration must include url (spec §4.5): the public URL at which the "
+            "Construct's Challenges are answered; pass --url URL (to init or register)"
+        )
+    return config.url
+
+
 def cmd_register(args: argparse.Namespace) -> int:
     config = ConstructConfig.load(config_path(args))
     if args.url:
         config.url = args.url
+    require_url(config)
     signer = load_signer(config)
     registration = asyncio.run(_register(config, api_key(args), signer))
     recorded = config.system_id
@@ -592,8 +608,7 @@ def cmd_register(args: argparse.Namespace) -> int:
     print(f"  system URI: {registration['system_uri']}")
     print(f"  DID:        {registration['did']}")
     print(f"  key:        {signer.kid} {fingerprint(signer.public_key)}")
-    if config.url:
-        print(f"  url:        {config.url} ({'verified' if url_verified else 'not verified'})")
+    print(f"  url:        {config.url} ({'verified' if url_verified else 'not verified'})")
     return 0
 
 
@@ -802,6 +817,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             "serve needs an ASGI server: pip install 'atp-python[serve]' (uvicorn), or mount "
             "atp.construct.asgi(ConstructApp(construct)) on another"
         ) from None
+    require_url(config)
     grants = load_grants(config.resolve(config.grants))
     if grants.lenient_agents() and not configured_lenient_hosts(config):
         labels = ", ".join(a.token.label for a in grants.lenient_agents() if a.token)
@@ -1076,7 +1092,12 @@ def parser() -> argparse.ArgumentParser:
     )
     init.add_argument("--exchange-url", metavar="URL", help="Exchange (default: $ATP_EXCHANGE_URL)")
     init.add_argument("--name", required=True, help="system name to register")
-    init.add_argument("--url", metavar="URL", help="public URL the Construct is served at")
+    init.add_argument(
+        "--url",
+        metavar="URL",
+        help="public URL the Construct is served at, where its Challenges are answered "
+        "(required to register, spec §4.5)",
+    )
     init.add_argument("--backend", choices=BACKENDS, default="local", help="default: local")
     init.add_argument("--kid", help="key id (default: k1, or kms-1 for a KMS key)")
     init.add_argument(
@@ -1121,7 +1142,11 @@ def parser() -> argparse.ArgumentParser:
         description="Register the Construct (type construct) with its key and a key_proof "
         "(spec §4.5), and record its system id and DID. Safe to run again.",
     )
-    register.add_argument("--url", metavar="URL", help="public URL (recorded in the config)")
+    register.add_argument(
+        "--url",
+        metavar="URL",
+        help="public URL, where Challenges are answered (required, spec §4.5; recorded in the config)",
+    )
     register.add_argument(
         "--force", action="store_true", help="record a system id other than the one recorded"
     )

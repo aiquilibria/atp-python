@@ -64,6 +64,7 @@ from atp.core.models import (
     ProofSketch,
     System,
     SystemRegistration,
+    check_classification,
 )
 from atp.core.proof import is_valid_task_id, response_context_of
 from atp.core.signed_requests import (
@@ -128,7 +129,9 @@ class ATPClient:
         ```python
         async with ATPClient(config) as client:
             # Register with exchange
-            reg = await client.register_system("my-agent")
+            reg = await client.register_system(
+                "my-agent", url="https://agent.example.com/challenge"
+            )
 
             # Commit proof to exchange
             await client.create_commit(system_id, task_id, proof)
@@ -287,9 +290,12 @@ class ATPClient:
                 the dashboard and marketplace. Derived from the adapter's
                 ``classification`` parameter at registration time.
             extensions: Optional protocol extensions
-            url: Publicly accessible URL of the system (e.g. JSON-RPC challenge
-                endpoint). The Exchange performs a HEAD check and stores the result
-                in ``url_verified``. Required for marketplace publishing.
+            url: REQUIRED (spec §4.5): the publicly reachable endpoint at which the
+                system's Challenges are answered with the JSON-RPC challenge
+                interface (§12.2), served by the system itself or on its behalf
+                (for example a Proof archive). The Exchange performs a HEAD check
+                and stores the result in ``url_verified``. A registration without
+                it is refused before anything is sent.
             proof_ttl_seconds: How long this system retains full proofs for
                 challenge-response (seconds). Defaults to the local retention,
                 ``config.proof_ttl_seconds``. A system MUST retain each Proof at
@@ -305,9 +311,9 @@ class ATPClient:
             SystemRegistration with system_uri, did, url_verified, and metadata
 
         Raises:
-            ATPRegistrationError: If registration fails, no signing key is
-                configured (spec §4.5), or the registered retention exceeds the
-                local retention (spec §5.1)
+            ATPRegistrationError: If registration fails, ``url`` is missing or empty
+                (spec §4.5), no signing key is configured (spec §4.5), or the
+                registered retention exceeds the local retention (spec §5.1)
             ATPNetworkError: If network communication fails
             ATPAuthError: If API key authentication fails
 
@@ -337,6 +343,16 @@ class ATPClient:
             print(f"URL verified:  {registration.url_verified}")
             ```
         """
+        # Spec §4.5: a registration MUST include the url at which the system's
+        # Challenges are answered; a commitment that cannot be challenged cannot be
+        # verified.
+        if not isinstance(url, str) or not url.strip():
+            raise ATPRegistrationError(
+                "A registration must include url (spec §4.5): the endpoint at which the "
+                "system's Challenges are answered (JSON-RPC, §12.2), served by the system "
+                "itself or on its behalf; pass url=..."
+            )
+
         # Spec §5.1: local retention must cover the registered proof_ttl_seconds.
         local_ttl = self.config.proof_ttl_seconds
         if proof_ttl_seconds is None:
@@ -394,9 +410,7 @@ class ATPClient:
         if extensions:
             payload["extensions"] = extensions
 
-        # Add url and proof_ttl_seconds when supplied
-        if url is not None:
-            payload["url"] = url
+        payload["url"] = url
         if proof_ttl_seconds is not None:
             payload["proof_ttl_seconds"] = proof_ttl_seconds
         payload["keys"] = [registration_entry(k) for k in signing_keys]
@@ -476,7 +490,10 @@ class ATPClient:
            URI: the sketch is the record of a Proof kept locally, and a sketch
            committed under another URI than its Proof's could not be verified
            against it.
-        2. For a v0.3 sketch, checks that ``cryptography.classification_hash`` is
+        2. Checks that the classification is valid (``check_classification``:
+           ontology v0.2.0, v0.2.1, or v0.3.0, identifiers from the registry of
+           the version named, spec §6.2) and refuses the commit otherwise. For a
+           v0.3 sketch, checks that ``cryptography.classification_hash`` is
            the hash of the sketch's classification (spec §5.5), and refuses the
            commit otherwise. Only a sketch that carries no classification or no
            ``classification_hash`` at all is completed: the Task is recorded as
@@ -499,8 +516,9 @@ class ATPClient:
         Raises:
             ATPCommitError: If the task_id is invalid, the sketch's ``system_uri`` is
                 not this system's URI at the Exchange, its ``spec_version`` selects
-                no ``proof_hash`` formula, its ``classification_hash`` does not
-                match its classification, or commit creation fails
+                no ``proof_hash`` formula, its classification is not valid, its
+                ``classification_hash`` does not match its classification, or
+                commit creation fails
             ATPNetworkError: If network communication fails
             ATPAuthError: If API key authentication fails
         """
@@ -555,6 +573,13 @@ class ATPClient:
                 "Set atp_metadata.classification explicitly to build per-class "
                 "reputation."
             )
+
+        # Spec §6.1, §6.2, §11.5 step 7: the Exchange refuses a classification that is
+        # not valid (an ontology version it does not accept, or an identifier outside
+        # the registry of the version named), so the commit is refused here first.
+        valid, reason = check_classification(proof_sketch.atp_metadata.classification_record())
+        if not valid:
+            raise ATPCommitError(f"The sketch's classification is not valid: {reason}")
 
         # Spec §5.5: a v0.3 sketch carries the hash of its classification, which
         # proof_hash covers; a v0.2.1 sketch carries none.

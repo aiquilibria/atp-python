@@ -505,8 +505,9 @@ async def test_a_system_of_another_organization_is_refused(
     ).register()
     status, answer = await archive.put(other, task_id, proof_bytes(other, task_id))
     assert status == 403 and answer["error"]["code"] == "not_a_system_of_this_organization"
-    # A system with no url.
+    # A system with no url (registered before v0.3 made it REQUIRED, spec §4.5).
     bare = await Participant("bare", "agent").register()
+    exchange.systems[bare.system_id]["url"] = None
     status, _ = await archive.put(bare, task_id, proof_bytes(bare, task_id))
     assert status == 403
     assert archive.stores["s3"].list_objects_v2(Bucket=BUCKET)["KeyCount"] == 0

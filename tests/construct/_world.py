@@ -29,7 +29,7 @@ from atp.core.hashing import (
 )
 from atp.core.identity import RegisteredKey, did_from_system_uri, verify_key_proof
 from atp.core.keys import SigningKey, VerifyingKey, b64url_decode, b64url_encode
-from atp.core.models import Dependency, Proof
+from atp.core.models import Dependency, Proof, check_classification
 from atp.core.proof import build_invocation, build_outcome, build_proof, new_task_id
 from atp.core.signed_requests import SignedEnvelopes, http_headers, invoke
 from atp.core.storage import ProofStore
@@ -121,6 +121,9 @@ class FakeExchange:
         }
 
     def _register(self, body: dict[str, Any]) -> httpx.Response:
+        # §4.5: a registration MUST include the url at which Challenges are answered.
+        if not isinstance(body.get("url"), str) or not body["url"]:
+            return _json(400, {"error": "url is required (spec §4.5)"})
         keys = {
             k["kid"]: VerifyingKey(k["alg"], b64url_decode(k["public_key"])) for k in body["keys"]
         }
@@ -229,6 +232,11 @@ class FakeExchange:
         classification = meta.get("classification")
         if not isinstance(classification, dict):
             return self._reject(400, "classification required")
+        # §6.2, §11.5 step 7: an accepted ontology version (v0.2.0, v0.2.1, v0.3.0) and
+        # identifiers from its registry.
+        valid, reason = check_classification(classification)
+        if not valid:
+            return self._reject(400, f"classification: {reason}")
         if formula == "v0.3":
             if not set(classification) <= {"description", "ontology"} or not set(
                 classification.get("ontology", {})
@@ -398,7 +406,9 @@ class Participant:
     ):
         self.name = name
         self.system_type = system_type
-        self.url = url
+        # A registration carries the url at which the system's Challenges are answered
+        # (spec §4.5 MUST).
+        self.url = url or f"https://{name}.test/challenge"
         self.key = SigningKey.generate()
         self.config = ATPConfig(
             api_key="test-key", exchange_url=base, signing_key=self.key, proof_ttl_seconds=3600

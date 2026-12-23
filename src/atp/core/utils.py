@@ -320,7 +320,7 @@ async def atp_task(
         query: The input query text for this task.
         config: Optional override config (defaults to client.config).
         classification: ATP task classification (ATP v0.2.0+).
-            Defaults to ``DEFAULT_CLASSIFICATION`` (question-answering) when
+            Defaults to ``DEFAULT_CLASSIFICATION`` (``unclassified``) when
             not provided. Supply a real ``Capability`` for accurate tracking::
 
                 from atp.core.models import Capability, Ontology

@@ -144,7 +144,9 @@ async def test_the_client_raises_transport_security_error(refusing, certificate)
         )
     )
     with pytest.raises(TransportSecurityError, match=MESSAGES[alert]) as caught:
-        await client.register_system("refused", system_type="agent")
+        await client.register_system(
+            "refused", system_type="agent", url="https://agent.test/challenge"
+        )
     assert caught.value.alert == alert
     assert not isinstance(caught.value, ATPNetworkError)
 

@@ -604,9 +604,15 @@ async def app_from_env(
     if _app is None:
         env = os.environ if env is None else env
         construct = construct_from_env(env, clients=clients, function_arn=function_arn)
-        _registration = await construct.start(
-            env.get("ATP_CONSTRUCT_NAME", "construct"), url=_function_url(env, clients or {})
-        )
+        url = _function_url(env, clients or {})
+        if not url:
+            # Spec §4.5: a registration MUST include the url at which the Construct's
+            # Challenges are answered (the template sets ATP_CONSTRUCT_URL to <Url>).
+            raise RuntimeError(
+                "The hosted Construct has no url to register (spec §4.5): set "
+                "ATP_CONSTRUCT_URL, or give the function a function URL"
+            )
+        _registration = await construct.start(env.get("ATP_CONSTRUCT_NAME", "construct"), url=url)
         _app = ConstructApp(construct)
         try:  # streams an instance that stopped left open (spec v0.3 §7.8)
             await construct.recover_streams()

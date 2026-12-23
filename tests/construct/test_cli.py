@@ -42,7 +42,10 @@ def config(workdir: Path) -> dict[str, Any]:
     return json.loads((workdir / "atp-construct.json").read_text())
 
 
-def init(*extra: str) -> int:
+def init(*extra: str, url: str | None = "https://gateway.example/") -> int:
+    """``init``; with the ``url`` a registration MUST include (spec §4.5) unless given."""
+    if url is not None and "--url" not in extra:
+        extra = (*extra, "--url", url)
     return run("init", "--exchange-url", EXCHANGE, "--name", "gateway", *extra)
 
 
@@ -115,6 +118,29 @@ def test_init_aws_backend_without_an_arn_yet(workdir, capsys) -> None:
 # -- register -----------------------------------------------------------------
 
 
+def test_register_without_a_url_is_refused(workdir, exchange, capsys) -> None:
+    """Spec §4.5: a registration MUST include url; nothing is sent without one."""
+    assert init(url=None) == 0
+    assert "url" not in config(workdir) or config(workdir)["url"] is None
+    assert run("register") == 1
+    assert "must include url (spec §4.5)" in capsys.readouterr().err
+    assert exchange.systems == {}
+    # --url supplies it and records it in the config.
+    assert run("register", "--url", "https://gateway.example/") == 0
+    assert config(workdir)["url"] == "https://gateway.example/"
+    (system,) = exchange.systems.values()
+    assert system["url"] == "https://gateway.example/"
+
+
+def test_serve_without_a_url_is_refused(workdir, monkeypatch, capsys) -> None:
+    assert init(url=None) == 0
+    fake = _FakeUvicorn()
+    monkeypatch.setitem(sys.modules, "uvicorn", fake)
+    assert run("serve") == 1
+    assert "must include url (spec §4.5)" in capsys.readouterr().err
+    assert fake.configs == []
+
+
 def test_register_records_the_system_and_is_idempotent(workdir, exchange, capsys) -> None:
     assert init("--url", "https://gateway.example/") == 0
     assert run("register") == 0
@@ -167,7 +193,7 @@ def test_register_refuses_a_name_held_by_an_agent(workdir, exchange, capsys) -> 
     agent = ATPClient(
         ATPConfig(api_key="k", exchange_url=EXCHANGE, signing_key=SigningKey.generate())
     )
-    asyncio.run(agent.register_system("gateway", "agent"))
+    asyncio.run(agent.register_system("gateway", "agent", url="https://agent.test/challenge"))
     assert init() == 0
     assert run("register") == 1
     assert "registered with type agent" in capsys.readouterr().err
@@ -575,7 +601,9 @@ def test_status_shows_registration_keys_and_tasks(workdir, exchange, capsys) -> 
 
     async def commit() -> str:
         client = cli.make_client(conf, "test-key", key)
-        await client.register_system("gateway", "construct", keys=[key])
+        await client.register_system(
+            "gateway", "construct", url="https://gateway.example/", keys=[key]
+        )
         task_id = new_task_id()
         proof = build_proof(
             system_uri=client.system_uri,

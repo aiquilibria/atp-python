@@ -69,7 +69,7 @@ async def main():
         await client.register_system(
             name="my-first-agent",
             system_type="agent",
-            url="https://my-agent.example.com",  # your challenge endpoint
+            url="https://my-agent.example.com",  # REQUIRED (§4.5): your challenge endpoint
         )
 
         # 2. Execute a task under an atp_task context —
@@ -215,6 +215,17 @@ names a server (`/crm`) or every server (`/`).
 | `OpenApiProxy(openapi, url, secret)` | an HTTP API an OpenAPI 3.x document describes | one per operation, named by its `operationId` |
 | `McpProxy(url, tool, secret)`, `Link(…, tool=…)` | one tool | `tool` |
 | `HttpProxy(url, method, secret, name)`, `Link` over `http`/`a2a` | a plain HTTP service, a linked system | one: `name` (`tool`), default the command's last segment |
+
+**Classification of uses** (§6.2, ontology v0.3.0). Each use the Construct records is
+classified `tool-use` under ontology v0.3.0
+(`https://agenttrustprotocol.org/ontology/v0.3.0`) unless a more specific identifier
+applies: a route's own `classification` (`Route(…, classification=…)`, or
+`"classification": ["log-analysis"]` in a route entry), else
+`Settings.use_classification`, else `Settings.classification`. The Construct's own Task
+`R` keeps `Settings.classification`, `unclassified` (ontology v0.2.1) by default. The
+SDK refuses a commit whose classification names an ontology version other than v0.2.0,
+v0.2.1, or v0.3.0, or an identifier outside that version's registry (`tool-use` is
+valid only under v0.3.0), and verification refuses such a Proof.
 
 Listings are kept for `Settings.listing_ttl_seconds`; a backend whose listing fails lists
 nothing and the other servers are unaffected. An OpenAPI call is forwarded as the
@@ -745,7 +756,8 @@ metadata, as on the self-deploy stack's function).
 ## 📖 Protocol
 
 - Specification: [agenttrustprotocol.org/spec/v0.2](https://agenttrustprotocol.org/spec/v0.2)
-- Ontology: [agenttrustprotocol.org/ontology/v0.2.0](https://agenttrustprotocol.org/ontology/v0.2.0)
+- Ontology: [agenttrustprotocol.org/ontology/v0.3.0](https://agenttrustprotocol.org/ontology/v0.3.0)
+  (accepted: v0.2.0, v0.2.1, v0.3.0)
 - Changelog: [agenttrustprotocol.org/changelog](https://agenttrustprotocol.org/changelog)
 
 ## 📄 License

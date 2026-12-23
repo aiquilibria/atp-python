@@ -130,7 +130,9 @@ class TestATPClientRegistration:
             mock_http_client.post = AsyncMock(return_value=mock_response)
             mock_get_client.return_value = mock_http_client
 
-            registration = await atp_client.register_system(name="TestAgent", system_type="agent")
+            registration = await atp_client.register_system(
+                name="TestAgent", system_type="agent", url="https://agent.test/challenge"
+            )
 
             assert registration.system_uri == "http://test.example.com/systems/test-system-id"
             assert registration.system_id == "test-system-id"
@@ -161,7 +163,7 @@ class TestATPClientRegistration:
         """Spec §5.1: the registered window defaults to what the system retains locally."""
         patcher, http = self._registering(atp_client)
         with patcher:
-            await atp_client.register_system(name="A")
+            await atp_client.register_system(name="A", url="https://agent.test/challenge")
         payload = http.post.call_args.kwargs["json"]
         assert payload["proof_ttl_seconds"] == atp_client.config.proof_ttl_seconds
 
@@ -170,7 +172,9 @@ class TestATPClientRegistration:
         patcher, http = self._registering(atp_client)
         with patcher, pytest.raises(ATPRegistrationError, match="local retention"):
             await atp_client.register_system(
-                name="A", proof_ttl_seconds=atp_client.config.proof_ttl_seconds + 1
+                name="A",
+                proof_ttl_seconds=atp_client.config.proof_ttl_seconds + 1,
+                url="https://agent.test/challenge",
             )
         http.post.assert_not_awaited()
 
@@ -178,7 +182,9 @@ class TestATPClientRegistration:
     async def test_shorter_registered_ttl_is_allowed(self, atp_client):
         patcher, http = self._registering(atp_client, proof_ttl_seconds=3600)
         with patcher:
-            reg = await atp_client.register_system(name="A", proof_ttl_seconds=3600)
+            reg = await atp_client.register_system(
+                name="A", proof_ttl_seconds=3600, url="https://agent.test/challenge"
+            )
         assert reg.proof_ttl_seconds == 3600
 
     @pytest.mark.asyncio
@@ -187,7 +193,7 @@ class TestATPClientRegistration:
             atp_client, proof_ttl_seconds=atp_client.config.proof_ttl_seconds * 10
         )
         with patcher, pytest.raises(ATPRegistrationError, match="local retention"):
-            await atp_client.register_system(name="A")
+            await atp_client.register_system(name="A", url="https://agent.test/challenge")
         assert "A" not in atp_client._registered_systems
 
     @pytest.mark.asyncio
@@ -195,7 +201,9 @@ class TestATPClientRegistration:
         """Test that registration is cached and not repeated."""
         atp_client._registered_systems["CachedAgent"] = "cached-id"
 
-        registration = await atp_client.register_system(name="CachedAgent")
+        registration = await atp_client.register_system(
+            name="CachedAgent", url="https://agent.test/challenge"
+        )
 
         assert registration.system_id == "cached-id"
         assert registration.system_uri == "http://test.example.com/systems/cached-id"
@@ -241,7 +249,10 @@ class TestATPClientRegistration:
             mock_get_client.return_value = mock_http_client
 
             registration = await atp_client.register_system(
-                name="TestAgent", system_type="agent", capabilities=capabilities
+                name="TestAgent",
+                system_type="agent",
+                capabilities=capabilities,
+                url="https://agent.test/challenge",
             )
 
             assert registration.capabilities_registered == 2
@@ -262,7 +273,9 @@ class TestATPClientRegistration:
             mock_get_client.return_value = mock_http_client
 
             with pytest.raises(ATPAuthError, match="Invalid API key"):
-                await atp_client.register_system(name="TestAgent")
+                await atp_client.register_system(
+                    name="TestAgent", url="https://agent.test/challenge"
+                )
 
     @pytest.mark.asyncio
     async def test_registration_server_error(self, atp_client):
@@ -277,7 +290,9 @@ class TestATPClientRegistration:
             mock_get_client.return_value = mock_http_client
 
             with pytest.raises(ATPRegistrationError, match="status 500"):
-                await atp_client.register_system(name="TestAgent")
+                await atp_client.register_system(
+                    name="TestAgent", url="https://agent.test/challenge"
+                )
 
     @pytest.mark.asyncio
     async def test_registration_network_error(self, atp_client):
@@ -287,7 +302,9 @@ class TestATPClientRegistration:
             mock_get_client.return_value = mock_http_client
 
             with pytest.raises(ATPNetworkError, match="Network error"):
-                await atp_client.register_system(name="TestAgent")
+                await atp_client.register_system(
+                    name="TestAgent", url="https://agent.test/challenge"
+                )
 
 
 # ---------------------------------------------------------------------------
@@ -599,7 +616,7 @@ class TestATPClientClassification:
             description="Code review",
             ontology=Ontology(
                 ontology_uri="https://agenttrustprotocol.org/ontology/v0.2.0",
-                capabilities=["code-review"],
+                capabilities=["code-generation"],
             ),
         )
         sketch = self._make_sketch(classification=custom)
@@ -615,7 +632,7 @@ class TestATPClientClassification:
             classification_data = payload["proof"]["atp_metadata"]["classification"]
             assert classification_data is not None
             assert classification_data["description"] == "Code review"
-            assert "code-review" in classification_data["ontology"]["capabilities"]
+            assert "code-generation" in classification_data["ontology"]["capabilities"]
 
     @pytest.mark.asyncio
     async def test_default_classification_in_payload_when_none_provided(self, atp_client):

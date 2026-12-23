@@ -9,7 +9,11 @@ a parsed-and-reserialized model.
 A v0.3 Proof (``atp_metadata.spec_version`` beginning ``"0.3."``) binds its Task
 classification: ``cryptography.classification_hash`` is the hash of
 ``atp_metadata.classification`` as recorded, and the last term of ``proof_hash``
-(§5.5). A v0.2.1 Proof carries no such hash and its classification is not checked.
+(§5.5). A v0.2.1 Proof carries no such hash and its classification is not bound.
+
+Either way the classification must be valid as far as the SDK knows the ontology
+(§6.1, §6.2, ``check_classification``): an ``ontology_uri`` of ontology v0.2.0, v0.2.1,
+or v0.3.0, and capability identifiers from the registry of the version it names.
 """
 
 from typing import Any
@@ -20,7 +24,7 @@ from atp.core.hashing import (
     hash_with_prefix,
     proof_hash_formula,
 )
-from atp.core.models import ProofSketch
+from atp.core.models import ProofSketch, check_classification
 
 
 def _spec_version(proof: dict[str, Any]) -> Any:
@@ -40,7 +44,8 @@ def check_proof_hashes(proof: Any) -> tuple[bool, str]:
 
     A Proof that declares itself v0.3 must also carry ``classification_hash``,
     equal to the hash of its ``atp_metadata.classification`` as received; a Proof
-    that declares v0.2.1 must not carry one (§5.5).
+    that declares v0.2.1 must not carry one (§5.5). The classification it carries
+    must be valid (``check_classification``: ontology v0.2.0, v0.2.1, or v0.3.0).
 
     Returns:
         ``(ok, message)``
@@ -75,6 +80,12 @@ def check_proof_hashes(proof: Any) -> tuple[bool, str]:
             return False, message
     elif formula == PROOF_HASH_V0_2_1 and "classification_hash" in crypto:
         return False, "A v0.2.1 Proof carries no classification_hash (proof is invalid)"
+    meta = proof.get("atp_metadata")
+    classification = meta.get("classification") if isinstance(meta, dict) else None
+    if classification is not None:
+        ok, message = check_classification(classification)
+        if not ok:
+            return False, f"Proof classification is not valid: {message}"
     return True, "Proof hashes are consistent"
 
 
@@ -153,7 +164,8 @@ def check_sketch(sketch: ProofSketch) -> tuple[bool, str]:
     Check a Proof Sketch read from the Exchange against §5.5, without the full Proof:
     its ``spec_version`` selects a ``proof_hash`` formula; a v0.3 sketch carries a
     ``classification_hash`` to which the classification it carries hashes; a v0.2.1
-    sketch carries none. Together with the commit's signatures over ``proof_hash``
+    sketch carries none. The classification must be valid (``check_classification``:
+    ontology v0.2.0, v0.2.1, or v0.3.0). Together with the commit's signatures over ``proof_hash``
     this places the classification under the committing system's signature.
 
     Returns:
@@ -166,11 +178,16 @@ def check_sketch(sketch: ProofSketch) -> tuple[bool, str]:
             "formula (spec §5.5)"
         )
     declared = sketch.cryptography.classification_hash
+    record = sketch.atp_metadata.classification_record()
+    if record is not None:
+        ok, message = check_classification(record)
+        if not ok:
+            return False, f"Proof Sketch classification is not valid: {message}"
     if formula == PROOF_HASH_V0_2_1:
         if declared is not None:
             return False, "A v0.2.1 Proof Sketch carries no classification_hash (spec §5.5)"
         return True, "v0.2.1 Proof Sketch: the classification is not bound"
-    served = {"atp_metadata": {"classification": sketch.atp_metadata.classification_record()}}
+    served = {"atp_metadata": {"classification": record}}
     ok, message = _check_classification(served, declared, "Proof Sketch")
     if not ok:
         return False, message

@@ -152,6 +152,7 @@ from atp.core.identity import (
 )
 from atp.core.keys import Signer
 from atp.core.models import (
+    TOOL_USE_CLASSIFICATION,
     AssessmentDimension,
     Capability,
     Commit,
@@ -160,6 +161,8 @@ from atp.core.models import (
     IntegrityAssessment,
     Proof,
     SystemRegistration,
+    check_classification,
+    classification_of,
 )
 from atp.core.parts import (
     a2a_message_part,
@@ -297,12 +300,21 @@ class Route:
     """
     An attached server at the command ``cmd``, forwarded by ``forward``.
     ``description`` describes a single-tool server's tool in listings (MCP
-    ``tools/list``) when the backend gives none.
+    ``tools/list``) when the backend gives none. ``classification``, when set,
+    classifies the uses of this server with a more specific identifier than
+    ``tool-use`` (spec §6.2); it must be valid (``check_classification``).
     """
 
     cmd: str
     forward: Forwarder
     description: str | None = None
+    classification: Capability | None = None
+
+    def __post_init__(self) -> None:
+        if self.classification is not None:
+            ok, reason = check_classification(self.classification)
+            if not ok:
+                raise ValueError(f"{self.cmd}: the server's classification: {reason}")
 
     @property
     def single_tool(self) -> str | None:
@@ -361,7 +373,12 @@ def routes_from_config(
     works: with ``local_servers=False`` (the hosted runtime) such a route is refused
     with ``ValueError``.
 
-    Every route takes ``timeout`` (seconds). However the backend is reached, the agent
+    Every route takes ``timeout`` (seconds) and may take ``classification``: the
+    classification of the server's uses when a more specific identifier than
+    ``tool-use`` applies (spec §6.2), as a list of capability identifiers (recorded
+    under the earliest ontology version in which all are valid, ``classification_of``)
+    or as a classification object (``description``, ``ontology``). Without it, the
+    uses are classified as ``Settings`` says. However the backend is reached, the agent
     sees one interface: the server's MCP endpoint ``/mcp<cmd>``, whose ``tools/list``
     lists the backend's own tools (exact name, description, ``inputSchema``) that its
     access permits, and every ``tools/call`` of which is recorded as a use.
@@ -392,11 +409,26 @@ def routes_from_config(
             proxied = found[0] == "proxy" and "openapi" in spec
             kind: Any = OpenApiProxy if proxied else kinds[found[0]]
             forwarder = kind(**spec)
-        routes.append(Route(cmd, forwarder, entry.get("description")))
+        routes.append(Route(cmd, forwarder, entry.get("description"), route_classification(entry)))
     return routes
 
 
 LOCAL_KINDS = ("stdio", "local")
+
+
+def route_classification(entry: dict[str, Any]) -> Capability | None:
+    """The ``classification`` of a route entry (see ``routes_from_config``), or ``None``."""
+    value = entry.get("classification")
+    if value is None:
+        return None
+    if isinstance(value, list) and value and all(isinstance(c, str) for c in value):
+        return classification_of(value)
+    if isinstance(value, dict):
+        return Capability.model_validate(value)
+    raise ValueError(
+        f"{entry.get('cmd')}: classification is a list of capability identifiers or a "
+        "classification object"
+    )
 
 
 def local_server_entries(entries: Iterable[dict[str, Any]]) -> list[str]:
@@ -428,8 +460,14 @@ class Settings:
             the first interval before checking again; it doubles with each check, up
             to the end of the caller's registered retention window after the use, when
             a Task still uncommitted counts as omitting the use (§9.5).
-        classification: The classification of the Construct's Tasks (default:
-            ``unclassified``; classifying delegated work is on the roadmap, §16).
+        classification: The classification of the Construct's own Task ``R``
+            (default: ``unclassified``), and, when set, of its uses too (a more
+            specific identifier than ``tool-use``).
+        use_classification: The classification of the uses the Construct records
+            (spec §6.2): a route's own ``classification`` first, else this, else
+            ``classification`` when set, else ``TOOL_USE_CLASSIFICATION``
+            (``tool-use``, ontology v0.3.0). Finer classes of delegated work are on
+            the roadmap (§16).
         listing_ttl_seconds: How long the tools a server's backend lists (and an
             OpenAPI document) are kept before they are fetched again; a listing that
             fails is not kept.
@@ -459,6 +497,7 @@ class Settings:
     claim_attempts: int = 64
     omission_recheck_seconds: float = 30.0
     classification: Capability | None = None
+    use_classification: Capability | None = None
     listing_ttl_seconds: float = 300.0
     lenient_hosts: tuple[str, ...] = ()
     stream_lease_seconds: float = 900.0
@@ -766,8 +805,10 @@ class Construct:
         self, name: str, url: str | None = None, capabilities: list[dict] | None = None
     ) -> SystemRegistration:
         """
-        Register (idempotently) as a ``construct`` whose key is ``signer``. ``url``
-        (else the registered ``url``) is the base of the MCP endpoints a token names.
+        Register (idempotently) as a ``construct`` whose key is ``signer``. ``url`` is
+        REQUIRED (spec §4.5): the registered endpoint at which the Construct's
+        Challenges are answered, and the base of the MCP endpoints a token names.
+        Without it the registration is refused (``ATPRegistrationError``).
         """
         registration = await self.client.register_system(
             name, system_type="construct", url=url, capabilities=capabilities, keys=[self.signer]
@@ -1483,6 +1524,7 @@ class Construct:
         committed with what was received.
         """
         use_id = context.use_task_id
+        classification = self.use_classification(route)
         lease_until = self._clock() + self.settings.stream_lease_seconds
         if sink is not None:
             context.stream = UseStream(
@@ -1495,6 +1537,7 @@ class Construct:
                     "task_id": task_id,
                     "previous": previous,
                     "invocation": recorded_invocation,
+                    "cmd": route.cmd,
                 },
                 lease_until,
             )
@@ -1513,7 +1556,7 @@ class Construct:
         )
         if forwarded.session is not None:
             outcome = {**outcome, "session": forwarded.session}
-        proof = self._build(use_id, recorded_invocation, outcome, dependencies)
+        proof = self._build(use_id, recorded_invocation, outcome, dependencies, classification)
         try:
             committed = await self._store_and_commit(proof)
         except ProofNotArchivedError:
@@ -1647,11 +1690,13 @@ class Construct:
                     dependencies.append(
                         Dependency(system_uri=self.system_uri, task_id=header["previous"])
                     )
+                route = next((r for r in self.routes if r.cmd == header.get("cmd")), None)
                 proof = self._build(
                     task_id,
                     header["invocation"],
                     stream.outcome(build_outcome(None, status="error", error=error)),
                     dependencies,
+                    self.use_classification(route),
                 )
                 try:
                     await self._store_and_commit(proof)
@@ -2191,7 +2236,13 @@ class Construct:
         invocation: dict[str, Any],
         outcome: dict[str, Any],
         dependencies: list[Dependency],
+        classification: Capability | None = None,
     ) -> Proof:
+        """
+        A Proof of the Construct: of a use with ``classification`` (``use_classification``),
+        of its own Task ``R`` with ``None`` (``Settings.classification``, else
+        ``unclassified``).
+        """
         return build_proof(
             system_uri=self.system_uri,
             task_id=task_id,
@@ -2199,9 +2250,23 @@ class Construct:
             outcome=outcome,
             ttl_seconds=self._ttl(),
             system_type="construct",
-            classification=self.settings.classification,
+            classification=classification or self.settings.classification,
             dependencies=dependencies,
             timestamp=self._now(),
+        )
+
+    def use_classification(self, route: Route | None = None) -> Capability:
+        """
+        The classification of a use of ``route`` (spec §6.2): the route's own, else
+        ``Settings.use_classification``, else ``Settings.classification``, else
+        ``tool-use`` under ontology v0.3.0. A use is never ``unclassified`` by default.
+        """
+        if route is not None and route.classification is not None:
+            return route.classification
+        return (
+            self.settings.use_classification
+            or self.settings.classification
+            or TOOL_USE_CLASSIFICATION
         )
 
     def commit_state(self, task_id: str) -> dict[str, Any] | None:

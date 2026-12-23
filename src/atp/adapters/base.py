@@ -66,7 +66,8 @@ class FrameworkAdapter(ABC):
             async def register(self, agent_config):
                 registration = await self.client.register_system(
                     name=agent_config.name,
-                    system_type="agent"
+                    system_type="agent",
+                    url=agent_config.challenge_url,  # REQUIRED (spec §4.5)
                 )
                 self.system_id = registration.system_id
                 return registration
@@ -154,7 +155,7 @@ class MinimalAdapter(FrameworkAdapter):
         adapter = MinimalAdapter(config)
 
         # Register
-        await adapter.register(name="my-agent")
+        await adapter.register(name="my-agent", url="https://my-agent.example.com/challenge")
 
         # On task completion
         task_id = new_task_id()  # version 4 UUID, generated before execution
@@ -198,9 +199,10 @@ class MinimalAdapter(FrameworkAdapter):
 
         Args:
             name: Agent name.
-            url: Publicly accessible URL of the agent (challenge endpoint). The
-                Exchange HEAD-checks this and stores the verification result. Required
-                for marketplace publishing.
+            url: REQUIRED (spec §4.5): the endpoint at which the agent's Challenges
+                are answered (JSON-RPC, §12.2), served by the agent or on its behalf.
+                The Exchange HEAD-checks this and stores the verification result.
+                Without it the registration is refused (``ATPRegistrationError``).
             proof_ttl_seconds: How long the agent retains full proofs for
                 challenge-response (seconds). Defaults to the Exchange default (90 days).
             capabilities: Explicit capability declarations to register. When omitted,
@@ -258,7 +260,7 @@ class MinimalAdapter(FrameworkAdapter):
                 ``on_task_failed``.
             classification: ATP classification for this task. When ``None``,
                 ``ATPClient.create_commit()`` automatically substitutes
-                ``DEFAULT_CLASSIFICATION`` (question-answering).
+                ``DEFAULT_CLASSIFICATION`` (``unclassified``).
                 Provide a real ``Capability`` for accurate task-type tracking::
 
                     from atp.core.models import Capability, Ontology

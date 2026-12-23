@@ -141,7 +141,9 @@ func run() (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	challenger, err := register(ctx, ex, "go-reviewer", proof.SystemAgent, "")
+	// Every registration carries the url at which its Challenges are answered (spec
+	// §4.5); the challenger's is not this archive.
+	challenger, err := register(ctx, ex, "go-reviewer", proof.SystemAgent, "https://go-reviewer.test/challenge")
 	if err != nil {
 		return nil, err
 	}

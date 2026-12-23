@@ -807,6 +807,8 @@ def test_register_event_and_first_invocation(aws_env, router, exchange, monkeypa
     system = exchange.systems[answer["system_id"]]
     assert system["type"] == "construct"
     assert answer["url"] == "https://acme.aiquilibria.net/gateway"
+    # The registration carried the Construct's hosted address as its url (spec §4.5).
+    assert system["url"] == "https://acme.aiquilibria.net/gateway"
     assert answer["key"]["kid"] == "kms-1" and answer["key"]["alg"] == "ML-DSA-65"
     raw = fake_kms.key.public_key().public_bytes_raw()
     assert answer["key"]["public_key"] == base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
@@ -828,6 +830,22 @@ def test_register_event_and_first_invocation(aws_env, router, exchange, monkeypa
         rest_event("POST", "/other/x", {"content-type": "application/json"}, b"{}"), Context()
     )
     assert outside["statusCode"] == 404
+
+
+def test_a_hosted_construct_without_a_url_does_not_register(aws_env, router, exchange, monkeypatch):
+    """Spec §4.5: a registration MUST include url. Without ATP_CONSTRUCT_URL and a
+    function URL, nothing is sent to the Exchange."""
+    monkeypatch.setattr(aws, "_app", None)
+    monkeypatch.setattr(aws, "_registration", None)
+    env = env_for()
+    del env["ATP_CONSTRUCT_URL"]
+    with pytest.raises(RuntimeError, match="no url to register"):
+        asyncio.run(
+            aws.app_from_env(
+                env, clients=aws_clients(aws_env, FakeKms()), function_arn=FUNCTION_ARN
+            )
+        )
+    assert exchange.systems == {}
 
 
 # ---------------------------------------------------------------------------

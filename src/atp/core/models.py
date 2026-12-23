@@ -5,6 +5,8 @@ Data structures for ATP proofs and commits — ATP spec v0.3 (v0.3.0).
 """
 
 import copy
+import re
+from collections.abc import Iterable
 from datetime import datetime
 from enum import StrEnum
 from typing import Annotated, Any
@@ -31,11 +33,149 @@ from atp.core.hashing import canonical_timestamp, dependency_to_proof_entry, par
 
 SPEC_VERSION = "0.3.0"
 SPEC_URI = "https://agenttrustprotocol.org/spec/v0.3"
+# The ontology version the SDK's default classification (``unclassified``) names: the
+# earliest under which ``unclassified`` is valid, accepted by every v0.3 Exchange.
 ONTOLOGY_VERSION = "0.2.1"
 ONTOLOGY_URI = "https://agenttrustprotocol.org/ontology/v0.2.1"
 
+# The ontology versions an Exchange accepts (spec §6.2), and their URIs.
+ONTOLOGY_VERSION_0_2_0 = "0.2.0"
+ONTOLOGY_URI_0_2_0 = "https://agenttrustprotocol.org/ontology/v0.2.0"
+ONTOLOGY_VERSION_0_2_1 = "0.2.1"
+ONTOLOGY_URI_0_2_1 = "https://agenttrustprotocol.org/ontology/v0.2.1"
+ONTOLOGY_VERSION_0_3_0 = "0.3.0"
+ONTOLOGY_URI_0_3_0 = "https://agenttrustprotocol.org/ontology/v0.3.0"
+
 # Capability identifier recording that a Task was not classified (ontology v0.2.1).
 UNCLASSIFIED = "unclassified"
+# Capability identifier of a use of a tool or service on a principal's behalf that is
+# not itself a model task: file access, command execution, calls to external services
+# (ontology v0.3.0). A Construct classifies the uses it records with it unless a more
+# specific identifier applies (spec §6.2).
+TOOL_USE = "tool-use"
+
+_REGISTRY_0_2_0 = frozenset(
+    {
+        # Code
+        "code-completion", "code-debugging", "code-explanation", "code-generation",
+        "code-translation", "reinforcement-learning", "test-generation",
+        # Multimodal
+        "document-question-answering", "image-text-to-text", "table-question-answering",
+        "video-text-to-text", "visual-question-answering",
+        # NLP
+        "audio-classification", "automatic-speech-recognition", "conversational",
+        "feature-extraction", "fill-mask", "question-answering", "sentence-similarity",
+        "summarization", "tabular-classification", "tabular-regression",
+        "text2text-generation", "text-classification", "text-generation", "text-to-speech",
+        "time-series-forecasting", "token-classification", "translation",
+        "zero-shot-classification",
+        # Systems (ATP extensions)
+        "configuration-management", "incident-response", "infrastructure-automation",
+        "log-analysis", "performance-optimization", "robotics", "security-scanning",
+        # Vision
+        "depth-estimation", "image-classification", "image-segmentation", "image-to-image",
+        "image-to-text", "object-detection", "text-to-image", "unconditional-image-generation",
+        "video-classification", "video-generation", "zero-shot-image-classification",
+    }
+)  # fmt: skip
+
+# The capability registry of each accepted ontology version, by version (spec §6.2;
+# agenttrustprotocol.org/ontology/v0.2.0, v0.2.1, v0.3.0). Each is exhaustive for its
+# version: ``unclassified`` from v0.2.1, ``tool-use`` only from v0.3.0.
+CAPABILITY_REGISTRY: dict[str, frozenset[str]] = {
+    ONTOLOGY_VERSION_0_2_0: _REGISTRY_0_2_0,
+    ONTOLOGY_VERSION_0_2_1: _REGISTRY_0_2_0 | {UNCLASSIFIED},
+    ONTOLOGY_VERSION_0_3_0: _REGISTRY_0_2_0 | {UNCLASSIFIED, TOOL_USE},
+}
+
+# The URI of each accepted ontology version, and the version of each accepted URI.
+ONTOLOGY_URIS: dict[str, str] = {
+    ONTOLOGY_VERSION_0_2_0: ONTOLOGY_URI_0_2_0,
+    ONTOLOGY_VERSION_0_2_1: ONTOLOGY_URI_0_2_1,
+    ONTOLOGY_VERSION_0_3_0: ONTOLOGY_URI_0_3_0,
+}
+ACCEPTED_ONTOLOGY_URIS: dict[str, str] = {uri: v for v, uri in ONTOLOGY_URIS.items()}
+
+# The versions the SDK names in the classifications it makes, the earliest first
+# (``ontology_for``).
+_RECORDED_VERSIONS = (ONTOLOGY_VERSION_0_2_1, ONTOLOGY_VERSION_0_3_0)
+
+_OCCUPATION = re.compile(r"^\d{2}-\d{4}\.\d{2}$")
+
+
+def ontology_for(capabilities: Iterable[str]) -> tuple[str, str]:
+    """
+    The ontology version and URI a classification with these capabilities names: the
+    earliest the SDK records (v0.2.1, then v0.3.0) under which every one is valid, so
+    ``tool-use`` names v0.3.0 and the identifiers of v0.2.1 keep naming v0.2.1. When
+    none is, the latest, under which ``check_classification`` refuses it.
+    """
+    wanted = set(capabilities)
+    for version in _RECORDED_VERSIONS:
+        if wanted <= CAPABILITY_REGISTRY[version]:
+            return version, ONTOLOGY_URIS[version]
+    return _RECORDED_VERSIONS[-1], ONTOLOGY_URIS[_RECORDED_VERSIONS[-1]]
+
+
+def check_classification(classification: Any) -> tuple[bool, str]:
+    """
+    Whether a classification, as recorded (a JSON object, or a ``Capability``), is
+    valid as far as the SDK knows the ontology (spec §6.1, §6.2): an ``ontology`` with
+    the ``ontology_uri`` of an accepted version (v0.2.0, v0.2.1, v0.3.0) and, when
+    given, the ``ontology_version`` of that URI; at least one of ``occupation``,
+    ``work_activities``, ``capabilities``; an occupation of the form ``NN-NNNN.NN``;
+    capability identifiers from the registry of the version the URI names (so
+    ``tool-use`` only under v0.3.0, ``unclassified`` under v0.2.1 and v0.3.0); and
+    ``unclassified`` alone. Null and empty members count as absent.
+
+    Returns:
+        ``(ok, message)``
+    """
+    if isinstance(classification, Capability):
+        classification = classification_record(classification)
+    if not isinstance(classification, dict):
+        return False, "A classification is an object"
+    ontology = classification.get("ontology")
+    if not isinstance(ontology, dict):
+        return False, "A classification carries an ontology object"
+    uri = ontology.get("ontology_uri")
+    version = ACCEPTED_ONTOLOGY_URIS.get(uri) if isinstance(uri, str) else None
+    if version is None:
+        return False, (
+            f"ontology_uri {uri!r} names no accepted ontology version "
+            f"({', '.join(ONTOLOGY_URIS)}; spec §6.2)"
+        )
+    declared = ontology.get("ontology_version")
+    if declared is not None and declared != version:
+        return False, f"ontology_version {declared!r} is not the version of {uri}"
+    occupation = ontology.get("occupation")
+    activities = ontology.get("work_activities")
+    capabilities = ontology.get("capabilities")
+    if occupation is not None and (
+        not isinstance(occupation, str) or (occupation and not _OCCUPATION.match(occupation))
+    ):
+        return False, f"occupation {occupation!r} is not an O*NET SOC code NN-NNNN.NN"
+    for name, value in (("work_activities", activities), ("capabilities", capabilities)):
+        if value is not None and (
+            not isinstance(value, list) or not all(isinstance(v, str) for v in value)
+        ):
+            return False, f"{name} is a list of strings"
+    if not (occupation or activities or capabilities):
+        return False, (
+            "A classification carries at least one of occupation, work_activities, "
+            "capabilities (spec §6.1)"
+        )
+    capabilities = capabilities or []
+    unknown = [c for c in capabilities if c not in CAPABILITY_REGISTRY[version]]
+    if unknown:
+        return False, (
+            f"capability {unknown[0]!r} is not in the registry of ontology v{version} (spec §6.2)"
+        )
+    if UNCLASSIFIED in capabilities and (len(capabilities) > 1 or occupation or activities):
+        return False, (
+            f"'{UNCLASSIFIED}' must be the only capability, with no occupation or work_activities"
+        )
+    return True, "The classification is valid"
 
 
 def _rfc3339(value: Any) -> Any:
@@ -136,6 +276,34 @@ DEFAULT_CLASSIFICATION = Capability(
         ontology_version=ONTOLOGY_VERSION,
         ontology_uri=ONTOLOGY_URI,
         capabilities=[UNCLASSIFIED],
+    ),
+)
+
+
+def classification_of(capabilities: Iterable[str], description: str | None = None) -> Capability:
+    """
+    The classification of a Task with these capability identifiers (and no occupation
+    or work activities), under the ontology version ``ontology_for`` names for them.
+    """
+    capabilities = list(capabilities)
+    version, uri = ontology_for(capabilities)
+    return Capability(
+        description=description,
+        ontology=Ontology(ontology_version=version, ontology_uri=uri, capabilities=capabilities),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tool use — the classification of the uses a Construct records (spec §6.2): a
+# use of a tool or service on its principal's behalf is classified ``tool-use``
+# (ontology v0.3.0) unless a more specific identifier applies. The only default
+# other than ``unclassified`` that an SDK may make (§6.2).
+# ---------------------------------------------------------------------------
+TOOL_USE_CLASSIFICATION = Capability(
+    ontology=Ontology(
+        ontology_version=ONTOLOGY_VERSION_0_3_0,
+        ontology_uri=ONTOLOGY_URI_0_3_0,
+        capabilities=[TOOL_USE],
     ),
 )
 

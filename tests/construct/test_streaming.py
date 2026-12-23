@@ -275,6 +275,10 @@ async def test_a_construct_that_stops_is_recovered_from_the_store(world, clock, 
     assert [e["seq"] for e in proof.outcome["stream"]] == [1, 2]
     committed = sketch(exchange, construct.system_id, use_id)
     assert committed["cryptography"]["outcome_hash"] == hash_with_prefix(proof.outcome)
+    # The recovered use is classified as a use is: tool-use, ontology v0.3.0 (spec §6.2).
+    ontology = committed["atp_metadata"]["classification"]["ontology"]
+    assert ontology["capabilities"] == ["tool-use"]
+    assert ontology["ontology_uri"] == "https://agenttrustprotocol.org/ontology/v0.3.0"
     assert construct.streams.open() == {}
 
 
