@@ -1030,10 +1030,13 @@ HTTP integration format carries the fonts unchanged (a buffered integration answ
 in base64). The runtime role needs nothing more: `GetItem`/`PutItem` on its keys of the
 table, and its prefix of the bucket.
 
-**What the platform passes.** The Exchange passes `OrganizationId`, `ConsoleUrl`,
-`ExchangePublicUrl` (when its public base differs from `ExchangeUrl`), and
-`ConversationAgents` to the Construct stack; the owner is `UserId`. `ConversationAgents`
-is the Construct's agents as the Exchange records them (`AgentAccess`): `{"did", "url",
+**What the platform passes.** The Exchange passes `OrganizationId` (the organization's
+id), `ConsoleUrl` (its console's base URL), `ExchangePublicUrl` (its `EXCHANGE_BASE_URL`
+without a trailing slash, the grants' `iss`), and `ConversationAgents` to the Construct
+stack, each only when set (the two URLs only when https); the owner is `UserId`.
+`ConversationAgents` is the Construct's agents that have a `url`, as the Exchange records
+them (`AgentAccess`; at most 2 KB, which the Exchange enforces when the Construct is
+created): `{"did", "url",
 "transport"}` for an ATP agent, or `{"url", "transport", "token": {"label", "lenient"}}`
 for an agent with token access (a token is issued for each turn; `lenient` is honored
 only when the Construct has a lenient address, else the token is strict), each with an

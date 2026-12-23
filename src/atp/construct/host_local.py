@@ -109,6 +109,12 @@ UPLOAD_PROTOCOL = "atp-local-secret-put"
 #: The most a secret holds: the 4 KB of a standard Parameter Store parameter.
 MAX_SECRET_BYTES = 4096
 MAX_REQUEST_BYTES = 16 * 1024 * 1024
+#: A construct unit's inputs for its conversation page, each "" when not given.
+CONVERSATION_INPUTS = ("organization_id", "console_url", "exchange_public_url", "agents")
+#: The most the agents input holds (the Exchange bounds it at 2 KB, as the
+#: Construct template's ConversationAgents).
+MAX_AGENTS_BYTES = 4096
+HTTP_URL = re.compile(r"^https?://[^\s/]+(?:/\S*)?$")
 #: How long a removed member's key waits before it is deleted (the KMS window).
 KEY_DELETION_DAYS = 7
 DEFAULT_UPLOAD_GRANT_SECONDS = 900
@@ -707,6 +713,8 @@ class ConstructHost:
         ca_file: A CA certificate the Constructs also trust for https (the local CA of
             the hosted addresses), beside the public roots.
         console_origins: Origins of the console whose pages may upload a credential.
+        console_url: The console's base URL for a Construct's conversation page when
+            its unit names none (``ATP_CONSOLE_URL``).
         child_command: How a Construct's process is started (for tests).
     """
 
@@ -834,6 +842,7 @@ class ConstructHost:
             "proof_ttl_seconds": conf.get("proof_ttl_seconds"),
             "lenient_hostname": conf.get("lenient_hostname", ""),
             "release": conf.get("release", ""),
+            **{k: str(conf.get(k) or "") for k in CONVERSATION_INPUTS},
             "serving": bool(conf.get("serving", True)),
             "state": child.state if child else "stopped",
             "reason": child.reason if child else "",
@@ -1022,12 +1031,14 @@ class ConstructHost:
             "release": str(body.get("release") or ""),
             "serving": bool((current or {}).get("serving", True)),
         }
-        # Optional: the Construct's agents (JSON, as the Exchange records them),
-        # passed to its process for its conversation page.
-        if isinstance(body.get("agents"), str | list):
-            agents = body["agents"]
-            value["agents"] = agents if isinstance(agents, str) else json.dumps(agents)
-        changed = current is None or any(current.get(k) != v for k, v in value.items())
+        # Optional, for its conversation page (each "" when not given): the
+        # organization, the console's base URL, the Exchange as browsers reach it
+        # (the grants' issuer), and the agents a conversation can be held with
+        # (JSON, as the Exchange records them).
+        value.update(_conversation_inputs(org, body))
+        changed = current is None or any(
+            current.get(k, "" if k in CONVERSATION_INPUTS else None) != v for k, v in value.items()
+        )
         if changed:
             value["updated_at"] = _stamp()
             write_json(files.construct_dir(construct_id) / "construct.json", value)
@@ -1146,13 +1157,19 @@ class ConstructHost:
             ),
             "ATP_CONSTRUCT_OWNER_TYPE": str(conf.get("owner_type") or "user"),
             "ATP_CONSTRUCT_OWNER_USER_ID": str(conf.get("user_id") or ""),
-            "ATP_ORGANIZATION_ID": org,
+            "ATP_ORGANIZATION_ID": str(conf.get("organization_id") or org),
             "ATP_CONSTRUCT_LENIENT_HOSTS": str(conf.get("lenient_hostname") or ""),
         }
-        if self.console_url:
-            env["ATP_CONSOLE_URL"] = self.console_url
-        if o.get("exchange_url"):
-            env["ATP_EXCHANGE_PUBLIC_URL"] = str(o["exchange_url"])
+        # The unit's addresses first (the Exchange knows its public address, the
+        # grants' issuer; the organization unit's exchange_url is how Constructs
+        # reach it, which on this computer may be an address inside the container
+        # network); the host's own settings otherwise.
+        console = str(conf.get("console_url") or "") or self.console_url
+        if console:
+            env["ATP_CONSOLE_URL"] = console
+        exchange = str(conf.get("exchange_public_url") or "") or str(o.get("exchange_url") or "")
+        if exchange:
+            env["ATP_EXCHANGE_PUBLIC_URL"] = exchange
         if conf.get("agents"):
             env["ATP_CONSTRUCT_AGENTS"] = str(conf["agents"])
         return env
@@ -1651,6 +1668,36 @@ class ConstructHost:
                 watch.cancel()
         finally:
             await response.aclose()
+
+
+def _conversation_inputs(org: str, body: Mapping[str, Any]) -> dict[str, str]:
+    """A construct unit's inputs for its conversation page, checked."""
+    out: dict[str, str] = {}
+    for key in CONVERSATION_INPUTS:
+        value = body.get(key)
+        if key == "agents" and isinstance(value, list | dict):
+            value = json.dumps(value)
+        if value is None:
+            value = ""
+        if not isinstance(value, str):
+            raise HostError(400, f"{key} is a string")
+        out[key] = value.strip()
+    if out["organization_id"] and out["organization_id"] != org:
+        raise HostError(409, f"the unit names organization {out['organization_id']!r}, not {org!r}")
+    for key in ("console_url", "exchange_public_url"):
+        out[key] = out[key].rstrip("/")
+        if out[key] and not HTTP_URL.match(out[key]):
+            raise HostError(400, f"{key} is an http(s) URL")
+    if out["agents"]:
+        if len(out["agents"].encode()) > MAX_AGENTS_BYTES:
+            raise HostError(400, f"agents take more than {MAX_AGENTS_BYTES} bytes")
+        try:
+            agents = json.loads(out["agents"])
+        except ValueError:
+            raise HostError(400, "agents is JSON: an agent or a list of agents") from None
+        if not isinstance(agents, list | dict):
+            raise HostError(400, "agents is JSON: an agent or a list of agents")
+    return out
 
 
 def check_user_id(value: Any) -> str:

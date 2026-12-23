@@ -441,7 +441,7 @@ async def test_a_page_session_from_a_grant_and_the_grants_refused(world, clock):
     assert state["console"] == {
         "platform": f"{CONSOLE}/",
         "settings": f"{CONSOLE}/constructs/{system}",
-        "limits": f"{CONSOLE}/organization",
+        "limits": f"{CONSOLE}/organization?view=usage",
         "construct": f"{CONSOLE}/constructs/{system}",
     }
     # Sign out: the cookie cleared, the session gone.

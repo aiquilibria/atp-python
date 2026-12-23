@@ -529,3 +529,76 @@ def test_construct_process_is_told_who_it_is(host: HostUnderTest) -> None:
     assert env["ATP_CONSTRUCT_NAME"] == "Gateway"
     assert env["ATP_CONSOLE_URL"] == "http://localhost:3000"
     assert json.loads(env["ATP_CONSTRUCT_AGENTS"])[0]["did"] == "did:web:agent.example"
+
+
+def test_construct_unit_names_its_conversation_inputs(host: HostUnderTest) -> None:
+    # The organization unit's exchange_url is how Constructs reach the Exchange
+    # (inside the container network); the construct unit names the Exchange as
+    # browsers reach it, the grants' issuer, and the console, which win.
+    r = host.admin(
+        "PUT",
+        f"/orgs/{ORG}",
+        {
+            "hostname": HOSTNAME,
+            "retention_days": 31,
+            "release": "local",
+            "exchange_url": "http://nginx",
+        },
+    )
+    assert r.status_code in (200, 201), r.text
+    host.host.console_url = "http://console.host-setting"
+    user = setup_user(host)
+    agents = json.dumps(
+        [{"did": "did:web:agent.example", "url": "https://agent.example", "transport": "a2a"}]
+    )
+    inputs = {
+        "organization_id": ORG,
+        "console_url": "http://localhost:3000/",
+        "exchange_public_url": "http://localhost:8080",
+        "agents": agents,
+    }
+    c = deploy(host, "g2", user, **inputs)
+    assert c["console_url"] == "http://localhost:3000"
+    assert c["exchange_public_url"] == "http://localhost:8080"
+    assert c["organization_id"] == ORG
+    assert c["agents"] == agents
+    env = host.host.construct_env(ORG, "g2")
+    assert env["ATP_CONSOLE_URL"] == "http://localhost:3000"
+    assert env["ATP_EXCHANGE_PUBLIC_URL"] == "http://localhost:8080"
+    assert env["ATP_ORGANIZATION_ID"] == ORG
+    assert env["ATP_CONSTRUCT_AGENTS"] == agents
+
+    # A change of agents is a change of the unit: the process starts again.
+    first = wait_running(host, "g2")
+    other = json.dumps(
+        [{"token": {"label": "Bot", "lenient": False}, "url": "https://bot.example"}]
+    )
+    deploy(host, "g2", user, **{**inputs, "agents": other})
+    wait_running(host, "g2", not_pid=first["pid"])
+    assert host.host.construct_env(ORG, "g2")["ATP_CONSTRUCT_AGENTS"] == other
+
+    # Without them, the host's settings and the organization unit's address.
+    c = deploy(host, "g2", user)
+    assert c["agents"] == "" and c["console_url"] == ""
+    env = host.host.construct_env(ORG, "g2")
+    assert env["ATP_CONSOLE_URL"] == "http://console.host-setting"
+    assert env["ATP_EXCHANGE_PUBLIC_URL"] == "http://nginx"
+    assert "ATP_CONSTRUCT_AGENTS" not in env
+
+    # What is refused.
+    base = {
+        "routes": json.dumps(ROUTES),
+        "user_id": user["user_id"],
+        "user_key": user["signing_key"],
+    }
+    for extra, status in (
+        ({"organization_id": str(uuid.uuid4())}, 409),
+        ({"console_url": "javascript:alert(1)"}, 400),
+        ({"exchange_public_url": "not a url"}, 400),
+        ({"agents": "{not json"}, 400),
+        ({"agents": "3"}, 400),
+        ({"agents": "x" * 5000}, 400),
+        ({"console_url": 7}, 400),
+    ):
+        r = host.admin("PUT", f"/orgs/{ORG}/constructs/g2", {**base, **extra})
+        assert r.status_code == status, (extra, r.text)

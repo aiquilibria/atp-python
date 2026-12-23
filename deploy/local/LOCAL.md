@@ -143,7 +143,7 @@ ATP_HOST_ADMIN_TOKEN=… uv run --extra serve atp-construct-host serve \
 | `--ca-file` | `ATP_HOST_CA_FILE` | A CA the Constructs also trust for https (the local CA of `*.localhost`) |
 | `--console-origins` | `ATP_HOST_CONSOLE_ORIGINS` | Console origins whose pages may upload a credential (CORS) |
 | | `ATP_HOST_ADMIN_TOKEN` | The admin API's bearer token; unset turns the API off |
-| | `ATP_CONSOLE_URL` | The console, passed to each Construct |
+| | `ATP_CONSOLE_URL` | The console, passed to each Construct whose unit names none |
 | | `ATP_SESSION_IDLE_SECONDS`, `ATP_SESSION_TURN_SECONDS`, `ATP_SESSION_POLL_SECONDS`, `ATP_MAX_SESSION_TURNS`, `ATP_HOLD_SECONDS`, `ATP_STREAM_LEASE_SECONDS` | Passed to every Construct, as the cloud release's environment |
 
 The process serves plain HTTP: TLS 1.3 with X25519MLKEM768 ends in front of it.
@@ -183,6 +183,13 @@ terminator), a member `signing_key`, `runtime_path`, `api_key_secret`
   `ATP_CONSTRUCT_URL` (its public address), `ATP_CONSTRUCT_OWNER_TYPE`,
   `ATP_CONSTRUCT_OWNER_USER_ID`, `ATP_ORGANIZATION_ID`, `ATP_CONSOLE_URL`,
   `ATP_EXCHANGE_PUBLIC_URL`, and `ATP_CONSTRUCT_AGENTS` when the unit carries agents.
+  The construct unit (`PUT /_admin/orgs/<org>/constructs/<id>`) may name the last four:
+  `organization_id` (which must be the organization), `console_url`,
+  `exchange_public_url` (the Exchange as browsers reach it, the conversation grants'
+  `iss`), and `agents` (JSON, at most 4 KB), each `""` when absent. The unit's values
+  win over the host's `ATP_CONSOLE_URL` and the organization unit's `exchange_url` (how
+  the Constructs reach the Exchange, which in a container network is not the grants'
+  issuer); a change of any of them restarts the Construct's process.
 
 ## Credentials from the browser
 
