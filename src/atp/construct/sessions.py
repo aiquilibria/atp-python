@@ -71,6 +71,7 @@ stays open: the spec closes nothing because one invocation broke off.
 import asyncio
 import json
 import logging
+import re
 import time
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Iterable
@@ -243,6 +244,9 @@ class ClosedSession:
         }
 
 
+_PROOF_HASH = re.compile(r"[0-9a-f]{64}")
+
+
 def session_index(record: dict[str, Any]) -> list[dict[str, Any]] | None:
     """
     The agent Tasks a session's Proof (a JSON object) records, in order —
@@ -283,6 +287,11 @@ def check_session_index(record: dict[str, Any], turns: list[dict[str, Any]]) -> 
         entry = index[i]
         if not isinstance(entry, dict) or not isinstance(entry.get("proof_hash"), str):
             return f"the agent Task at position {i + 1} is recorded without a proof_hash"
+        if not _PROOF_HASH.fullmatch(entry["proof_hash"]):
+            return (
+                f"the agent Task at position {i + 1} is recorded with a proof_hash that is "
+                "not 64 lowercase hexadecimal digits"
+            )
         if (entry.get("system_uri"), entry.get("task_id"), entry.get("proof_hash")) != (
             turn["system_uri"],
             turn["task_id"],

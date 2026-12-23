@@ -644,6 +644,20 @@ def test_check_session_index_refuses_a_null_hash():
     assert reason is not None and "without a proof_hash" in reason
 
 
+@pytest.mark.parametrize("bad", ["", "sha256:" + "a" * 64, "A" * 64, "a" * 63, "g" * 64])
+def test_check_session_index_refuses_a_malformed_hash(bad):
+    proof = {
+        "outcome": {
+            "result": {
+                "response": {"tasks": [{"system_uri": "s", "task_id": "t", "proof_hash": bad}]}
+            }
+        },
+        "dependencies": [{"system_uri": "s", "task_id": "t"}],
+    }
+    reason = check_session_index(proof, [{"system_uri": "s", "task_id": "t", "proof_hash": bad}])
+    assert reason is not None and "64 lowercase hexadecimal digits" in reason
+
+
 async def test_sessions_on_the_local_backend_survive_a_new_store_handle(tmp_path, clock):
     kv = SQLiteKeyValueStore(tmp_path / "kv.db", clock=clock)
     kv.put("sessions", {"open": {"x": 1.0}, "held": {}}, expect=None)
