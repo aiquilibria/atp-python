@@ -197,6 +197,7 @@ from atp.core.ucan import (
     decode_delegation,
     validate_command,
 )
+from atp.core.verification import verify_outcome
 
 logger = logging.getLogger(__name__)
 
@@ -446,6 +447,15 @@ def normalize_host(host: str | None) -> str:
     return host.rsplit(":", 1)[0].rstrip(".") if ":" in host else host.rstrip(".")
 
 
+# The longest a Construct reads again the commit of an ATP agent's answered Task (§8.5,
+# "An agent Task that is not committed"): the lifetime of a signed request (§7.5) and the
+# Exchange's tolerance for a commit's timestamp (§11.5).
+AGENT_COMMIT_SECONDS = 300.0
+
+# What the Construct reports when an ATP agent answered without committing its Task.
+ANSWERED_WITHOUT_COMMIT = "an answer without a commit"
+
+
 @dataclass
 class Settings:
     """
@@ -499,6 +509,12 @@ class Settings:
         max_session_turns: The most invocations one session records (as
             aiquilibria-desktop's ``MaxSessionTurns``); then it is closed and a new
             session continues it.
+        agent_commit_seconds: How long, from the receipt of an ATP agent's complete
+            answer, the commit of the Task it names is read again while it cannot be
+            read (§8.5, "An agent Task that is not committed"): 300 by default, never
+            more (a larger value is taken as 300). Then ``R`` records the answer as
+            received, lists the Task with Integrity ``compromised``, reports it, and
+            is committed all the same.
     """
 
     challenge_probability: float = 0.0
@@ -519,8 +535,10 @@ class Settings:
     session_turn_seconds: float = 600.0
     session_poll_seconds: float = 0.25
     max_session_turns: int = 1000
+    agent_commit_seconds: float = AGENT_COMMIT_SECONDS
 
     def __post_init__(self) -> None:
+        self.agent_commit_seconds = max(0.0, min(self.agent_commit_seconds, AGENT_COMMIT_SECONDS))
         hosts = self.lenient_hosts
         if isinstance(hosts, str):
             hosts = tuple(h for h in hosts.split(","))
@@ -673,6 +691,9 @@ class ClosedTask:
     commit_pending: bool
     stream: dict[str, Any] | None = None
     stream_mismatch: str | None = None
+    # The agent answered and its Task's commit could not be read within
+    # ``Settings.agent_commit_seconds``: ``R`` records the answer as received (§8.5).
+    agent_uncommitted: bool = False
 
 
 def response_context(response: Any) -> dict[str, Any] | None:
@@ -2046,7 +2067,9 @@ class Construct:
         agent = AgentTarget(**record["agent"])
 
         agent_dependency: Dependency | None = None
+        uncommitted = False
         if response is not None and error is None and agent.did is not None:
+            received_at = self._clock()
             context = response_context(response)
             if context is None:
                 error = {"code": "no_response_context", "message": "the agent named no Task"}
@@ -2056,12 +2079,46 @@ class Construct:
                 )
                 meta = context["atp_metadata"]
                 if agent_dependency is None and isinstance(meta.get("responder_task_id"), str):
-                    # No verdict (Exchange unreachable): A is still declared (§8.4).
-                    logger.warning(f"Task {task_id}: agent outcome not checked: {message}")
+                    # The commit cannot be read: read again for a bounded time (§8.5, "An
+                    # agent Task that is not committed"); A is declared either way (§8.4).
+                    logger.warning(f"Task {task_id}: agent outcome not checked yet: {message}")
                     agent_dependency = Dependency(
                         system_uri=meta.get("responder_system_uri"),
                         task_id=meta["responder_task_id"],
                     )
+                    commit = await self.read_agent_commit(
+                        agent_dependency.system_uri or "",
+                        agent_dependency.task_id,
+                        until=received_at + self.settings.agent_commit_seconds,
+                    )
+                    if commit is not None:
+                        verified, message = verify_outcome(
+                            context.get("outcome"), commit.proof_sketch
+                        )
+                        _set_integrity(
+                            agent_dependency,
+                            IntegrityAssessment.VERIFIED
+                            if verified
+                            else IntegrityAssessment.COMPROMISED,
+                        )
+                    else:
+                        # R records the answer as received (its outcome, below), lists
+                        # A with Integrity compromised, and reports it.
+                        uncommitted, verified = True, True
+                        logger.warning(
+                            f"Task {task_id}: the agent answered without committing "
+                            f"{agent_dependency.task_id}"
+                        )
+                        _set_integrity(agent_dependency, IntegrityAssessment.COMPROMISED)
+                        if same_principal(
+                            did_from_system_uri(agent_dependency.system_uri or ""), agent.did
+                        ):
+                            await self.report_compromised(
+                                agent.did,
+                                agent_dependency.task_id,
+                                task_id,
+                                ANSWERED_WITHOUT_COMMIT,
+                            )
                 if agent_dependency is not None and not same_principal(
                     did_from_system_uri(agent_dependency.system_uri or ""), agent.did
                 ):
@@ -2120,7 +2177,36 @@ class Construct:
             not committed,
             stream.meta() if stream is not None else None,
             mismatch,
+            uncommitted,
         )
+
+    async def read_agent_commit(self, system_uri: str, task_id: str, *, until: float) -> Any:
+        """
+        The commit of an agent's Task, read again with backoff while it cannot be read,
+        until the clock reaches ``until`` (§8.5, "An agent Task that is not committed");
+        ``None`` when it still cannot be read then, or cannot be read from here.
+        """
+        try:
+            did = did_from_system_uri(system_uri)
+        except ValueError:
+            return None
+        delay = self.settings.retry_initial
+        while True:
+            try:
+                commit = await self._caller_commit(did, task_id)
+            except _UnverifiableError as e:
+                logger.warning(f"The commit of {task_id} cannot be read: {e}")
+                return None
+            except ATPError as e:
+                logger.warning(f"Reading the commit of {task_id} failed: {e}")
+                commit = None
+            if commit is not None:
+                return commit
+            now = self._clock()
+            if now >= until:
+                return None
+            await asyncio.sleep(min(delay, until - now))
+            delay = min(delay * 2, self.settings.retry_max)
 
     async def _caller_commit(self, iss: str, caller_task_id: str) -> Commit | None:
         """
@@ -2717,6 +2803,7 @@ def _closed_summary(closed: ClosedTask) -> dict[str, Any]:
         "omitted": closed.omissions.omitted,
         "commit_pending": closed.commit_pending,
         "stream_mismatch": closed.stream_mismatch,
+        "agent_uncommitted": closed.agent_uncommitted,
     }
 
 

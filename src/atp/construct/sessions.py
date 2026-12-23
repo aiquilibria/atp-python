@@ -30,14 +30,24 @@ Close     ``close`` (explicitly, or after ``idle_seconds`` without a turn under 
           the other's records.
 ========  ========================================================================
 
-**Never a null ``proof_hash``.** ``R``'s outcome binds each agent Task by the
-``proof_hash`` of its commit. A turn whose agent Task cannot be read yet at the Exchange
-leaves its hash unknown; ``close`` then holds ``R``'s commit (hold and release, §8.5):
-``R`` is closed, nothing is committed, the commit state is ``pending`` with ``held``
-naming the Tasks awaited, and the commit is retried (a ``session_commit`` event) until
-every hash is known, bounded by the end of each awaited Task's retention window. An
-invocation in which the agent produced no Task (unreachable, refused, interrupted
-before its final message) has no ``A_i`` and is not in the index.
+**Never a null ``proof_hash``, and ``R`` always committed.** ``R``'s outcome binds each
+agent Task by the ``proof_hash`` of its commit. An ATP agent commits its Task before it
+answers (§8.1); when the commit of the Task an answer names cannot be read, the answer
+as received (every message of a streamed answer included) is kept in the Construct's
+store and the commit is read again until ``Settings.agent_commit_seconds`` (300, never
+more) after the answer was received: at the next turn's end, at ``close`` (which holds
+``R``'s commit only until then: ``pending``, with ``held`` naming the Tasks awaited, and
+a ``session_commit`` event), and at a ``session_settle`` event when the bound passes.
+Read in time, the entry is ``{system_uri, task_id, proof_hash}``. Otherwise (§8.5, "An
+agent Task that is not committed") the turn is *uncommitted*: its entry is ``{system_uri,
+task_id, outcome}``, ``outcome`` the answer as received (``{"result": {"response",
+"actions"}, "status", "error"[, "stream"]}``, as a token agent's), ``R`` still lists the
+Task in its place with Integrity ``compromised``, a signed assessment of it is reported,
+and ``R`` is committed. An answer that names no Task is uncommitted at once, with an entry
+``{system_uri, outcome}`` and no dependency. A commit of the agent's Task made later does
+not change ``R``. An invocation in which the agent gave no complete answer (unreachable,
+refused, interrupted before its final message) has nothing to commit: no ``A_i``, no
+entry.
 
 **Agents with token access.** No agent Task exists: each turn issues a fresh token
 bound to ``R``, and ``R`` records the answers as received. ``R``'s invocation input is
@@ -83,6 +93,7 @@ import httpx
 
 from atp.construct.ports import ConditionFailedError
 from atp.construct.runtime import (
+    ANSWERED_WITHOUT_COMMIT,
     CLOSED,
     COMMITTED,
     EVENT,
@@ -96,13 +107,12 @@ from atp.construct.runtime import (
     ProofNotArchivedError,
     ServeError,
     _set_integrity,
-    _UnverifiableError,
     response_context,
 )
 from atp.construct.streams import STREAM_INTERRUPTED, StreamInterruptedError, StreamSink, UseStream
 from atp.core.exceptions import ATPError
 from atp.core.hashing import compute_proof_hash, hash_with_prefix
-from atp.core.identity import did_from_system_uri, same_principal
+from atp.core.identity import did_from_system_uri, same_principal, system_uri_from_did
 from atp.core.models import (
     Capability,
     Dependency,
@@ -262,47 +272,74 @@ def session_index(record: dict[str, Any]) -> list[dict[str, Any]] | None:
 
 def check_session_index(record: dict[str, Any], turns: list[dict[str, Any]]) -> str | None:
     """
-    Check that a session's Proof records exactly ``turns`` (``{system_uri, task_id,
-    proof_hash}``), in order, by id and hash, each a string (never null), and that its
-    dependencies list them in the same order, after the Task it continues (if any)
-    and before the last use (as ``CheckSessionIndex`` of aiquilibria-desktop). Returns
-    why not, or ``None``.
+    Check that a session's Proof records exactly ``turns``, in order (as
+    ``CheckSessionIndex`` of aiquilibria-desktop). A turn is ``{system_uri, task_id,
+    proof_hash}`` (a committed agent Task: the ``proof_hash`` a string of 64 lowercase
+    hexadecimal digits, never null) or ``{system_uri, task_id?, outcome}`` (an agent
+    Task that was not committed, §8.5: the answer as received, compared by its hash).
+    Every entry carries exactly one of ``proof_hash`` and ``outcome``. The dependencies
+    list each turn that names a Task, in the same order, after the Task it continues
+    (if any) and before the last use. Returns why not, or ``None``.
     """
     index = session_index(record)
     if index is None:
         return "the Proof records no agent Tasks by id and hash"
     if len(index) != len(turns):
         return f"the Proof records {len(index)} agent Tasks, not {len(turns)}"
+    named = [t for t in turns if t.get("task_id")]
     dependencies = list(record.get("dependencies") or [])
     if (
-        turns
+        named
         and dependencies
         and (
-            dependencies[0].get("system_uri") != turns[0]["system_uri"]
-            or dependencies[0].get("task_id") != turns[0]["task_id"]
+            dependencies[0].get("system_uri") != named[0]["system_uri"]
+            or dependencies[0].get("task_id") != named[0]["task_id"]
         )
     ):
         dependencies = dependencies[1:]
+    k = 0
     for i, turn in enumerate(turns):
         entry = index[i]
-        if not isinstance(entry, dict) or not isinstance(entry.get("proof_hash"), str):
-            return f"the agent Task at position {i + 1} is recorded without a proof_hash"
-        if not _PROOF_HASH.fullmatch(entry["proof_hash"]):
+        if not isinstance(entry, dict):
+            return f"the entry at position {i + 1} is not an object"
+        if ("proof_hash" in entry) == ("outcome" in entry):
             return (
-                f"the agent Task at position {i + 1} is recorded with a proof_hash that is "
-                "not 64 lowercase hexadecimal digits"
+                f"the agent Task at position {i + 1} is recorded without a proof_hash"
+                if "outcome" not in entry
+                else f"the entry at position {i + 1} carries both a proof_hash and an answer"
             )
-        if (entry.get("system_uri"), entry.get("task_id"), entry.get("proof_hash")) != (
+        if (entry.get("system_uri"), entry.get("task_id")) != (
             turn["system_uri"],
-            turn["task_id"],
-            turn["proof_hash"],
+            turn.get("task_id"),
         ):
-            return f"another agent Task is recorded at position {i + 1} than {turn['task_id']}"
-        if i >= len(dependencies) or (
-            dependencies[i].get("system_uri"),
-            dependencies[i].get("task_id"),
+            return f"another agent Task is recorded at position {i + 1} than {turn.get('task_id')}"
+        if "outcome" in entry:
+            if "outcome" not in turn:
+                return f"the agent Task at position {i + 1} is recorded without a proof_hash"
+            try:
+                same = hash_with_prefix(entry["outcome"]) == hash_with_prefix(turn["outcome"])
+            except Exception:  # no canonical form: cannot match
+                same = False
+            if not isinstance(entry["outcome"], dict) or not same:
+                return f"another answer is recorded at position {i + 1}"
+        else:
+            if not isinstance(entry["proof_hash"], str):
+                return f"the agent Task at position {i + 1} is recorded without a proof_hash"
+            if not _PROOF_HASH.fullmatch(entry["proof_hash"]):
+                return (
+                    f"the agent Task at position {i + 1} is recorded with a proof_hash that "
+                    "is not 64 lowercase hexadecimal digits"
+                )
+            if entry["proof_hash"] != turn.get("proof_hash"):
+                return f"another agent Task is recorded at position {i + 1} than {turn['task_id']}"
+        if not turn.get("task_id"):
+            continue
+        if k >= len(dependencies) or (
+            dependencies[k].get("system_uri"),
+            dependencies[k].get("task_id"),
         ) != (turn["system_uri"], turn["task_id"]):
-            return f"the dependencies do not list {turn['task_id']} at position {i + 1}"
+            return f"the dependencies do not list {turn['task_id']} at position {k + 1}"
+        k += 1
     return None
 
 
@@ -1011,25 +1048,9 @@ class Sessions:
         """The commit of an agent Task, retried for ``wait`` seconds while not found;
         ``None`` when it cannot be read (yet)."""
         construct = self.construct
-        try:
-            did = did_from_system_uri(system_uri)
-        except ValueError:
-            return None
-        until = construct._clock() + wait
-        delay = construct.settings.retry_initial
-        while True:
-            try:
-                commit = await construct._caller_commit(did, task_id)
-            except _UnverifiableError as e:
-                logger.warning(f"The commit of {task_id} cannot be read: {e}")
-                return None
-            except ATPError as e:
-                logger.warning(f"Reading the commit of {task_id} failed: {e}")
-                commit = None
-            if commit is not None or construct._clock() + delay > until:
-                return commit
-            await asyncio.sleep(delay)
-            delay = min(delay * 2, construct.settings.retry_max)
+        return await construct.read_agent_commit(
+            system_uri, task_id, until=construct._clock() + wait
+        )
 
     async def end_turn(
         self,
@@ -1047,9 +1068,11 @@ class Sessions:
         marks the agent Task ``compromised``, is reported with a signed assessment,
         and is told in ``verification.stream_mismatch``); the uses it caused are
         awaited (bounded) and the omission check runs over them (§9.5); the agent
-        Task is recorded by id and the ``proof_hash`` of its commit (``None`` while
-        that commit cannot be read: ``close`` waits for it). A token agent's answer
-        is recorded as received. Idempotent: a turn already ended returns its result.
+        Task is recorded by id and the ``proof_hash`` of its commit. While that
+        commit cannot be read, the answer as received is kept and the commit is read
+        again until ``Settings.agent_commit_seconds`` after now (``answer_due``);
+        then the turn is uncommitted (``_settle``). A token agent's answer is
+        recorded as received. Idempotent: a turn already ended returns its result.
         """
         construct = self.construct
         now = construct._clock()
@@ -1097,9 +1120,17 @@ class Sessions:
             agent_outcome = received.pop("outcome", None)
             update.update(received)
             update["verification"] = verification
-            if dependency is None and error is None and response is not None:
-                update["state"] = FAILED
-                update["error"] = verification.get("error")
+            if error is None and response is not None and received.get("proof_hash") is None:
+                # A complete answer whose commit cannot be read (yet): kept as received,
+                # every message of a streamed answer included (§8.5).
+                self._put_answer(
+                    session_id, seq, {"outcome": stream.outcome(build_outcome(response))}
+                )
+                if dependency is None:
+                    # It names no Task: nothing to wait for.
+                    update["uncommitted"] = True
+                else:
+                    update["answer_due"] = now + construct.settings.agent_commit_seconds
         else:
             outcome = build_outcome(response)
             if error is not None:
@@ -1125,8 +1156,11 @@ class Sessions:
         update["omitted"] = omissions.omitted
         update["omission_pending"] = omissions.pending
         turn = self._put_turn(session_id, seq, lambda current: {**(current or turn), **update})
+        if turn.get("answer_due") is not None:
+            self._arm_settle(session_id, seq, float(turn["answer_due"]))
         if after["state"] == OPEN:
             self._arm_idle(session_id, after)
+        await self._settle_all(session_id, before=seq)
         result = self._result(session_id, turn, after)
         if agent.did is not None:
             # The answer as received, and the outcome the agent's Task records: shown,
@@ -1225,7 +1259,9 @@ class Sessions:
         ended = turn.get("ended_at")
         outcome: Any = None
         response: Any = None
-        if agent_task is None and record.get("agent", {}).get("token") is not None:
+        if turn.get("uncommitted") or (
+            agent_task is None and record.get("agent", {}).get("token") is not None
+        ):
             answer = self.answer(session_id, int(turn["seq"]))
             if answer is not None:
                 outcome = answer["outcome"]
@@ -1247,6 +1283,9 @@ class Sessions:
                 if agent_task
                 else None
             ),
+            # The agent answered and did not commit its Task in time: ``R`` records
+            # the answer as received (§8.5, "An agent Task that is not committed").
+            "uncommitted": bool(turn.get("uncommitted")),
             "verification": {
                 **(turn.get("verification") or {}),
                 "omitted": turn.get("omitted") or {},
@@ -1309,8 +1348,9 @@ class Sessions:
         Close the session (§8.5): no call is served afterward; the omission check
         runs once more over every use; ``R`` is committed with ``[R_prev?, A_1, …,
         A_n, U_last]`` (a token agent: ``[R_prev?, U_last]``) — or, while an agent
-        Task's commit cannot be read, held (``ClosedSession.held``) and retried. A
-        closed session may be closed again: that retries a held commit.
+        Task's commit cannot be read and its bound has not passed, held
+        (``ClosedSession.held``) and retried until it has: ``R`` is always committed.
+        A closed session may be closed again: that retries a held commit.
 
         Raises:
             SessionBusyError: a turn is under way and its lease has not ended (stop
@@ -1389,18 +1429,34 @@ class Sessions:
                 if answer is not None:
                     answers.append(answer)
                 continue
+            turn = await self._settle(session_id, turn)
+            if turn.get("uncommitted") and not turn.get("agent_task"):
+                # An answer that named no Task: recorded, no dependency.
+                entries.append(
+                    {
+                        "system_uri": _agent_system_uri(construct, agent),
+                        "outcome": self._recorded_outcome(session_id, turn),
+                    }
+                )
+                continue
             if not turn.get("agent_task"):
                 continue
             dependency = Dependency.model_validate(turn["agent_task"])
-            if turn.get("proof_hash") is None:
-                turn = await self._resolve(session_id, turn, dependency)
-            if turn.get("proof_hash") is None:
+            if turn.get("proof_hash") is None and not turn.get("uncommitted"):
                 waiting.append(dependency.task_id)
                 continue
-            dependency = Dependency.model_validate(turn["agent_task"])
             if dependency.task_id in omitted:
                 _set_integrity(dependency, IntegrityAssessment.COMPROMISED)
             dependencies.append(dependency)
+            if turn.get("uncommitted"):
+                entries.append(
+                    {
+                        "system_uri": dependency.system_uri,
+                        "task_id": dependency.task_id,
+                        "outcome": self._recorded_outcome(session_id, turn),
+                    }
+                )
+                continue
             entries.append(
                 {
                     "system_uri": dependency.system_uri,
@@ -1409,7 +1465,12 @@ class Sessions:
                 }
             )
         if waiting:
-            return self._hold(session_id, record, turns, waiting, omissions)
+            due = max(
+                float(t.get("answer_due") or 0)
+                for t in self.turns(session_id)
+                if (t.get("agent_task") or {}).get("task_id") in waiting
+            )
+            return self._hold(session_id, record, turns, waiting, omissions, due)
         if record.get("head") is not None:
             dependencies.append(Dependency(system_uri=construct.system_uri, task_id=record["head"]))
         if agent.token is not None:
@@ -1438,11 +1499,7 @@ class Sessions:
     ) -> dict[str, Any]:
         """Read the commit of a turn's agent Task now: its ``proof_hash`` and, from the
         hash of the outcome received, the integrity of the answer."""
-        commit = await self._agent_commit(
-            dependency.system_uri or "",
-            dependency.task_id,
-            wait=self.construct.settings.hold_seconds,
-        )
+        commit = await self._agent_commit(dependency.system_uri or "", dependency.task_id, wait=0)
         if commit is None:
             return turn
         proof_hash = compute_proof_hash(commit.proof_sketch)
@@ -1472,15 +1529,17 @@ class Sessions:
         turns: list[dict[str, Any]],
         waiting: list[str],
         omissions: OmissionReport,
+        due: float,
     ) -> ClosedSession:
         """
-        Hold ``R``'s commit (§8.5 hold and release): nothing is committed while an
-        agent Task's ``proof_hash`` is unknown; the commit is retried with backoff
-        until the end of the awaited Tasks' retention windows.
+        Hold ``R``'s commit while an agent Task's ``proof_hash`` is unknown and the
+        bound of its answer (``answer_due``) has not passed; the commit is retried
+        with backoff, the last time at ``due``, when every such turn is settled.
         """
         construct = self.construct
         state = construct.commit_state(session_id) or {}
         delay = float(state.get("delay") or construct.settings.retry_initial)
+        delay = max(0.0, min(delay, due - construct._clock()))
         message = (
             f"awaiting the commit of the agent's Task{'s' if len(waiting) > 1 else ''} "
             + ", ".join(waiting)
@@ -1518,43 +1577,110 @@ class Sessions:
         if record["state"] != CLOSED or self.construct.is_committed(session_id):
             self._release(session_id)
             return None
-        state = self.construct.commit_state(session_id) or {}
-        if state.get("held_expired"):
-            return None
-        closed = await self._commit(session_id)
-        if closed.held and await self._past_retention(session_id, closed.held):
-            self._cancel(f"session-commit-{session_id}")
-            self.construct._set_commit_state(
-                session_id,
-                {
-                    "state": PENDING,
-                    "held": closed.held,
-                    "held_expired": True,
-                    "error": "the agent never committed its Task within its retention window: "
-                    "R is not committed (open question)",
-                },
-            )
-            logger.error(
-                f"Session {session_id}: the agent's Tasks {closed.held} were not committed "
-                "within their retention windows; R stays uncommitted"
-            )
-        return closed
+        return await self._commit(session_id)
 
-    async def _past_retention(self, session_id: str, held: list[str]) -> bool:
-        record = self._record(session_id)
-        agent = AgentTarget(**record["agent"])
-        if agent.did is None:
-            return False
-        ended = max(
-            (
-                float(t.get("ended_at") or 0)
-                for t in self.turns(session_id)
-                if (t.get("agent_task") or {}).get("task_id") in held
-            ),
-            default=0.0,
+    # -- an agent Task that is not committed (§8.5) ------------------------
+
+    def _arm_settle(self, session_id: str, seq: int, due: float) -> None:
+        """Settle turn ``seq`` when the bound of its answer passes."""
+        if self.construct.scheduler is not None:
+            self._schedule(
+                f"session-settle-{session_id}-{seq}",
+                due,
+                {EVENT: "session_settle", "task_id": session_id, "seq": seq},
+            )
+        else:
+            self.construct._spawn(self._settle_after(session_id, seq, due))
+
+    async def _settle_after(self, session_id: str, seq: int, due: float) -> None:
+        await asyncio.sleep(max(0.0, due - self.construct._clock()))
+        turn = self.turn_record(session_id, seq)
+        if turn is not None:
+            await self._settle(session_id, turn)
+
+    async def _settle_all(self, session_id: str, *, before: int | None = None) -> None:
+        """Settle every earlier turn whose agent Task's commit was not read yet."""
+        for turn in self.turns(session_id):
+            if before is not None and int(turn["seq"]) >= before:
+                continue
+            await self._settle(session_id, turn)
+
+    async def _settle(self, session_id: str, turn: dict[str, Any]) -> dict[str, Any]:
+        """
+        A turn whose agent Task's commit could not be read: read it now; once the
+        bound of its answer has passed and it still cannot be read, the turn is
+        uncommitted (§8.5): the agent Task is marked Integrity ``compromised`` and a
+        signed assessment of it is reported. Returns the turn as it is now.
+        """
+        task = turn.get("agent_task")
+        if not task or turn.get("proof_hash") is not None or turn.get("uncommitted"):
+            return turn
+        if turn.get("state") == RUNNING:
+            return turn
+        dependency = Dependency.model_validate(task)
+        turn = await self._resolve(session_id, turn, dependency)
+        if turn.get("proof_hash") is not None:
+            self._cancel(f"session-settle-{session_id}-{turn['seq']}")
+            return turn
+        construct = self.construct
+        due = turn.get("answer_due")
+        if due is None:  # a turn recorded before the bound existed
+            due = float(turn.get("ended_at") or 0) + construct.settings.agent_commit_seconds
+        if construct._clock() < float(due):
+            return turn
+        _set_integrity(dependency, IntegrityAssessment.COMPROMISED)
+        agent_task = dependency.model_dump(mode="json", exclude_none=True)
+        verification = {
+            **(turn.get("verification") or {}),
+            "integrity": IntegrityAssessment.COMPROMISED.value,
+        }
+        settled: dict[str, Any] = {}
+
+        def change(current: dict[str, Any] | None) -> dict[str, Any]:
+            current = current or turn
+            if current.get("uncommitted") or current.get("proof_hash") is not None:
+                return current
+            settled["now"] = True
+            return {
+                **current,
+                "uncommitted": True,
+                "agent_task": agent_task,
+                "verification": verification,
+            }
+
+        turn = self._put_turn(session_id, int(turn["seq"]), change)
+        if settled:
+            logger.warning(
+                f"Session {session_id}: the agent answered turn {turn['seq']} without "
+                f"committing {dependency.task_id}; the Construct records its answer"
+            )
+            record = self._record(session_id)
+            agent = AgentTarget(**record["agent"])
+            if agent.did is not None:
+                try:
+                    same = same_principal(
+                        did_from_system_uri(dependency.system_uri or ""), agent.did
+                    )
+                except ValueError:
+                    same = False
+                if same:
+                    await construct.report_compromised(
+                        agent.did, dependency.task_id, session_id, ANSWERED_WITHOUT_COMMIT
+                    )
+        return turn
+
+    def _recorded_outcome(self, session_id: str, turn: dict[str, Any]) -> dict[str, Any]:
+        """The answer an uncommitted turn's entry records, as received."""
+        answer = self.answer(session_id, int(turn["seq"]))
+        if answer is not None and isinstance(answer.get("outcome"), dict):
+            outcome: dict[str, Any] = answer["outcome"]
+            return outcome
+        # Not kept (a turn recorded before answers were kept): said so, not invented.
+        return build_outcome(
+            None,
+            status="error",
+            error={"code": "answer_not_kept", "message": "the answer as received was not kept"},
         )
-        end = await self.construct._retention_end(agent.did, ended)
-        return end is not None and self.construct._clock() >= end
 
     def _release(self, session_id: str) -> None:
         if session_id in self.registry()["held"]:
@@ -1637,7 +1763,8 @@ class Sessions:
         """
         The scheduled events of sessions: ``session_idle`` (close if idle long
         enough), ``session_turn`` (a turn's lease ended: end it as interrupted if
-        still under way), ``session_commit`` (retry a held commit),
+        still under way), ``session_commit`` (retry a held commit), ``session_settle``
+        (the bound of an answer whose agent Task's commit was not read has passed),
         ``session_recover`` (``recover``), and ``session_close`` (close now).
         """
         kind = event.get(EVENT)
@@ -1663,6 +1790,12 @@ class Sessions:
         if kind == "session_commit":
             closed = await self.retry_commit(session_id)
             return {"committed": closed is not None and not closed.commit_pending}
+        if kind == "session_settle":
+            turn = self.turn_record(session_id, int(event.get("seq", 0)))
+            if turn is None:
+                return {"uncommitted": False}
+            turn = await self._settle(session_id, turn)
+            return {"uncommitted": bool(turn.get("uncommitted"))}
         if kind == "session_recover":
             return await self.recover(orphaned=bool(event.get("orphaned")))
         if kind == "session_close":
@@ -1718,7 +1851,11 @@ class Sessions:
                 {
                     "system_uri": t["agent_task"].get("system_uri"),
                     "task_id": t["agent_task"].get("task_id"),
-                    "proof_hash": t.get("proof_hash"),
+                    **(
+                        {"outcome": self._recorded_outcome(session_id, t)}
+                        if t.get("uncommitted")
+                        else {"proof_hash": t.get("proof_hash")}
+                    ),
                 }
                 for t in turns
                 if t.get("agent_task")
@@ -1759,7 +1896,7 @@ class Sessions:
         agent = AgentTarget(**record["agent"])
         for t in turns:
             task = t.get("agent_task")
-            if not task or agent.did is None:
+            if not task or agent.did is None or t.get("uncommitted"):
                 continue
             entry = {"seq": t["seq"], "task_id": task.get("task_id")}
             try:
@@ -1772,6 +1909,14 @@ class Sessions:
             agent_entries.append(entry)
         result["agent_tasks"] = agent_entries
         return result
+
+
+def _agent_system_uri(construct: Construct, agent: AgentTarget) -> str:
+    """The system URI of an ATP agent, from its DID."""
+    try:
+        return system_uri_from_did(agent.did or "")
+    except ValueError:
+        return ""
 
 
 def _integrity(dependency: Dependency) -> str | None:

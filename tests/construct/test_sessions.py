@@ -514,6 +514,132 @@ async def test_rs_commit_is_held_until_every_proof_hash_is_readable(
     assert construct.sessions.registry()["held"] == {}
 
 
+def integrity_of(dependency: dict[str, Any]) -> str | None:
+    for e in dependency.get("evaluations") or []:
+        if e["evaluation_type"] == "integrity":
+            return str(e["evaluation_result"])
+    return None
+
+
+async def test_an_agent_task_never_committed_is_recorded_as_received_and_r_commits(
+    gateway, standin, exchange, clock
+):
+    """§8.5, "An agent Task that is not committed": the agent answers turn 2 without
+    committing; after the bound R records that answer as received, lists the Task with
+    Integrity compromised, reports it, and is committed. A late commit changes nothing."""
+    construct = gateway.construct
+    session = (await construct.open_session(target(standin), [Grant(NOTES)])).task_id
+    first = (await run(construct.session_turn(session, "one")))[-1]
+    events = await run(construct.session_turn(session, "two [nocommit]"))
+    second = events[-1]
+    assert second["state"] == "answered"
+    assert second["agent_task"]["proof_hash"] is None and not second["uncommitted"]
+    assert second["verification"]["integrity"] == "pending"
+    uncommitted = second["agent_task"]["task_id"]
+    assert standin.uncommitted == [uncommitted]
+    third = (await run(construct.session_turn(session, "three")))[-1]
+    assert third["verification"]["integrity"] == "verified"
+
+    # Closed before the bound: held, never with a null hash.
+    closed = await construct.close_session(session)
+    assert closed.commit_pending and closed.held == [uncommitted]
+    assert exchange.sketch(construct.system_id, session) is None
+
+    # The bound passes: the turn is uncommitted and R is committed.
+    clock.advance(construct.settings.agent_commit_seconds + 1)
+    await gateway.scheduler.run_due()
+    r = committed_sketch(exchange, construct.system_id, session)
+    proof = await construct.proofs.get_record(session)
+    index = session_index(proof) or []
+    assert [set(e) for e in index] == [
+        {"system_uri", "task_id", "proof_hash"},
+        {"system_uri", "task_id", "outcome"},
+        {"system_uri", "task_id", "proof_hash"},
+    ]
+    recorded = index[1]["outcome"]
+    assert recorded["status"] == "success"
+    assert recorded["result"]["response"]["text"] == "Echo: two [nocommit]"
+    assert recorded["stream"] and all("message" in m for m in recorded["stream"])
+    deps = r["dependencies"]
+    assert [d["task_id"] for d in deps[:3]] == [
+        first["agent_task"]["task_id"],
+        uncommitted,
+        third["agent_task"]["task_id"],
+    ]
+    assert [integrity_of(d) for d in deps[:3]] == ["verified", "compromised", "verified"]
+    assert any(
+        a["assessed_task_id"] == uncommitted
+        and a["assessment"] == "compromised"
+        and a["assessor_task_id"] == session
+        for a in exchange.assessments
+    )
+    turns = [
+        {
+            "system_uri": t["agent_task"]["system_uri"],
+            "task_id": t["agent_task"]["task_id"],
+            **({"outcome": recorded} if t.get("uncommitted") else {"proof_hash": t["proof_hash"]}),
+        }
+        for t in construct.sessions.turns(session)
+    ]
+    assert check_session_index(proof, turns) is None
+    # A null or missing hash, or an entry with both, is refused.
+    forged = json.loads(json.dumps(proof))
+    forged["outcome"]["result"]["response"]["tasks"][1]["proof_hash"] = "0" * 64
+    assert check_session_index(forged, turns) is not None
+    forged["outcome"]["result"]["response"]["tasks"][1].pop("outcome")
+    assert check_session_index(forged, turns) is not None
+    history = await construct.sessions.history(session, proofs=False)
+    assert [t["uncommitted"] for t in history["turns"]] == [False, True, False]
+    assert history["turns"][1]["response"]["text"] == "Echo: two [nocommit]"
+
+    # A late commit of the agent's Task does not change R.
+    stored = await standin.store.get(uncommitted)
+    await standin.client.create_commit(standin.client.system_id, uncommitted, stored.to_sketch())
+    assert exchange.sketch(standin.client.system_id, uncommitted) is not None
+    assert await construct.close_session(session) is not None
+    assert committed_sketch(exchange, construct.system_id, session) == r
+
+
+async def test_an_answer_whose_commit_arrives_within_the_bound_is_verified(
+    gateway, standin, exchange, clock
+):
+    construct = gateway.construct
+    session = (await construct.open_session(target(standin), [Grant(NOTES)])).task_id
+    result = (await run(construct.session_turn(session, "late [nocommit]")))[-1]
+    task_id = result["agent_task"]["task_id"]
+    stored = await standin.store.get(task_id)
+    await standin.client.create_commit(standin.client.system_id, task_id, stored.to_sketch())
+    closed = await construct.close_session(session)
+    assert not closed.commit_pending
+    proof = await construct.proofs.get_record(session)
+    (entry,) = session_index(proof) or []
+    assert set(entry) == {"system_uri", "task_id", "proof_hash"}
+    r = committed_sketch(exchange, construct.system_id, session)
+    assert integrity_of(r["dependencies"][0]) == "verified"
+
+
+async def test_a_single_invocation_r_commits_when_the_agent_never_does(
+    gateway, standin, exchange, clock
+):
+    """§8.5 step 6, the same rule for an R that invokes its agent once."""
+    from datetime import UTC, datetime, timedelta
+
+    construct = gateway.construct
+    construct.settings.agent_commit_seconds = 0.3
+    closed = await construct.run_task(
+        target(standin),
+        "once [nocommit]",
+        [Grant(NOTES)],
+        deadline=datetime.fromtimestamp(clock(), tz=UTC) + timedelta(seconds=60),
+    )
+    assert closed.agent_uncommitted and not closed.commit_pending
+    r = committed_sketch(exchange, construct.system_id, closed.task_id)
+    assert r["dependencies"][0]["task_id"] == closed.agent_task_id == standin.uncommitted[0]
+    assert integrity_of(r["dependencies"][0]) == "compromised"
+    assert closed.outcome["result"]["response"]["text"] == "Echo: once [nocommit]"
+    assert any(a["assessed_task_id"] == closed.agent_task_id for a in exchange.assessments)
+
+
 # ---------------------------------------------------------------------------
 # An agent with token access
 # ---------------------------------------------------------------------------

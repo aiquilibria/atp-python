@@ -19,7 +19,9 @@ in ``metadata["atp/proofs"]`` or the ``ATP-Proofs`` header) it:
 5. answers Challenges (``atp.challenge``, §12.2) from its Proofs.
 
 A request whose text contains ``[slow]`` waits ten times ``--delay`` between messages
-(to try stopping an answer). Run it::
+(to try stopping an answer). One whose text contains ``[nocommit]`` breaks the rule of
+§8.1 on purpose, for tests of a Construct (§8.5, "An agent Task that is not committed"):
+the agent records its Task and answers without committing it. Run it::
 
     python examples/standin_agents/atp_agent.py --exchange-url https://… --api-key … \\
         --url https://agent.example:8701/ --key-dir ~/.standin/keys --data-dir ~/.standin
@@ -106,6 +108,7 @@ class StandinAtpAgent:
         self.resolver = ExchangeResolver(client)
         self.last: dict[str, str] = {}  # R -> the agent's Task answered last for it
         self.tasks: list[str] = []
+        self.uncommitted: list[str] = []  # Tasks answered without a commit ([nocommit])
         self.gate: asyncio.Event | None = None  # tests: hold the answer until set
 
     async def start(self, name: str, url: str) -> None:
@@ -298,7 +301,9 @@ class StandinAtpAgent:
             outcome = build_outcome(reply)
             if read.stream:
                 outcome["stream"] = entries
-            await self._record(task_id, read, outcome, dependencies)
+            await self._record(
+                task_id, read, outcome, dependencies, commit="[nocommit]" not in read.text
+            )
             completed = True
             if root:
                 self.last[root] = task_id
@@ -336,6 +341,8 @@ class StandinAtpAgent:
         read: AgentRequest,
         outcome: dict[str, Any],
         dependencies: list[Dependency],
+        *,
+        commit: bool = True,
     ) -> None:
         if read.binding == "a2a" and read.message is not None:
             part = a2a_message_part(read.message)
@@ -358,6 +365,9 @@ class StandinAtpAgent:
         )
         await self.store.save(proof)
         assert self.client.system_id is not None
+        if not commit:
+            self.uncommitted.append(task_id)
+            return
         await self.client.create_commit(self.client.system_id, task_id, proof.to_sketch())
         self.tasks.append(task_id)
 
