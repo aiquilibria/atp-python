@@ -115,3 +115,90 @@ Proof is still told from one that never existed for 90 days.
 So: the local archive checks the same things about an upload and answers Challenges the
 same way, and its storage binds the software, not the person at the computer. Do not
 keep Proofs that matter in it.
+
+# Hosted Constructs on this computer
+
+`atp-construct-host` (`src/atp/construct/host_local.py`; tests
+`tests/construct/test_host_local.py`) is the supervisor that stands in for the
+per-organization cloud units of `deploy/aws/HOSTED.md` when the Exchange's hosting
+provider is `local` with its host (`HOSTED_LOCAL_HOST_URL`). One process serves every
+organization; each hosted Construct runs as its own child process on a loopback port
+inside the supervisor's container. The aqlbr Exchange runs it from this image
+(`deploy/local/Dockerfile`, entry point `atp-construct-host`) as the service
+`construct-host` of `docker-compose.local-hosting.yml`; the end-to-end procedure is
+aqlbr's `docs/E2E_HOSTED_LOCAL.md`.
+
+```sh
+ATP_HOST_ADMIN_TOKEN=… uv run --extra serve atp-construct-host serve \
+    --data-dir ~/.atp-construct-host --exchange-url http://localhost:8080 \
+    --public-port 8443 --upstream-host hosted-tls.atp.internal --port 8070
+```
+
+| Argument | Environment | |
+|---|---|---|
+| `--data-dir` | `ATP_HOST_DATA_DIR` (`/data`) | Where organizations are kept |
+| `--exchange-url` | `ATP_EXCHANGE_URL` | The Exchange as the Constructs reach it |
+| `--public-port` | `ATP_HOST_PUBLIC_PORT` (8443) | Port of the hosted addresses, `https://<hostname>:<port>/<construct id>` |
+| `--upstream-host` | `ATP_HOST_UPSTREAM_HOST` | The TLS terminator in front, reported as each organization's upstream |
+| `--ca-file` | `ATP_HOST_CA_FILE` | A CA the Constructs also trust for https (the local CA of `*.localhost`) |
+| `--console-origins` | `ATP_HOST_CONSOLE_ORIGINS` | Console origins whose pages may upload a credential (CORS) |
+| | `ATP_HOST_ADMIN_TOKEN` | The admin API's bearer token; unset turns the API off |
+| | `ATP_CONSOLE_URL` | The console, passed to each Construct |
+| | `ATP_SESSION_IDLE_SECONDS`, `ATP_SESSION_TURN_SECONDS`, `ATP_SESSION_POLL_SECONDS`, `ATP_MAX_SESSION_TURNS`, `ATP_HOLD_SECONDS`, `ATP_STREAM_LEASE_SECONDS` | Passed to every Construct, as the cloud release's environment |
+
+The process serves plain HTTP: TLS 1.3 with X25519MLKEM768 ends in front of it.
+
+## Units, and where their state lives
+
+| Cloud unit | Here | State (under `<data-dir>/orgs/<organization id>/`) |
+|---|---|---|
+| Organization (`atp-org`) | `PUT /_admin/orgs/<org>`: hostname (fixed once set), lenient hostname, retention (fixed), release | `org.json`; `objects/` holds every Construct's Proofs (`proofs/<construct id>/…`), written once with their retention date, as the bucket |
+| User (`atp-user-<id>`, the KMS key) | `PUT /_admin/orgs/<org>/users/<user id>`: an ML-DSA-65 software key, created once, never replaced; `signing_key` `local-key:<user id>:<kid>`, kid `local-` + 12 hex of the public key's SHA-256 | `users/<user id>/key.json` (mode 600); a removed member's key is moved to `removed-users/` and deleted after 7 days |
+| Construct (`atp-construct-<id>`, the Lambda) | `PUT /_admin/orgs/<org>/constructs/<id>`: name, routes, proof TTL, member and key, lenient hostname, release (a change of member only with `moving`); the process is (re)started before the answer | `constructs/<id>/construct.json`; `constructs/<id>/state/` (the runtime's SQLite records, its journal of turns and streams, scheduled events, `schedule.json`) |
+| Parameter Store | `POST /_admin/orgs/<org>/secrets/{put,describe,delete,upload-grants}` | `secrets/` (one file each, mode 600); `upload-grants.json` (token hashes) |
+| Lambda invoke, reserved concurrency 0 | `POST …/constructs/<id>/invoke` (register, change_key, scheduled events), `POST …/serving` (`{"serving": false}` stops the process) | |
+| | `POST …/constructs/<id>/restart` (`{"kill": true}`: SIGKILL, as a crash) | |
+| | `audit.log`: what was done, by whom (an upload grant's grantee), never a value | |
+
+Outputs: the organization reports `upstream_host` and `lenient_upstream_host` (the
+terminator), a member `signing_key`, `runtime_path`, `api_key_secret`
+(`/atp/<user id>/exchange-api-key`), a Construct `url`
+(`https://<hostname>:<port>/<id>`), `function` (its id), and `runtime`
+(`local-runtime:<user id>/<id>`).
+
+## Routing, streaming, restarts
+
+- `https://<hostname>/<construct id>/…` (and the lenient hostname, when the organization
+  has one) is routed by the `Host` header and the first path segment to that Construct's
+  process; the terminator in front enforces Host = SNI. The response is passed through
+  as it comes (SSE is not buffered); a caller that goes away closes the Construct's
+  response, which records the stream as interrupted. The process's control path is not
+  reachable through the supervisor.
+- A Construct's process registers (idempotently) and recovers what a stopped process
+  left (`recover_streams`, `sessions.recover(orphaned=True)`) when it starts, as a new
+  cloud instance does. A process that exits is started again with a backoff (0.5 s
+  doubling to 30 s); `restart` restarts one on purpose; a restarted supervisor starts
+  every serving Construct again.
+- Each process is told who it is: `ATP_CONSTRUCT_ID`, `ATP_CONSTRUCT_NAME`,
+  `ATP_CONSTRUCT_URL` (its public address), `ATP_CONSTRUCT_OWNER_TYPE`,
+  `ATP_CONSTRUCT_OWNER_USER_ID`, `ATP_ORGANIZATION_ID`, `ATP_CONSOLE_URL`,
+  `ATP_EXCHANGE_PUBLIC_URL`, and `ATP_CONSTRUCT_AGENTS` when the unit carries agents.
+
+## Credentials from the browser
+
+`POST /_admin/orgs/<org>/secrets/upload-grants` `{"name", "grantee", "ttl_seconds"}`
+(at most an hour) answers `{"protocol": "atp-local-secret-put", "endpoint":
+"https://<hostname>:<port>/_atp-host/secrets", "target", "parameters": {"token",
+"method": "PUT"}, "expires_at"}`. The browser sends `PUT <endpoint>` with
+`Authorization: Bearer <token>` and `{"name": <target>, "value": …}` (at most 4 KB) at the
+organization's strict hostname; the value reaches the organization's storage without
+passing through the Exchange. A preflight from an origin in `ATP_HOST_CONSOLE_ORIGINS`
+is answered. The grant is for that secret only, until it expires.
+
+## How it differs from the cloud
+
+Every Construct of the computer runs in one container as one user: the isolation is a
+directory and a process each, not an account and a role. Keys are files a process of the
+container can read (a Construct's process may sign with any member key of its
+organization, which is what a key change needs). Proofs are kept as by the local archive
+(a retention date, not Object Lock). Do not host anything that matters here.
