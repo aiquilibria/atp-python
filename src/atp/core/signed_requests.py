@@ -73,7 +73,9 @@ from atp.core.ucan import (
 CHALLENGE_COMMAND = "/atp/challenge"
 
 MAX_CLOCK_SKEW = 60  # seconds (§7.5 check 3)
-MAX_REQUEST_LIFETIME = 300  # seconds: exp SHOULD be no more than this after iat (§7.5)
+# Seconds: exp MUST be no more than this after iat (§7.5 check 3, §13.4). A sender MUST
+# NOT issue a longer-lived request and a receiver MUST refuse one.
+MAX_REQUEST_LIFETIME = 300
 
 CONSTRUCT = "construct"
 
@@ -240,8 +242,17 @@ def invoke(
     Construct, ``prf`` the chain's CIDs, and ``meta.atp.root_task_id`` the
     Construct's Task (taken from the chain when not given). ``caller_task_id`` is
     the Task within which the call is made (REQUIRED on requests made within a
-    Task, §7.2). Without a chain, ``sub`` is the receiver.
+    Task, §7.2). Without a chain, ``sub`` is the receiver. ``lifetime`` (``exp - iat``)
+    is at most ``MAX_REQUEST_LIFETIME``, 300 seconds (§7.5 check 3): a longer one is
+    refused with ``ValueError``.
     """
+    if isinstance(lifetime, bool) or not isinstance(lifetime, int):
+        raise ValueError("a request's lifetime is a whole number of seconds")
+    if not 0 < lifetime <= MAX_REQUEST_LIFETIME:
+        raise ValueError(
+            f"a signed request's exp is at most {MAX_REQUEST_LIFETIME} seconds after its iat "
+            f"(§7.5 check 3): lifetime {lifetime} is refused"
+        )
     chain = list(chain or [])
     if chain:
         if not caller_task_id:
@@ -634,8 +645,10 @@ class RequestVerifier:
         did: This system's DID; requests must be addressed to it.
         replay_cache: Where nonces are remembered until expiry (default in memory).
         max_skew: Allowed clock skew in seconds (at most 60, §7.5).
-        max_lifetime: Longest accepted ``exp - iat`` (``None`` accepts any; §7.5
-            says ``exp`` SHOULD be no more than 300 seconds after ``iat``).
+        max_lifetime: Longest accepted ``exp - iat``, at most 300 seconds (§7.5
+            check 3, §13.4: a receiver MUST refuse a request whose ``exp`` is more than
+            300 seconds after its ``iat``); a shorter one is stricter. There is no
+            setting that accepts a longer-lived request.
         clock: Wall clock in seconds (for tests).
     """
 
@@ -646,11 +659,20 @@ class RequestVerifier:
         *,
         replay_cache: ReplayCache | None = None,
         max_skew: int = MAX_CLOCK_SKEW,
-        max_lifetime: int | None = MAX_REQUEST_LIFETIME,
+        max_lifetime: int = MAX_REQUEST_LIFETIME,
         clock: Callable[[], float] = time.time,
     ):
         if max_skew > MAX_CLOCK_SKEW:
             raise ValueError("§7.5 allows at most 60 seconds of clock skew")
+        if (
+            isinstance(max_lifetime, bool)
+            or not isinstance(max_lifetime, int)
+            or not 0 < max_lifetime <= MAX_REQUEST_LIFETIME
+        ):
+            raise ValueError(
+                f"a receiver refuses a request whose exp is more than {MAX_REQUEST_LIFETIME} "
+                f"seconds after its iat (§7.5 check 3): max_lifetime {max_lifetime!r} is refused"
+            )
         self.resolver = resolver
         self.did = did
         self.replay_cache: ReplayCache = replay_cache or InMemoryReplayCache()
@@ -723,7 +745,7 @@ class RequestVerifier:
             raise InvalidSignedRequestError("issued in the future", check="time")
         if exp < now - self.max_skew:
             raise InvalidSignedRequestError("expired", check="time")
-        if exp < iat or (self.max_lifetime is not None and exp - iat > self.max_lifetime):
+        if exp < iat or exp - iat > self.max_lifetime:
             raise InvalidSignedRequestError(
                 f"exp must be within {self.max_lifetime} s after iat", check="time"
             )

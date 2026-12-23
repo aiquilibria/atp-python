@@ -213,6 +213,9 @@ async def test_challenge_verifies():
 
 @pytest.mark.parametrize("case", VECTORS["negative"], ids=lambda c: c["name"])
 async def test_negative_cases(case):
+    # Every negative case tests a MUST (conventions.requirement): the SDK refuses each,
+    # with no setting that accepts one (check3_lifetime_over_300_seconds among them).
+    assert "requirement" not in case
     verifier = _verifier(case["receiver"], case["now"], case.get("registry_patch"))
     signed = SignedEnvelopes(case["invocation"], case["delegations"])
     if case.get("replay"):

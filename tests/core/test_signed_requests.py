@@ -512,11 +512,29 @@ async def test_check_3_skew_allowed(clock):
     await verifier.verify(SignedEnvelopes.of(_call(chain), chain), args=ARGS)
 
 
+def _lived(chain, seconds: int):
+    """A request signed (below the sender API, which refuses it) with exp - iat = seconds."""
+    return sign_invocation(
+        KEYS[SUBAGENT],
+        iss=SUBAGENT,
+        sub=CONSTRUCT,
+        aud=CONSTRUCT,
+        cmd=CMD,
+        args=ARGS,
+        prf=[d.cid for d in chain],
+        iat=NOW,
+        exp=NOW + seconds,
+        meta={"atp": {"caller_task_id": S_TASK, "root_task_id": R}},
+    )
+
+
 async def test_check_3_lifetime_and_iat_required():
     chain = _chain()
-    long = _call(chain, lifetime=301)
-    await _fails(SignedEnvelopes.of(long, chain), error=InvalidSignedRequestError, check="time")
-    await _verifier(max_lifetime=None).verify(SignedEnvelopes.of(long, chain), args=ARGS)
+    # A receiver MUST refuse exp more than 300 seconds after iat (§7.5 check 3, §13.4).
+    for seconds in (301, 600):
+        long = _lived(chain, seconds)
+        await _fails(SignedEnvelopes.of(long, chain), error=InvalidSignedRequestError, check="time")
+    await _verifier().verify(SignedEnvelopes.of(_lived(chain, 300), chain), args=ARGS)
     no_iat = sign_invocation(
         KEYS[SUBAGENT], iss=SUBAGENT, sub=CONSTRUCT, cmd=CMD, args=ARGS, exp=NOW + 10
     )
@@ -543,7 +561,7 @@ async def test_replay_cache_forgets_after_expiry():
     chain = _chain()
     signed = SignedEnvelopes.of(_call(chain), chain)
     now = [NOW]
-    verifier = RequestVerifier(_resolver(), CONSTRUCT, clock=lambda: now[0], max_lifetime=None)
+    verifier = RequestVerifier(_resolver(), CONSTRUCT, clock=lambda: now[0])
     await verifier.verify(signed, args=ARGS)
     assert len(verifier.replay_cache) == 1
     now[0] = NOW + 300 + 61
@@ -815,3 +833,38 @@ async def test_mcp_binding_policies_constrain_name_and_arguments():
             with pytest.raises(DelegationChainError) as e:
                 await verifier.verify_mcp_tools_call(params, cmd="/crm")
             assert e.value.step == 6
+
+
+@pytest.mark.parametrize("lifetime", [301, 600, 3600, 0, -1])
+def test_a_sender_does_not_issue_a_request_living_over_300_seconds(lifetime):
+    """§7.5 check 3: a sender MUST NOT issue a request whose exp is more than 300
+    seconds after its iat."""
+    with pytest.raises(ValueError):
+        _call(_chain(), lifetime=lifetime)
+
+
+def test_the_default_and_longest_lifetime_is_300_seconds():
+    chain = _chain()
+    for request in (_call(chain), _call(chain, lifetime=300)):
+        assert request.exp - request.iat == 300
+    assert _call(chain, lifetime=30).exp - NOW == 30
+    challenge = challenge_invocation(
+        KEYS[SUBAGENT], iss=SUBAGENT, target=CONSTRUCT, task_id=S_TASK, now=NOW
+    )
+    assert challenge.exp - challenge.iat == 300
+
+
+@pytest.mark.parametrize("max_lifetime", [None, 301, 3600, 0])
+def test_no_receiver_setting_accepts_a_request_living_over_300_seconds(max_lifetime):
+    with pytest.raises(ValueError, match="max_lifetime"):
+        RequestVerifier(_resolver(), CONSTRUCT, max_lifetime=max_lifetime)
+
+
+async def test_a_stricter_receiver_may_accept_less():
+    chain = _chain()
+    with pytest.raises(InvalidSignedRequestError) as caught:
+        await _verifier(max_lifetime=60).verify(SignedEnvelopes.of(_call(chain), chain), args=ARGS)
+    assert caught.value.check == "time"
+    await _verifier(max_lifetime=60).verify(
+        SignedEnvelopes.of(_call(chain, lifetime=60), chain), args=ARGS
+    )

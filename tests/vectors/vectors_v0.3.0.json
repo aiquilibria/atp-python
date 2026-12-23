@@ -20,7 +20,7 @@
     "cid": "CIDv1, dag-cbor (0x71), sha2-256, base58btc (z…), of the whole envelope.",
     "key_validity_for_delegations": "UCAN delegations carry no iat; their keys are checked at the request's iat.",
     "binding": "The delegated call is an MCP tools/call on the Construct's endpoint /mcp/crm (§4.3, §7.5): cmd is the server's command /crm, args are exactly {name, arguments}, and policies select .name and .arguments.* (§7.6, Appendix A). A Challenge's args are {task_id} (§12.2).",
-    "requirement": "A negative case tests a MUST of the specification unless it carries requirement \"SHOULD\": it then tests recommended behavior, which a conforming receiver may decline to follow."
+    "requirement": "Every negative case tests a MUST of the specification."
   },
   "keys": {
     "construct": {
@@ -998,8 +998,7 @@
     },
     {
       "name": "check3_lifetime_over_300_seconds",
-      "description": "exp is 600 seconds after iat. §7.5 check 3: a receiver SHOULD refuse a request whose exp is more than 300 seconds after its iat; a receiver that does not follow the recommendation may accept it.",
-      "requirement": "SHOULD",
+      "description": "exp is 600 seconds after iat. §7.5 check 3: a receiver MUST refuse a request whose exp is more than 300 seconds after its iat.",
       "expect": {
         "check": "time"
       },
