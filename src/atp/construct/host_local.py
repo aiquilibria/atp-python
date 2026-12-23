@@ -1032,7 +1032,7 @@ class ConstructHost:
             "serving": bool((current or {}).get("serving", True)),
         }
         # Optional, for its conversation page (each "" when not given): the
-        # organization, the console's base URL, the Exchange as browsers reach it
+        # organization, the console's base URL, the Exchange as grants name it
         # (the grants' issuer), and the agents a conversation can be held with
         # (JSON, as the Exchange records them).
         value.update(_conversation_inputs(org, body))

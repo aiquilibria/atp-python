@@ -10,7 +10,6 @@
 // Every call carries the page session's cookie (set by the Construct when
 // the page hands it the platform's grant) and the header CSRF_HEADER.
 
-import { parseJSON, checkTurn, Pending } from './verify.js';
 
 export const CSRF_HEADER = 'X-Aiquilibria-Conversation';
 export const CONTRACT = 1;
@@ -87,18 +86,16 @@ function safeURL(text, origin) {
 }
 
 // httpTransport makes the transport. o: window (location, history, open),
-// fetch, base (the API's address; default "api/" beside the page), sleep,
-// recheck (milliseconds before a turn whose commit could not be read yet is
-// checked again).
+// fetch, base (the API's address; default "api/" beside the page), sleep.
+// The page connects to the Construct's own address and nothing else: the
+// Construct verifies each record against the platform, and the page shows
+// its result.
 export function httpTransport(options) {
   const o = options || {};
   const win = o.window || (typeof window !== 'undefined' ? window : {});
   const doFetch = o.fetch || ((...args) => win.fetch(...args));
   const base = o.base || new URL('api/', win.location.href).href;
-  const recheck = o.recheck || 5000;
-  const now = o.now || (() => Date.now());
   let console_ = null; // {platform, settings, limits, construct}
-  let exchange = ''; // the Exchange's API base
   let handed = false;
   let lastView = null;
 
@@ -128,7 +125,7 @@ export function httpTransport(options) {
       code = typeof err.code === 'string' ? err.code : '';
       message = typeof err.message === 'string' ? err.message : '';
     } catch (_) { /* no JSON */ }
-    if (more && more.console) take(more.console, null);
+    if (more && more.console) take(more.console);
     if (res.status === 401) code = 'no_session';
     return failure(code || 'http_' + res.status, res.status, message || 'The Construct answered ' + res.status);
   }
@@ -140,7 +137,7 @@ export function httpTransport(options) {
     return res.json();
   }
 
-  function take(c, ex) {
+  function take(c) {
     if (c && typeof c === 'object') {
       const platform = safeURL(c.platform, '');
       if (platform) {
@@ -150,10 +147,6 @@ export function httpTransport(options) {
           settings: safeURL(c.settings, origin), limits: safeURL(c.limits, origin), construct: safeURL(c.construct, origin),
         };
       }
-    }
-    if (ex && typeof ex === 'object' && typeof ex.api === 'string') {
-      const api = safeURL(ex.api, '');
-      if (api) exchange = api.replace(/\/+$/, '');
     }
   }
 
@@ -187,7 +180,7 @@ export function httpTransport(options) {
     }
     if (!res.ok) throw await errorOf(res);
     const s = await res.json();
-    take(s.console, s.exchange);
+    take(s.console);
     const c = s.construct || {};
     return {
       signed_in: true, hosted: true, contract: s.contract,
@@ -317,52 +310,10 @@ export function httpTransport(options) {
     return Promise.resolve(null);
   }
 
-  // The page's own check of each complete turn (verify.js), once per turn,
-  // again later while a commit cannot be read yet.
-  const checks = new Map();
-  async function commitOf(systemId, taskId) {
-    if (!exchange) throw new Pending('the platform\'s address is not known');
-    let res;
-    try {
-      res = await doFetch(exchange + '/public/systems/' + encodeURIComponent(systemId) + '/tasks/' + encodeURIComponent(taskId) + '/commit', {
-        method: 'GET', credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer', mode: 'cors',
-      });
-    } catch (_) {
-      throw new Pending('the platform could not be reached');
-    }
-    if (res.status === 404) throw new Pending('not committed yet');
-    if (!res.ok) throw new Pending('the platform answered ' + res.status);
-    return parseJSON(await res.text());
-  }
-  function VerifyTurns(view, report) {
-    if (!view || !Array.isArray(view.items)) return;
-    for (const item of view.items) {
-      if (item.kind !== 'turn' || item.working || item.commit !== 'green') continue;
-      const key = view.id + ':' + item.n;
-      const was = checks.get(key);
-      if (was && (was.running || was.status === 'verified' || was.status === 'mismatch' || now() - was.at < recheck)) continue;
-      checks.set(key, { running: true, at: now() });
-      if (!was) report(key, { status: 'checking', detail: '' });
-      (async () => {
-        let result;
-        try {
-          const res = await request('GET', 'conversations/' + encodeURIComponent(view.id) + '/turns/' + item.n + '/records');
-          if (!res.ok) throw await errorOf(res);
-          result = await checkTurn(item, parseJSON(await res.text()), commitOf);
-        } catch (e) {
-          result = { status: 'pending', detail: 'the records could not be read' };
-          if (e && e.name === 'CanonicalError') result = { status: 'mismatch', detail: 'a record has no canonical form' };
-        }
-        checks.set(key, { status: result.status, at: now() });
-        report(key, result);
-      })();
-    }
-  }
-
   const transport = {
-    hosted: true, State, SignOut, Conversation, Send, Stop, Close, OpenWeb, VerifyTurns,
+    hosted: true, State, SignOut, Conversation, Send, Stop, Close, OpenWeb,
     // For tests: what the page knows of the platform.
-    get console() { return console_; }, get exchange() { return exchange; },
+    get console() { return console_; },
   };
   for (const name of DESKTOP_ONLY) transport[name] = () => Promise.reject(failure('not_available', 0, NOT_HERE));
   return transport;

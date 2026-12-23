@@ -1211,9 +1211,7 @@ class ConstructStack(Stack):
             type="String",
             default="",
             allowed_pattern=f"^$|{HTTPS_URL}",
-            description=(
-                "The Exchange as browsers reach it and grants name it (iss); empty: ExchangeUrl"
-            ),
+            description="The Exchange as grants name it (iss); empty: ExchangeUrl",
         )
         conversation_agents = CfnParameter(
             self,

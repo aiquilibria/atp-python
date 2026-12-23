@@ -229,7 +229,7 @@ button.tools:hover{background:var(--quiet-hover)}
 .icons{display:inline-flex;align-items:center;gap:4px;margin-left:auto}
 .ic{display:inline-flex;width:20px;height:20px;flex:none;align-items:center;justify-content:center}
 .ic svg{width:100%;height:100%}
-.ic.green{color:var(--ok)}.ic.amber{color:var(--waiting)}.ic.red{color:var(--wrong)}
+.ic.green{color:var(--ok)}.ic.amber{color:var(--waiting)}.ic.red{color:var(--wrong)}.ic.none{color:var(--text-4)}
 .steps{border-left:2px solid var(--line);margin:0 0 12px;padding:2px 0 2px 12px;color:var(--text-2)}
 .step{display:flex;width:100%;gap:8px;align-items:center;padding:2px 0;color:var(--text-2)}
 .step b{font-weight:500;color:var(--text);white-space:nowrap}

@@ -36,7 +36,6 @@ def test_the_vendored_files_match_source():
         "hosted.js",
         "app.js",
         "transport-http.js",
-        "verify.js",
         "markdown.js",
         "icons.js",
         "theme.js",

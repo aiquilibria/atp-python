@@ -18,7 +18,7 @@ grant, below) and holds the commits.
                                             cookie ``atp_conversation``
 ``DELETE …/api/session``                    ends the page session
 ``GET …/api/state``                         the Construct, the principal's conversations,
-                                            the console's addresses, the Exchange's API
+                                            the console's addresses
 ``GET …/api/conversations/{id}?known=v``    the view; a long poll (20 s) while its
                                             ``version`` is ``v``
 ``POST …/api/turns``                        ``{"conversation_id", "text"}``: one turn,
@@ -26,9 +26,10 @@ grant, below) and holds the commits.
                                             ``end``
 ``POST …/api/conversations/{id}/stop``      stops the turn under way (202)
 ``POST …/api/conversations/{id}/close``     closes and commits the session (202)
-``GET …/api/conversations/{id}/turns/{n}/   what the page verifies of turn ``n``: the
-records``                                   records of its Tasks as recorded
 ==========================================  ==============================================
+
+The page connects to nothing but the Construct's own address: the Construct verifies
+every record against what it reads from the Exchange, and the page shows its result.
 
 **The grant** (the integrator's decision D3): ``base64url(claims_json) "."
 base64url(signature)``, unpadded; the signature is ML-DSA-65 by the Exchange's key (its
@@ -63,6 +64,16 @@ at the Exchange, each use's Proof against its commit, and ``R``'s index once com
 a turn whose object is gone is read from the agent by a Challenge (§12.2) and verified
 the same way. A record that does not match turns the turn's integrity red and flags the
 conversation.
+
+**A turn's icons and number.** A turn in which the agent answered without committing its
+Task (§8.5, "An agent Task that is not committed": ``R`` records its answer) has
+``uncommitted: true`` and a red integrity icon (the agent broke the rule of §8.1; ``R``'s
+record of the answer is checked as any record, and the conversation is flagged only if a
+record does not match). A turn that ended before the agent answered, with no agent Task
+and nothing recorded, has nothing to commit: both icons ``none``, final. ``turn`` is the
+turn's number in its session's record (the position of its agent Task among those ``R``
+lists, as the console's Task tree numbers them; for an agent with token access, of its
+answer among those ``R`` records), or ``null`` for a turn that has none.
 """
 
 import asyncio
@@ -98,7 +109,7 @@ from atp.construct.sessions import (
 )
 from atp.core.exceptions import ATPError
 from atp.core.hashing import canonical_json, compute_proof_hash, hash_with_prefix, parse_json
-from atp.core.identity import RegisteredKey, parse_key_list
+from atp.core.identity import RegisteredKey, parse_key_list, system_uri_from_did
 from atp.core.keys import b64url_decode
 from atp.core.verification import verify_proof
 
@@ -255,8 +266,7 @@ class ConversationConfig:
         owner_type: ``user`` (only ``owner_user_id`` converses) or ``shared`` (any
             member of the organization).
         owner_user_id: The member the Construct belongs to.
-        exchange_url: The Exchange's public base URL (the grant's ``iss``; the page
-            reads commits from ``<exchange_url>/api/v1``).
+        exchange_url: The Exchange's public base URL (the grant's ``iss``).
         console_url: The web console's base URL (its addresses on the page).
         agents: The agents conversations are held with (the first is offered).
         name: The Construct's name on the page; ``organization_name`` optional.
@@ -285,16 +295,11 @@ class ConversationConfig:
         return f"{parts.scheme}://{parts.netloc}"
 
     @property
-    def exchange_api(self) -> str:
-        return self.exchange_url.rstrip("/") + "/api/v1"
-
-    @property
     def csp(self) -> str:
-        parts = urlsplit(self.exchange_api)
-        exchange = f"{parts.scheme}://{parts.netloc}"
+        # The page connects to the Construct's own address only.
         return (
             "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; "
-            f"img-src 'self' data:; connect-src 'self' {exchange}; base-uri 'none'; "
+            "img-src 'self' data:; connect-src 'self'; base-uri 'none'; "
             "form-action 'none'; frame-ancestors 'none'"
         )
 
@@ -313,7 +318,7 @@ class ConversationConfig:
         ``ATP_ORGANIZATION_ID``          the organization
         ``ATP_CONSTRUCT_OWNER_TYPE``     ``user`` (default) or ``shared``
         ``ATP_CONSTRUCT_OWNER_USER_ID``  the member it belongs to
-        ``ATP_EXCHANGE_PUBLIC_URL``      the Exchange as browsers and grants name it
+        ``ATP_EXCHANGE_PUBLIC_URL``      the Exchange as grants name it (``iss``)
                                          (default ``ATP_EXCHANGE_URL``)
         ``ATP_CONSOLE_URL``              the web console
         ``ATP_CONSTRUCT_NAME``           the name shown
@@ -523,6 +528,26 @@ def _delta(message: Any) -> str:
     if message.get("type") not in (None, "delta"):
         return ""
     return _text_of(message) or ""
+
+
+def _index_entry(construct: Any, session_id: str, turn: dict[str, Any]) -> dict[str, Any]:
+    """A turn as ``R``'s index records it (``check_session_index``)."""
+    task = turn.get("agent_task") or {}
+    if turn.get("uncommitted"):
+        answer = construct.sessions.answer(session_id, int(turn["seq"])) or {}
+        entry: dict[str, Any] = {
+            "system_uri": task.get("system_uri")
+            or system_uri_from_did(construct.sessions._record(session_id)["agent"]["did"]),
+            "outcome": answer.get("outcome"),
+        }
+        if task.get("task_id"):
+            entry["task_id"] = task["task_id"]
+        return entry
+    return {
+        "system_uri": task["system_uri"],
+        "task_id": task["task_id"],
+        "proof_hash": turn.get("proof_hash"),
+    }
 
 
 def _answer_of(outcome: Any) -> str | None:
@@ -809,18 +834,6 @@ class Conversations:
                     return self._json(202, {})
                 if segments[2:] == ["close"] and method == "POST":
                     return await self._close(conversation_id)
-                if (
-                    len(segments) == 5
-                    and segments[2] == "turns"
-                    and segments[4] == "records"
-                    and method == "GET"
-                ):
-                    if not segments[3].isdigit():
-                        return self._error(400, "invalid")
-                    records = await self._records(conversation_id, int(segments[3]))
-                    if records is None:
-                        return self._error(404, "not_found")
-                    return self._json(200, {"records": records})
         except _TooLongError:
             return self._error(413, "too_long")
         except _InvalidError:
@@ -998,7 +1011,6 @@ class Conversations:
             ),
             "conversations": conversations,
             "console": self._console(),
-            "exchange": {"api": self.config.exchange_api},
         }
 
     # -- the view ----------------------------------------------------------
@@ -1030,9 +1042,14 @@ class Conversations:
                 previous = construct.task_record(sessions[i - 1]) or {}
                 at = previous.get("closed_at") or record.get("opened_at")
                 items.append({"kind": "divider", "at": _rfc3339(at)})
+            number = 0
             for entry in by_session.get(session_id, []):
                 item, content = await self._turn_item(conversation, entry, record, cache)
-                flagged = flagged or item["integrity"] == "red"
+                recorded = item.pop("_recorded", False)
+                if recorded:
+                    number += 1
+                item["turn"] = number if recorded else None
+                flagged = flagged or (item["integrity"] == "red" and not item["uncommitted"])
                 if not item["working"]:
                     kept_any = kept_any or content
                     missing_all = missing_all and not content
@@ -1087,6 +1104,8 @@ class Conversations:
             "seconds": int(float(ended) - started) if ended is not None else None,
             "commit": "amber",
             "integrity": "amber",
+            "uncommitted": False,
+            "turn": None,
             "record_url": self._record_url(session_id),
         }
         uses = record.get("uses") or []
@@ -1114,10 +1133,29 @@ class Conversations:
         }
         if checked["answer"] is None and not checked["content"] and turn.get("state") == ANSWERED:
             done["error"] = TURN_NOT_KEPT
-        if problems:
+        token = record.get("agent", {}).get("token") is not None
+        if token:
+            done["_recorded"] = construct.sessions.answer(session_id, seq) is not None
+        else:
+            done["_recorded"] = bool(turn.get("agent_task"))
+        nothing = (
+            not token
+            and not turn.get("agent_task")
+            and not turn.get("uncommitted")
+            and turn.get("state") != ANSWERED
+        )
+        if turn.get("uncommitted"):
+            # The agent answered without committing its Task; R records the answer.
+            done["uncommitted"] = True
+        if nothing and not problems:
+            # The turn ended before the agent answered: nothing to commit, final.
+            done["commit"] = done["integrity"] = "none"
+        elif problems:
             done["integrity"] = "red"
             for p in problems:
                 logger.warning(f"Conversation turn {n}: {p}")
+        elif turn.get("uncommitted"):
+            done["integrity"] = "red"
         elif checked["verified"]:
             done["integrity"] = "green"
         else:
@@ -1282,6 +1320,8 @@ class Conversations:
                 problem = await self._verify_own(session_id, session_proof)
                 if problem:
                     result["problems"].append(f"the session's record: {problem}")
+        if agent is not None and agent.did is not None and turn.get("uncommitted"):
+            return self._checked_uncommitted(session_id, turn, session_proof, result)
         if agent is not None and agent.did is not None:
             task = turn.get("agent_task")
             if not task:
@@ -1346,13 +1386,9 @@ class Conversations:
                     )
                 elif construct.sessions.turns(session_id):
                     turns = [
-                        {
-                            "system_uri": t["agent_task"]["system_uri"],
-                            "task_id": t["agent_task"]["task_id"],
-                            "proof_hash": t.get("proof_hash"),
-                        }
+                        _index_entry(construct, session_id, t)
                         for t in construct.sessions.turns(session_id)
-                        if t.get("agent_task") and t.get("proof_hash")
+                        if t.get("uncommitted") or (t.get("agent_task") and t.get("proof_hash"))
                     ]
                     why = check_session_index(session_proof, turns)
                     if why:
@@ -1391,6 +1427,53 @@ class Conversations:
             elif outcome is not None and hash_with_prefix(outcome) != hash_with_prefix(recorded):
                 result["problems"].append("the answer is not the one the session recorded")
             result["verified"] = not result["problems"]
+        return result
+
+    def _checked_uncommitted(
+        self,
+        session_id: str,
+        turn: dict[str, Any],
+        session_proof: dict[str, Any] | None,
+        result: dict[str, Any],
+    ) -> dict[str, Any]:
+        """
+        A turn whose agent did not commit its Task (§8.5): its answer as ``R`` records
+        it, checked against ``R``'s committed record once ``R`` is committed.
+        """
+        construct = self.construct
+        recorded = (construct.sessions.answer(session_id, int(turn["seq"])) or {}).get("outcome")
+        if isinstance(recorded, dict):
+            result["outcome"] = recorded
+            result["answer"] = _answer_of(recorded)
+            result["content"] = True
+        if session_proof is None or not construct.is_committed(session_id):
+            return result
+        result["committed"] = True
+        index = (session_proof.get("outcome") or {}).get("result", {}).get("response", {})
+        tasks = index.get("tasks") if isinstance(index, dict) else None
+        task_id = (turn.get("agent_task") or {}).get("task_id")
+        entry = None
+        if isinstance(tasks, list):
+            if task_id:
+                entry = next(
+                    (t for t in tasks if isinstance(t, dict) and t.get("task_id") == task_id),
+                    None,
+                )
+            else:
+                position = sum(
+                    1
+                    for t in construct.sessions.turns(session_id)
+                    if int(t["seq"]) < int(turn["seq"])
+                    and (t.get("agent_task") or t.get("uncommitted"))
+                )
+                entry = tasks[position] if position < len(tasks) else None
+        if not isinstance(entry, dict) or "outcome" not in entry:
+            result["problems"].append("the session's record does not hold this answer")
+        elif recorded is not None and hash_with_prefix(entry["outcome"]) != hash_with_prefix(
+            recorded
+        ):
+            result["problems"].append("the answer is not the one the session recorded")
+        result["verified"] = not result["problems"]
         return result
 
     # -- long poll ---------------------------------------------------------
@@ -1785,63 +1868,6 @@ class Conversations:
             conversation_id,
             lambda c: {**c, "status": "idle", "close_requested": False, "live": None},
         )
-
-    # -- records -----------------------------------------------------------
-
-    async def _records(self, conversation_id: str, n: int) -> list[dict[str, Any]] | None:
-        """What the page verifies of turn ``n`` (HOSTED.md): each record as recorded."""
-        conversation = self._conversation(conversation_id) or {}
-        entry = next((t for t in conversation.get("turns") or [] if int(t["n"]) == n), None)
-        if entry is None:
-            return None
-        construct = self.construct
-        session_id = entry["session"]
-        record = construct.task_record(session_id) or {}
-        turn = construct.sessions.turn_record(session_id, int(entry["seq"])) or {}
-        if turn.get("state") == RUNNING:
-            return []
-        records: list[dict[str, Any]] = []
-        task = turn.get("agent_task")
-        if task:
-            checked = await self._checked_turn(conversation, entry, record, turn)
-            if checked["outcome"] is not None:
-                found: dict[str, Any] = {
-                    "role": "turn",
-                    "system_id": _system_id(task["system_uri"]),
-                    "task_id": task["task_id"],
-                    "outcome": checked["outcome"],
-                }
-                if checked["invocation"] is not None:
-                    found["invocation"] = checked["invocation"]
-                records.append(found)
-        for use_id in turn.get("uses") or []:
-            if not construct.is_committed(use_id):
-                continue
-            proof = await construct.proofs.get_record(use_id)
-            if proof is None:
-                continue
-            records.append(
-                {
-                    "role": "use",
-                    "system_id": construct.system_id,
-                    "task_id": use_id,
-                    "invocation": proof.get("invocation"),
-                    "outcome": proof.get("outcome"),
-                }
-            )
-        if construct.is_committed(session_id):
-            proof = await construct.proofs.get_record(session_id)
-            if proof is not None:
-                records.append(
-                    {
-                        "role": "session",
-                        "system_id": construct.system_id,
-                        "task_id": session_id,
-                        "invocation": proof.get("invocation"),
-                        "outcome": proof.get("outcome"),
-                    }
-                )
-        return records
 
 
 class _TooLongError(Exception):

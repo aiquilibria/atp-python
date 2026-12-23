@@ -39,7 +39,6 @@ FILES = [
     "hosted.js",
     "app.js",
     "transport-http.js",
-    "verify.js",
     "markdown.js",
     "icons.js",
     "theme.js",

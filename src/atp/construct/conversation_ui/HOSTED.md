@@ -13,9 +13,10 @@ Version 1 of the contract (`"contract": 1` in the state).
 - **The page shows the conversation and one line of trust.** The record (the Task tree,
   hashes, signatures) is on the platform's web console, which the page links to ("View the
   record on the platform ↗", "Settings ↗", "Platform ↗"). Content flows only between the
-  principal's browser and the Construct; the platform's servers handle none of it. The only
-  request the page makes elsewhere is the public read of commits from the Exchange (below,
-  "What the page verifies").
+  principal's browser and the Construct; the platform's servers handle none of it. The page
+  makes no request outside the Construct's own origin: the Construct verifies every record
+  against the commits it reads from the Exchange, and the page shows its result (below, "Who
+  verifies").
 - **One source of truth.** These files live here, in `aiquilibria-desktop/app/ui/app`. The SDK
   copies them unchanged (with a record of the commit and the SHA-256 of each file, and a check
   that they are unchanged); a change is made here and synced there.
@@ -29,7 +30,6 @@ Version 1 of the contract (`"contract": 1` in the state).
 | `hosted.js` | no | yes | Starts `app.js` with `transport-http.js` |
 | `app.js` | yes | yes | The interface: a pure render of the model, and the actions over the transport |
 | `transport-http.js` | no | yes | The transport of this contract |
-| `verify.js` | no | yes | The browser's own check: canonical JSON (RFC 8785), the canonical timestamp, `sha256:` hashes, `proof_hash` (spec §5.3, §5.5) |
 | `markdown.js` | yes | yes | The answer's Markdown renderer (elements and text nodes only) |
 | `icons.js`, `theme.js`, `app.css` | yes | yes | The console's icons, light or dark before anything is drawn, the style sheet |
 | `fonts/*.woff2`, `fonts/OFL.txt` | yes | yes | The console's font (Inter) and its license |
@@ -50,12 +50,12 @@ slash (the `aud` of the grant).
 | Address | What |
 |---|---|
 | `<aud>/conversation/` | `hosted.html` (with a trailing slash; `<aud>/conversation` answers 308 to it) |
-| `<aud>/conversation/<file>` | The files above that the page loads: `app.js`, `app.css`, `hosted.js`, `transport-http.js`, `verify.js`, `markdown.js`, `icons.js`, `theme.js`, `fonts/…`. Nothing else is served there |
+| `<aud>/conversation/<file>` | The files above that the page loads: `app.js`, `app.css`, `hosted.js`, `transport-http.js`, `markdown.js`, `icons.js`, `theme.js`, `fonts/…`. Nothing else is served there |
 | `<aud>/conversation/api/…` | The API below. The page resolves it as `api/` beside itself |
 
 Every page response carries `Content-Security-Policy: default-src 'none'; script-src 'self';
-style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self' <Exchange API
-origin>; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`, `Referrer-Policy:
+style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none';
+form-action 'none'; frame-ancestors 'none'`, `Referrer-Policy:
 no-referrer`, and `X-Content-Type-Options: nosniff`. No file needs `'unsafe-inline'` or
 `'unsafe-eval'` (`hosted.test.mjs` holds every file to it: no inline script or style, no
 style attribute, no inline handler, no markup made of text, no `eval`). Every API answer
@@ -133,8 +133,7 @@ is an opaque string of at most 128 characters `[A-Za-z0-9_-]`); the page never s
   "console": {"platform": "https://platform.example/",
               "settings": "<the Construct's page on the console>",
               "limits": "<the organization's usage and quotas>",
-              "construct": "<the Construct's Tasks on the console>"},
-  "exchange": {"api": "https://api.example/api/v1"}
+              "construct": "<the Construct's Tasks on the console>"}
 }
 ```
 
@@ -148,8 +147,6 @@ is an opaque string of at most 128 characters `[A-Za-z0-9_-]`); the page never s
   address, here and in a view, must be of its origin: the page opens no other (it opens the
   Construct's page, `construct`, in its place). `user` and `organization` are shown in the
   page's footer when given.
-- `exchange.api` is the Exchange's API base (with its prefix, as the commit endpoint below is
-  addressed); its origin is in the page's `connect-src`.
 
 ### `GET conversations/{id}?known=<version>`
 
@@ -217,33 +214,6 @@ and `end`.
 Task `R` is committed (held, as the Construct holds it, until every turn's `proof_hash` is
 known). `202 {}`.
 
-### `GET conversations/{id}/turns/{n}/records`
-
-What the page verifies of turn `n` (below): the records of the Tasks the turn shows, each as
-recorded, exactly as the Construct holds or received it.
-
-```json
-{"records": [
-  {"role": "turn", "system_id": "<the agent's system id>", "task_id": "<A_n>",
-   "outcome": {<A_n's outcome as the agent returned it, §7.3>}, "invocation": {<optional>}},
-  {"role": "use", "system_id": "<the Construct's system id>", "task_id": "<U_k>",
-   "invocation": {…}, "outcome": {…}},
-  {"role": "session", "system_id": "<the Construct's system id>", "task_id": "<R>",
-   "invocation": {…}, "outcome": {…}}
-]}
-```
-
-- `turn` is required once the turn is complete: the agent's Task of the turn, with the
-  `outcome` the Construct received and verified (§8.2). `invocation` is included when the
-  Construct has the agent's recorded invocation.
-- `use`: each use of the turn the page shows as a carried tool (RECOMMENDED), with the
-  invocation and outcome the Construct recorded.
-- `session`: the session's Task `R`, only once `R` is committed; its outcome is the index of
-  its turns (`outcome.result.response.tasks`, `[{system_uri, task_id, proof_hash}]`, §8.5).
-- The objects are the recorded objects: every member as recorded, nothing added, removed, or
-  normalized (§5.1). The text must be I-JSON (no duplicate member, no lone surrogate, no
-  integer beyond 2^53 − 1); the page refuses a text that is not.
-
 ## The view
 
 As close as possible to the desktop's view (`../../README.md`, "The bridge"; design §10), so
@@ -262,18 +232,21 @@ that one render serves both.
                "kind": "carried" | "reported"}],
     "answer": "…Markdown…" | null, "error": "…" | null, "error_code": "limit_commits",
     "preview": "…" | null, "started_ms": 1797000000000, "seconds": 12 | null,
-    "commit": "amber" | "green", "integrity": "amber" | "green" | "red",
+    "commit": "amber" | "green" | "none", "integrity": "amber" | "green" | "red" | "none",
+    "uncommitted": false, "turn": 1 | null,
     "record_url": "<this turn's session on the console>"}]}
 ```
 
 | Member | Supplied, omitted, or adapted |
 |---|---|
 | `id`, `construct_id`, `version`, `title`, `status`, `items`, `notice`, `notice_code` | Supplied, as on the desktop (`notice_code` only for the limits of the organization) |
-| `flagged` | Supplied: true when the Construct found a record that does not match its commit (the page also flags the conversation when its own check finds one) |
+| `flagged` | Supplied: true when the Construct found a record that does not match its commit |
 | `record_only` | Supplied: true when the conversation's content is no longer kept; only the record remains |
 | `record_url` (view and turn) | Added: the console's page of the record, of the console's origin. The page opens it for "View the record on the platform ↗" |
 | A divider | Supplied: where one session was committed and the next began |
-| A turn's `request`, `working`, `tools`, `answer`, `error`, `preview`, `started_ms`, `seconds`, `commit`, `integrity` | Supplied, with the desktop's meaning. `answer` is the recorded answer: when the agent Task's `outcome.result.response` is a string, `answer` is that string (the page compares them). `preview` is the answer as it is written, display only and in no record; a view read with `GET` may carry it when the Construct keeps it, else `null`. `commit` is green once the turn's agent Task is committed; `integrity` green once the Construct verified it (§8.2, §7.8, §9.5), red when a record does not match |
+| A turn's `request`, `working`, `tools`, `answer`, `error`, `preview`, `started_ms`, `seconds`, `commit`, `integrity` | Supplied, with the desktop's meaning. `answer` is the recorded answer: when the agent Task's `outcome.result.response` is a string, `answer` is that string (the page compares them). `preview` is the answer as it is written, display only and in no record; a view read with `GET` may carry it when the Construct keeps it, else `null`. `commit` is green once the turn's agent Task is committed (for an agent with token access, or a turn the agent did not commit, once the session's Task that records the answer is); `integrity` green once the Construct verified it (§8.2, §7.8, §9.5), red when a record does not match or the agent did not commit its Task. Both are `none`, a final state, when the turn ended before the agent answered (stopped, unreachable, interrupted): nothing to commit |
+| A turn's `uncommitted` | Added (also on the desktop): true when the agent answered and did not commit its Task, and the Construct recorded the answer in its own Task (spec §8.5, "An agent Task that is not committed"). The integrity icon is red: the record is intact, but the agent broke the protocol's rule. The conversation is not flagged for it |
+| A turn's `turn` | Added (also on the desktop): the turn's number in its session's record, as the platform's Task tree numbers the agent's Tasks (for an agent with token access, its answers); `null` for a turn with none (one with nothing to commit, or still working). Shown in the icons' explanation |
 | A turn's `error_code` | Only the limits of the organization |
 | A tool's `kind` | `carried` for a use the Construct carried (its `state` `committed` once committed: the tool's commit icon); `reported` for a tool the agent reports in its own messages, if its protocol carries them (`state` `done`) |
 | `questions`, `asks`, `folder`, `add_dirs`, `model`, `effort`, `commands`, `runs`, `queued`, `background`, `live` | Omitted (the desktop's: Claude Code's permission prompts and questions, folders, slash commands, the model's choice, messages during a turn, tasks in the background) |
@@ -297,11 +270,11 @@ The desktop's conversation, as the console styles it (light or dark as the syste
   answer), then "▸ N tools · 0:12" with the commit and integrity icons, expandable to each
   tool's request and result. Dividers between sessions. "Stop" in place of "Send" while the
   agent works.
-- The icons' explanation adds, on this page: "The Construct checks signatures and the record
-  against the platform; this browser checks the record's hashes itself against the platform."
-  and what this browser found for the turn ("This browser recomputed the hashes of this turn's
-  record and found them equal to what the platform committed.", "… is checking …", "… does not
-  match …: <why>.", "… could not check … yet: <why>.").
+- The icons' explanation adds, on this page: "Your Construct checked this turn's record and
+  signatures against the platform's commits." For a turn the agent did not commit: "The agent
+  did not commit this turn; the Construct recorded its answer."; for a turn with nothing to
+  commit: "Nothing to commit: the turn ended before the agent answered. Tools it used are
+  committed." (both also on the desktop).
 
 ### What the page leaves out
 
@@ -316,48 +289,13 @@ tasks in the background; connecting Claude Code, creating, setting up, or removi
 Construct; keychain and credential prompts ("Replace key", "Use my subscription"); "Copy raw
 record"; signing in (the page session comes from the platform's grant). Adapted: "Model
 conversation" (`agent` or `observed`, never `reported`), "Sign out" (ends the page session),
-the links (the Construct's console addresses), the flagged banner (also when this browser
-finds a mismatch).
+the links (the Construct's console addresses).
 
-## What the page verifies
+## Who verifies
 
-The Construct is the verifier of record: it verifies each turn when it ends (the agent's
-outcome against its commit, §8.2; a streamed answer, §7.8; signatures; the omission check,
-§9.5) and again when it reads history from the archive. The page also checks, itself, the
-hashes of what it shows, so that the principal relies on the Exchange for the commits and on
-their own browser for the hashes, and on the Construct for the signatures (the page verifies
-no ML-DSA signature).
-
-For each complete turn whose commit icon is green, once (again every few seconds while a
-commit cannot be read yet), the page (`verify.js`, `transport-http.js`):
-
-1. reads `GET conversations/{id}/turns/{n}/records` from the Construct, parsed by its own
-   parser (it refuses duplicate members, lone surrogates, and integers beyond 2^53 − 1);
-2. for each record, reads the commit itself from the Exchange, without credentials:
-   `GET <exchange.api>/public/systems/{system_id}/tasks/{task_id}/commit` (the Exchange's
-   public read of a commit: `{commit_id, proof_sketch, proof_hash, …}`);
-3. checks the commit against itself: it is of the record's Task (`task_id`, and `system_uri`
-   ending in `/systems/{system_id}`); `dependencies_hash` is the hash of the committed
-   dependencies; for a v0.3 sketch, `classification_hash` is the hash of the committed
-   classification; and `proof_hash`, recomputed with the formula the sketch's `spec_version`
-   selects (§5.5), equals the `proof_hash` the Exchange states;
-4. hashes the record's `invocation` and `outcome` (canonical JSON, SHA-256, WebCrypto) and
-   compares them with the commit's `invocation_hash` and `outcome_hash`;
-5. checks that the answer shown is the agent Task's `outcome.result.response` (when that is
-   a string), and, when the session's record is served and committed, that its index names
-   the turn's Task with the `proof_hash` recomputed in step 3.
-
-The result is one of `verified`, `mismatch` (the integrity icon turns red, the conversation is
-flagged: "This browser found a record of this conversation that does not match what the
-platform committed."), or `pending` (not committed yet, or the Exchange could not be reached).
-`verify.test.mjs` holds the page's hashing to the specification's vectors (canonical JSON and
-its refusals, timestamps, `classification_hash` and `proof_hash` with both formulas, the
-commits an Exchange rejects, the integrity cases of §9.2).
-
-**The Exchange's side.** The page reads `GET <exchange.api>/public/systems/{id}/tasks/{task_id}/commit`,
-that is `https://<the Exchange's API host>/api/v1/public/systems/{id}/tasks/{task_id}/commit` (the data
-plane's `commitHandler.GetPublicCommit`), without credentials from the Construct's origin. It is a
-platform route, not an endpoint of the specification (the ATP read of a commit, §12.1, stays
-authenticated): it reads one commit by the ids the reader already holds, lists nothing, carries no
-organization, and answers CORS for a simple `GET` (`Access-Control-Allow-Origin: *`, never with
-credentials; any other method is refused).
+The Construct is the verifier of record, as the runner is on the desktop: it verifies each
+turn when it ends (the agent's outcome against its commit, §8.2; a streamed answer, §7.8;
+signatures; the omission check, §9.5) and again each time it reads a turn back, against what
+it reads from the Exchange. The principal relies on their own Construct. The page takes no
+part in ATP: it reads nothing from the Exchange, hashes nothing, and shows the Construct's
+result (the icons, `flagged`).

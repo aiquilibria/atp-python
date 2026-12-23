@@ -11,9 +11,7 @@ import asyncio
 import json
 import logging
 import os
-import shutil
 import stat
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -34,7 +32,7 @@ from atp.construct.local import FileObjectStore, LocalScheduler, SQLiteKeyValueS
 from atp.construct.runtime import Construct, Settings
 from atp.core.client import ATPClient
 from atp.core.config import ATPConfig
-from atp.core.hashing import canonical_json, compute_proof_hash, hash_with_prefix
+from atp.core.hashing import canonical_json, compute_proof_hash
 from atp.core.identity import parse_key_list
 from atp.core.keys import SigningKey, b64url_encode
 from atp.core.models import ProofSketch
@@ -120,30 +118,12 @@ def mount_app(router, host: str, app) -> None:
 
 @pytest.fixture
 def platform(router, exchange):
-    """The Exchange also publishes its key and the public read of a commit."""
+    """The Exchange also publishes its key."""
 
     async def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         if path == "/api/v1/exchange/keys":
             return httpx.Response(200, json={"keys": [EXCHANGE_KEY.to_jwk()]})
-        prefix = "/api/v1/public/systems/"
-        if path.startswith(prefix):
-            system_id, _, task_id, _ = path[len(prefix) :].split("/")
-            commit = exchange.commits.get((system_id, task_id))
-            if commit is None:
-                return httpx.Response(404, json={"error": "no commit"})
-            sketch = commit["proof_sketch"]
-            return httpx.Response(
-                200,
-                json={
-                    "commit_id": commit["id"],
-                    "system_id": system_id,
-                    "task_id": task_id,
-                    "proof_sketch": sketch,
-                    "proof_hash": compute_proof_hash(ProofSketch.model_validate(sketch)),
-                },
-                headers={"access-control-allow-origin": "*"},
-            )
         return await exchange(request)
 
     router.mount("exchange.test", handler)
@@ -399,7 +379,6 @@ async def test_a_page_session_from_a_grant_and_the_grants_refused(world, clock):
         ("POST", "turns"),
         ("POST", "conversations/abc/stop"),
         ("POST", "conversations/abc/close"),
-        ("GET", "conversations/abc/turns/1/records"),
         ("DELETE", "session"),
     ):
         status, body = await page.json(method, path, {} if method == "POST" else None)
@@ -436,7 +415,7 @@ async def test_a_page_session_from_a_grant_and_the_grants_refused(world, clock):
         "model_conversation": "agent",
         "tools": "carried",
     }
-    assert state["exchange"] == {"api": f"{EXCHANGE}/api/v1"}
+    assert "exchange" not in state  # the page connects to the Construct only
     system = world.construct.system_id
     assert state["console"] == {
         "platform": f"{CONSOLE}/",
@@ -502,7 +481,7 @@ async def test_the_custom_header_and_the_origin_are_required(world, clock):
 
 CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; "
-    "img-src 'self' data:; connect-src 'self' https://exchange.test; base-uri 'none'; "
+    "img-src 'self' data:; connect-src 'self'; base-uri 'none'; "
     "form-action 'none'; frame-ancestors 'none'"
 )
 
@@ -518,7 +497,6 @@ async def test_the_page_and_its_files_with_their_headers(world):
         "/hosted.js": ("text/javascript; charset=utf-8", "hosted.js"),
         "/app.js": ("text/javascript; charset=utf-8", "app.js"),
         "/transport-http.js": ("text/javascript; charset=utf-8", "transport-http.js"),
-        "/verify.js": ("text/javascript; charset=utf-8", "verify.js"),
         "/markdown.js": ("text/javascript; charset=utf-8", "markdown.js"),
         "/icons.js": ("text/javascript; charset=utf-8", "icons.js"),
         "/theme.js": ("text/javascript; charset=utf-8", "theme.js"),
@@ -725,38 +703,25 @@ async def test_leaving_the_stream_does_not_stop_the_turn(world, clock, standin):
     assert turn["integrity"] == "green"
 
 
-async def test_close_commits_the_session_and_records_serve_what_the_page_checks(
-    world, clock, platform, standin
-):
+async def test_close_commits_the_session_and_numbers_its_turns(world, clock, platform, standin):
     page = await opened(world, clock)
     _, events = await page.turn("note this")
     conversation_id = last_view(events)["id"]
     record = world.kv.get(conv.CONVERSATION_KEY + conversation_id).value
     session_id = record["sessions"][0]
-    status, served = await page.json("GET", f"conversations/{conversation_id}/turns/1/records")
-    assert status == 200
-    assert [r["role"] for r in served["records"]] == ["turn", "use"]
+    # No records are served to the page: the Construct verifies them.
+    response = await page.call("GET", f"conversations/{conversation_id}/turns/1/records")
+    assert response.status == 404
     assert await page.json("POST", f"conversations/{conversation_id}/close", {}) == (202, {})
     assert world.construct.is_committed(session_id)
     status, view = await page.json("GET", f"conversations/{conversation_id}", query="known=-1")
-    assert view["status"] == "idle" and turns_of(view)[0]["integrity"] == "green"
-    status, served = await page.json("GET", f"conversations/{conversation_id}/turns/1/records")
-    turn, use, session = served["records"]
-    assert [turn["role"], use["role"], session["role"]] == ["turn", "use", "session"]
-    # Each record hashes to its commit at the Exchange, as the page recomputes it.
-    agent_sketch = platform.sketch(standin.client.system_id, turn["task_id"])
-    assert turn["system_id"] == standin.client.system_id
-    assert hash_with_prefix(turn["outcome"]) == agent_sketch["cryptography"]["outcome_hash"]
-    for own in (use, session):
-        assert own["system_id"] == world.construct.system_id
-        sketch = platform.sketch(own["system_id"], own["task_id"])
-        assert hash_with_prefix(own["invocation"]) == sketch["cryptography"]["invocation_hash"]
-        assert hash_with_prefix(own["outcome"]) == sketch["cryptography"]["outcome_hash"]
-    proof_hash = compute_proof_hash(ProofSketch.model_validate(agent_sketch))
-    assert session["outcome"]["result"]["response"]["tasks"] == [
-        {"system_uri": standin.system_uri, "task_id": turn["task_id"], "proof_hash": proof_hash}
-    ]
-    assert (await page.json("GET", f"conversations/{conversation_id}/turns/9/records"))[0] == 404
+    (turn,) = turns_of(view)
+    assert view["status"] == "idle" and turn["integrity"] == "green" and turn["turn"] == 1
+    assert not turn["uncommitted"]
+    proof = await world.construct.proofs.get_record(session_id)
+    (entry,) = proof["outcome"]["result"]["response"]["tasks"]
+    agent_sketch = platform.sketch(standin.client.system_id, entry["task_id"])
+    assert entry["proof_hash"] == compute_proof_hash(ProofSketch.model_validate(agent_sketch))
     # The next turn opens a session continuing the one closed: a divider between.
     _, events = await page.turn("after the close", conversation_id)
     view = last_view(events)
@@ -825,6 +790,8 @@ async def test_a_restart_mid_turn_and_the_conversation_continues(
     (turn,) = turns_of(view)
     assert view["status"] == "idle" and not turn["working"]
     assert turn["error"] == "The turn was interrupted before the agent answered."
+    # Nothing to commit: a final state, and no number in the session's record.
+    assert turn["commit"] == turn["integrity"] == "none" and turn["turn"] is None
     standin.gate = None
     _, events = await page.turn("after the restart", conversation_id)
     view = last_view(events)
@@ -892,8 +859,32 @@ async def test_a_transcript_gone_is_read_from_the_agent_by_a_challenge(world, cl
     status, view = await page.json("GET", f"conversations/{conversation_id}", query="known=-1")
     (turn,) = turns_of(view)
     assert turn["answer"] == "Echo: from the agent" and turn["integrity"] == "green"
-    status, served = await page.json("GET", f"conversations/{conversation_id}/turns/1/records")
-    assert "invocation" in served["records"][0]  # the agent's own Proof, by a Challenge
+
+
+async def test_a_turn_the_agent_did_not_commit_shows_the_answer_r_records(
+    world, clock, platform, standin
+):
+    """§8.5: the agent answers without committing; after the bound the turn shows the
+    answer R records, red (the agent broke the rule), not flagged, numbered as R lists
+    it; R is committed."""
+    page = await opened(world, clock)
+    _, events = await page.turn("one")
+    conversation_id = last_view(events)["id"]
+    _, events = await page.turn("two [nocommit]", conversation_id)
+    (first, second) = turns_of(last_view(events))
+    assert second["integrity"] == "amber" and not second["uncommitted"]
+    assert await page.json("POST", f"conversations/{conversation_id}/close", {}) == (202, {})
+    clock.advance(world.construct.settings.agent_commit_seconds + 1)
+    await world.scheduler.run_due()
+    session_id = world.kv.get(conv.CONVERSATION_KEY + conversation_id).value["sessions"][0]
+    assert world.construct.is_committed(session_id)
+    status, view = await page.json("GET", f"conversations/{conversation_id}", query="known=-1")
+    (first, second) = turns_of(view)
+    assert first["integrity"] == "green" and first["turn"] == 1
+    assert second["uncommitted"] and second["integrity"] == "red"
+    assert second["commit"] == "green" and second["turn"] == 2
+    assert second["answer"] == "Echo: two [nocommit]"
+    assert not view["flagged"]
 
 
 async def test_a_conversation_with_an_agent_with_token_access(
@@ -922,8 +913,7 @@ async def test_a_conversation_with_an_agent_with_token_access(
     index = world.kv.get(f"{conv.TRANSCRIPT_KEY}{view['id']}:1").value
     stored = (Path(world.objects.root) / index["key"]).read_text()
     assert token not in stored and token not in json.dumps(view)
-    status, served = await page.json("GET", f"conversations/{view['id']}/turns/1/records")
-    assert [r["role"] for r in served["records"]] == ["use", "session"]
+    assert turn["turn"] == 1
 
 
 def test_a_lenient_token_only_where_the_organization_enabled_it():
@@ -963,8 +953,7 @@ def test_the_configuration_from_the_environment():
         and config.cookie_path == f"/{CID}/"
     )
     assert config.exchange_url == "https://exchange.example"
-    assert config.exchange_api == "https://exchange.example/api/v1"
-    assert "connect-src 'self' https://exchange.example;" in config.csp
+    assert "connect-src 'self';" in config.csp
     assert config.owner_type == "user" and config.owner_user_id == OWNER
     (agent,) = config.agents
     assert agent.name == "Helpdesk" and agent.target.transport == "a2a"
@@ -997,55 +986,6 @@ async def test_no_grant_and_no_cookie_in_the_logs(world, clock, caplog):
     assert head not in text and tail[:200] not in text
     assert page.cookie and page.cookie not in text
     assert "a private request" not in text
-
-
-# ---------------------------------------------------------------------------
-# The page's own check, run on what this server serves (Node)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
-async def test_the_pages_own_check_passes_on_the_records_served(
-    world, clock, tmp_path, platform, router
-):
-    page = await opened(world, clock)
-    _, events = await page.turn("check me")
-    conversation_id = last_view(events)["id"]
-    assert await page.json("POST", f"conversations/{conversation_id}/close", {}) == (202, {})
-    status, view = await page.json("GET", f"conversations/{conversation_id}", query="known=-1")
-    response = await page.call("GET", f"conversations/{conversation_id}/turns/1/records")
-    records = json.loads(response.body)["records"]
-    assert [r["role"] for r in records] == ["turn", "use", "session"]
-    commits = {}
-    async with httpx.AsyncClient() as client:
-        for r in records:
-            url = f"{EXCHANGE}/api/v1/public/systems/{r['system_id']}/tasks/{r['task_id']}/commit"
-            commits[f"{r['system_id']}/{r['task_id']}"] = (await client.get(url)).text
-    case = tmp_path / "case.json"
-    item = turns_of(view)[0]
-    case.write_text(
-        json.dumps({"item": item, "records": response.body.decode(), "commits": commits})
-    )
-    script = Path(__file__).parent / "_verify_turn.mjs"
-    out = subprocess.run(
-        ["node", str(script), str(UI / "verify.js"), str(case)],
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    assert out.returncode == 0, out.stderr
-    assert json.loads(out.stdout) == {"status": "verified", "detail": ""}
-    # A forged record fails the page's check.
-    forged = json.loads(response.body)
-    forged["records"][0]["outcome"]["result"]["response"]["text"] = "Echo: forged"
-    case.write_text(json.dumps({"item": item, "records": json.dumps(forged), "commits": commits}))
-    out = subprocess.run(
-        ["node", str(script), str(UI / "verify.js"), str(case)],
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    assert json.loads(out.stdout)["status"] == "mismatch"
 
 
 # ---------------------------------------------------------------------------

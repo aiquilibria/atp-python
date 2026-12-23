@@ -63,9 +63,11 @@
 //                         own has none; it is committed with the turn)
 //   tool-io               its request and result
 //   icons                 the two icons of a turn (a button)
-//   icon-commit           the commit icon (data-color green|amber|red)
-//   icon-integrity        the integrity icon (data-color green|amber|red)
-//   icons-popover         their explanation; view-record inside it
+//   icon-commit           the commit icon (data-color green|amber|red|none: none when the turn has nothing
+//                         to commit)
+//   icon-integrity        the integrity icon (data-color green|amber|red|none)
+//   icons-popover         their explanation; view-record inside it; turn-number, the turn's number in its
+//                         session's record (as the platform's record numbers it), when it has one
 //   view-record           "View the record on the platform ↗"
 //   flagged               the banner of a flagged conversation
 //   record-only           a conversation of which only the record remains
@@ -190,8 +192,16 @@ export function dividerTime(at, now) {
   return MONTHS[d.getMonth()] + ' ' + d.getDate() + (d.getFullYear() === now.getFullYear() ? '' : ', ' + d.getFullYear()) + ', ' + clock(d);
 }
 
-// explain says what the two icons of a turn mean, in plain words.
-export function explain(commit, integrity) {
+// What a turn's icons say when the agent did not commit its Task (the
+// Construct recorded its answer) and when the turn has nothing to commit.
+export const UNCOMMITTED = 'The agent did not commit this turn; the Construct recorded its answer.';
+export const NOTHING_TO_COMMIT = 'Nothing to commit: the turn ended before the agent answered. Tools it used are committed.';
+
+// explain says what the two icons of a turn mean, in plain words. item,
+// when given, is the turn (uncommitted: the agent did not commit it).
+export function explain(commit, integrity, item) {
+  if (commit === 'none') return NOTHING_TO_COMMIT;
+  if (item && item.uncommitted) return UNCOMMITTED;
   if (integrity === 'red') return 'A record does not match what was committed. The conversation is flagged, and the record on the platform shows where.';
   if (commit === 'green' && integrity === 'green') return 'Committed and verified.';
   if (commit === 'green') return 'Committed. Not yet verified against the platform\'s record.';
@@ -218,15 +228,9 @@ export const MODEL_CONVERSATION = {
   },
 };
 
-// What a hosted Construct's page says of the checks.
-export const HOSTED_CHECKS = 'The Construct checks signatures and the record against the platform; this browser checks the record\'s hashes itself against the platform.';
-export const BROWSER_CHECK = {
-  checking: 'This browser is checking this turn\'s record against the platform.',
-  verified: 'This browser recomputed the hashes of this turn\'s record and found them equal to what the platform committed.',
-  mismatch: 'This browser found that this turn\'s record does not match what the platform committed',
-  pending: 'This browser could not check this turn\'s record against the platform yet',
-};
-export const FLAGGED_BROWSER = 'This browser found a record of this conversation that does not match what the platform committed.';
+// What a hosted Construct's page says of the checks: the Construct's, as
+// the desktop window shows the runner's.
+export const HOSTED_CHECKS = 'Your Construct checked this turn\'s record and signatures against the platform\'s commits.';
 export const NO_SESSION = 'Open this conversation from the platform';
 export const NO_SESSION_WHY = {
   '': 'This page shows a conversation only when it is opened from the platform, with "Open conversation".',
@@ -516,10 +520,8 @@ export function initialModel() {
     // data (base64)}; thumbs: the images of the conversation's messages by
     // id, as data URLs once fetched (false while being fetched).
     attachments: [], thumbs: {},
-    // hosted: the page of a hosted Construct (its transport is); checks:
-    // what this browser found of each complete turn's record there, by
-    // conversation and turn ({status, detail}).
-    hosted: false, checks: {},
+    // hosted: the page of a hosted Construct (its transport is).
+    hosted: false,
   };
 }
 
@@ -855,31 +857,19 @@ function clockOf(at) {
   return Number.isNaN(d.getTime()) ? '' : clock(d) + ':' + two(d.getSeconds());
 }
 
-// browserCheck is what a hosted Construct's page says of its own check of
-// a turn: in words, with no hash or id.
-function browserCheck(check) {
-  if (!check) return null;
-  const words = BROWSER_CHECK[check.status] || BROWSER_CHECK.pending;
-  const why = check.detail && (check.status === 'mismatch' || check.status === 'pending') ? ': ' + check.detail + '.' : (check.status === 'mismatch' || check.status === 'pending' ? '.' : '');
-  return h('p', { 'data-test': 'browser-check', 'data-status': check.status }, words + why);
-}
-
 function turn(m, c, item, a) {
   const key = m.conversationId + ':' + item.n;
   const tools = item.tools || [];
-  // On a hosted Construct's page, a record this browser found not to match
-  // its commit makes the integrity icon red, whatever the Construct said.
-  const check = m.hosted ? m.checks[key] : null;
-  const integrity = check && check.status === 'mismatch' ? 'red' : item.integrity;
+  const integrity = item.integrity;
   const icons = h('button', {
-    class: 'icons', 'data-test': 'icons', 'data-keep': '1', title: explain(item.commit, integrity),
+    class: 'icons', 'data-test': 'icons', 'data-keep': '1', title: explain(item.commit, integrity, item),
     on: { click: () => a.togglePopover({ kind: 'icons', n: item.n }) },
   }, [icon('commit', item.commit, 'icon-commit'), icon('integrity', integrity, 'icon-integrity')]);
   const popover = m.popover && m.popover.kind === 'icons' && m.popover.n === item.n
     ? h('div', { class: 'pop', 'data-test': 'icons-popover', 'data-keep': '1' }, [
-      h('p', null, explain(item.commit, integrity)),
-      m.hosted ? h('p', { class: 'why' }, HOSTED_CHECKS) : null,
-      m.hosted ? browserCheck(check) : null,
+      h('p', null, explain(item.commit, integrity, item)),
+      item.turn ? h('p', { class: 'why', 'data-test': 'turn-number' }, 'Turn ' + item.turn + ' in this session\'s record on the platform.') : null,
+      m.hosted && item.commit !== 'none' ? h('p', { class: 'why' }, HOSTED_CHECKS) : null,
       viewRecord(a, { page: 'record', construct_id: c.id, conversation_id: m.conversationId, turn: item.n }),
     ]) : null;
   const agent = [];
@@ -971,9 +961,8 @@ function conversation(m, c, a) {
   const v = m.view && m.view.id === m.conversationId ? m.view : null;
   const record = { page: 'record', construct_id: c.id, conversation_id: m.conversationId };
   const out = [];
-  const found = m.hosted && v && Object.keys(m.checks).some((k) => k.startsWith(m.conversationId + ':') && m.checks[k].status === 'mismatch');
-  if (v && (v.flagged || found)) {
-    out.push(h('div', { class: 'banner', 'data-test': 'flagged' }, [glyph('warning', 's'), v.flagged ? FLAGGED : FLAGGED_BROWSER, viewRecord(a, record)]));
+  if (v && v.flagged) {
+    out.push(h('div', { class: 'banner', 'data-test': 'flagged' }, [glyph('warning', 's'), FLAGGED, viewRecord(a, record)]));
   }
   if (v && v.record_only) {
     out.push(h('div', { class: 'state', 'data-test': 'record-only' }, [h('p', null, RECORD_ONLY), viewRecord(a, record)]));
@@ -1719,9 +1708,6 @@ export function start(root, bridge, options) {
           m.view = v;
           known = v.version;
           thumbs(v);
-          // A hosted Construct's page checks each complete turn's record
-          // itself (transport-http.js, verify.js).
-          if (bridge.VerifyTurns) bridge.VerifyTurns(v, (key, result) => { m.checks[key] = result; paint(); });
           const turns = (v.items || []).filter((i) => i.kind === 'turn').length;
           if (m.pending && m.pending.conversation === id && turns > m.pending.turns && !m.sending) m.pending = null;
           const is = v.status + ':' + turns + ':' + v.title;

@@ -264,7 +264,7 @@ page until the Exchange passes them.
 | `RegistrarArn` | `""` | IAM principal (for example a role in the Exchange account) allowed `lambda:InvokeFunction`, for the registration and key change below. Empty: invoke from inside the account (for example through `OrganizationAccountAccessRole`). |
 | `OrganizationId` | `""` | The organization's id: the `org` a conversation grant must name ([Conversations](#conversations)). Empty: the Construct serves no conversation page |
 | `ConsoleUrl` | `""` | The web console's base URL, for the conversation page's links |
-| `ExchangePublicUrl` | `""` | The Exchange's base URL as browsers reach it and as grants name it (`iss`, the Exchange's `EXCHANGE_BASE_URL`); empty: `ExchangeUrl` |
+| `ExchangePublicUrl` | `""` | The Exchange's base URL as grants name it (`iss`, the Exchange's `EXCHANGE_BASE_URL`); empty: `ExchangeUrl` |
 | `ConversationAgents` | `""` | JSON (at most 2 KB): the agent conversations are held with, or a list of agents, as in [Conversations](#conversations) |
 
 | Output | Value |
@@ -947,19 +947,19 @@ vendored (below); its contract with the Construct is `conversation_ui/HOSTED.md`
 |---|---|
 | `<Url>/conversation` | `308` to `<Url>/conversation/` |
 | `<Url>/conversation/` | the page (`hosted.html`) |
-| `<Url>/conversation/<file>` | the page's files (`app.js`, `app.css`, `hosted.js`, `transport-http.js`, `verify.js`, `markdown.js`, `icons.js`, `theme.js`, `fonts/…`), nothing else |
+| `<Url>/conversation/<file>` | the page's files (`app.js`, `app.css`, `hosted.js`, `transport-http.js`, `markdown.js`, `icons.js`, `theme.js`, `fonts/…`), nothing else |
 | `POST <Url>/conversation/api/session` | `{"grant"}`: the platform's grant; `204` with the page-session cookie |
 | `DELETE …/api/session` | ends the page session |
-| `GET …/api/state` | the Construct, its agent, the member's conversations, the console's addresses, the Exchange's API |
+| `GET …/api/state` | the Construct, its agent, the member's conversations, the console's addresses |
 | `GET …/api/conversations/{id}?known=<version>` | the conversation's view; a long poll of at most 20 s while the version is `known` (`-1`: at once) |
 | `POST …/api/turns` | `{"conversation_id", "text"}`: one turn, answered as `text/event-stream` (`view` events, then `end`) |
 | `POST …/api/conversations/{id}/stop` | stops the turn under way (`202`) |
 | `POST …/api/conversations/{id}/close` | closes the conversation's session and commits `R` (`202`) |
-| `GET …/api/conversations/{id}/turns/{n}/records` | what the page verifies of turn `n`: the records of its Tasks (`turn`, `use`, `session`) as recorded |
 
 Every page response carries `Content-Security-Policy: default-src 'none'; script-src
-'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'
-<the Exchange's origin>; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self';
+base-uri 'none'; form-action 'none'; frame-ancestors 'none'` (the page connects to the
+Construct's own address and nothing else),
 `Referrer-Policy: no-referrer`, and `X-Content-Type-Options: nosniff`; every API answer
 `Cache-Control: no-store` too. The API's errors are those of the contract
 (`no_session`, `grant_*`, `not_allowed`, `csrf`, `not_found`, `busy`, `closing`,
@@ -1005,14 +1005,26 @@ view shows a divider between them.
 **Transcripts and history.** For an ATP agent `R` records no conversation content, so
 the Construct stores, per turn, what it sent and received: the request as sent (a token
 left out), the agent's answer with its response context and outcome as received, and
-the turn's uses. Each time it reads a turn back for a view or for the records, it
-verifies it against the Exchange's commits: the object's SHA-256, the agent Task's
+the turn's uses. Each time it reads a turn back for a view, it verifies it against the Exchange's commits: the object's SHA-256, the agent Task's
 `outcome_hash` and `proof_hash`, each use's Proof against its commit, `R`'s Proof and its
 index (`check_session_index`) once committed; for an agent with token access, the answer
 against the one `R` records. A transcript that is gone is read from the agent's own Proof
 by a Challenge (§12.2) and verified the same way. A record that does not match turns the
 turn's integrity red and flags the conversation. Commits, which do not change once made,
-are kept in the instance's memory; the records are read again at every read.
+are kept in the instance's memory; the records are read again at every read. The page
+shows the Construct's result: it takes no part in the verification and reads nothing
+from the Exchange.
+
+**A turn the agent did not commit, and a turn with nothing to commit.** An ATP agent
+commits its Task before it answers (spec §8.1). When the commit of an answered turn's
+Task cannot be read for 300 seconds (`Settings.agent_commit_seconds`), `R` records the
+answer as received (spec §8.5, "An agent Task that is not committed"): the view shows
+that turn with `uncommitted: true`, its answer as `R` records it, and a red integrity
+icon (the record is intact, but the agent broke the rule; the conversation is not
+flagged for it). A turn that ended before the agent answered (stopped, unreachable,
+interrupted) has nothing to commit: both icons `none`, a final state. Each turn carries
+`turn`, its number in its session's record as the console's Task tree numbers it, or
+`null` when it has none.
 
 **Turns, stop, and a principal who leaves.** A turn runs inside the `POST turns` request
 (response streaming); its views are rebuilt from storage, so a `GET` from any instance
