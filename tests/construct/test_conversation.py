@@ -967,6 +967,17 @@ def test_the_configuration_from_the_environment():
     assert agent.name == "Helpdesk" and agent.target.transport == "a2a"
     assert agent.grants == (Grant("/notes"),)
     assert ConversationConfig.from_env({"ATP_CONSTRUCT_URL": ADDRESS}) is None
+    # The Exchange's shape of a Construct's agents: no name or grants; one without a url
+    # (a local agent) is not offered, the others are.
+    env["ATP_CONSTRUCT_AGENTS"] = json.dumps(
+        [
+            {"local": {"program": "claude-code", "session": "reported"}},
+            {"token": {"label": "Support bot", "lenient": False}, "url": "https://bot.example/"},
+        ]
+    )
+    (agent,) = ConversationConfig.from_env(env).agents  # type: ignore[union-attr]
+    assert agent.name == "Support bot" and agent.grants == (Grant("/"),)
+    assert agent.target.token == TokenAccess("Support bot")
 
 
 async def test_no_grant_and_no_cookie_in_the_logs(world, clock, caplog):

@@ -1033,11 +1033,13 @@ table, and its prefix of the bucket.
 **What the platform passes.** The Exchange passes `OrganizationId`, `ConsoleUrl`,
 `ExchangePublicUrl` (when its public base differs from `ExchangeUrl`), and
 `ConversationAgents` to the Construct stack; the owner is `UserId`. `ConversationAgents`
-is `{"name", "did", "url", "transport"}` for an ATP agent, or `{"name", "url",
-"transport", "token": {"label", "lenient"}}` for an agent with token access (a token is
-issued for each turn; `lenient` is honored only when the Construct has a lenient
-address, else the token is strict), each with optional `"grants": [{"cmd", "pol"}]`
-(default `[{"cmd": "/"}]`, every server); the first agent is the one offered. On one
+is the Construct's agents as the Exchange records them (`AgentAccess`): `{"did", "url",
+"transport"}` for an ATP agent, or `{"url", "transport", "token": {"label", "lenient"}}`
+for an agent with token access (a token is issued for each turn; `lenient` is honored
+only when the Construct has a lenient address, else the token is strict), each with an
+optional `"name"` (default: the token's label, else "Agent") and `"grants": [{"cmd",
+"pol"}]` (default `[{"cmd": "/"}]`, every server). An agent without a `url` (a local
+agent) is not offered; the first agent offered is the conversation's. On one
 computer, the host passes the same as environment variables (`deploy/local/LOCAL.md`).
 
 **Vendoring.** The page's files are `src/atp/construct/conversation_ui/`, copied

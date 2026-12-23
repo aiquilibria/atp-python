@@ -196,10 +196,11 @@ class ConversationAgent:
     @classmethod
     def from_json(cls, entry: Mapping[str, Any], *, lenient_allowed: bool) -> ConversationAgent:
         """
-        ``{"name", "did", "url", "transport"}`` (an ATP agent) or ``{"name", "url",
-        "transport", "token": {"label", "lenient"}}`` (an agent with token access), with
-        an optional ``"grants": [{"cmd", "pol", "max_depth"}]`` (default: every server,
-        ``/``). A lenient token is kept only where the organization enabled the lenient
+        ``{"did", "url", "transport"}`` (an ATP agent) or ``{"url", "transport",
+        "token": {"label", "lenient"}}`` (an agent with token access), as the Exchange
+        records a Construct's agents, with an optional ``"name"`` (default: the token's
+        label, else "Agent") and ``"grants": [{"cmd", "pol", "max_depth"}]`` (default:
+        every server, ``/``). A lenient token is kept only where the organization enabled the lenient
         address (``lenient_allowed``); otherwise the token is strict.
         """
         if not isinstance(entry, Mapping):
@@ -236,7 +237,9 @@ class ConversationAgent:
                 for g in grants
             )
         name = entry.get("name")
-        return cls(str(name) if isinstance(name, str) and name else url, target, parsed)
+        if not isinstance(name, str) or not name:
+            name = access.label if access is not None else "Agent"
+        return cls(name, target, parsed)
 
 
 @dataclass(frozen=True)
@@ -336,11 +339,16 @@ class ConversationConfig:
         if raw.strip():
             try:
                 value = json.loads(raw)
-                entries = value if isinstance(value, list) else [value]
-                agents = [ConversationAgent.from_json(e, lenient_allowed=lenient) for e in entries]
-            except (ValueError, KeyError, TypeError) as e:
-                logger.error(f"ATP_CONSTRUCT_AGENTS cannot be read: {e}")
-                agents = []
+            except ValueError:
+                logger.error("ATP_CONSTRUCT_AGENTS is not JSON")
+                value = []
+            for i, entry in enumerate(value if isinstance(value, list) else [value]):
+                # The Exchange's shape (did or token, url, transport; a local agent has
+                # no url and is not offered here), with an optional name and grants.
+                try:
+                    agents.append(ConversationAgent.from_json(entry, lenient_allowed=lenient))
+                except (ValueError, KeyError, TypeError) as e:
+                    logger.warning(f"ATP_CONSTRUCT_AGENTS[{i}] is not offered: {e}")
         path = urlsplit(address).path.strip("/")
         return cls(
             address=address,
