@@ -1,0 +1,449 @@
+/* The window of AIquilibria Desktop, in the design of the platform's web
+   console (aqlbr: frontend/). The console is written with Tailwind 3.4
+   utility classes; this sheet states the same values by hand, because the
+   window carries no dependency and loads nothing from elsewhere.
+
+   Every color, size, radius, and shadow is a variable of the first two
+   rules, each with the console's file it is taken from, so that the two
+   can be kept in step: when the console changes, change the variable.
+
+     tailwind.config.ts                    the brand greens
+     app/layout.tsx                        the font (Inter), light or dark before the first paint
+     app/(authenticated)/layout.tsx        page, left column, its items, the account and its menu
+     components/ui/Modal.tsx               the sheet over the page
+     components/ui/Table.tsx               tables, small uppercase labels
+     components/commits/TrustBadge.tsx     the green, amber, and red of the commit and integrity icons
+     components/commits/StatusBadge.tsx    badges
+     components/ui/Avatar.tsx              the account's initials
+     app/login/page.tsx                    the signed-out screen
+     the pages under app/(authenticated)   buttons, fields, labels, cards, notices, links, code
+
+   Light or dark: the console follows the user's choice kept in the browser,
+   else the system. The app has no such choice to read and follows the
+   system (theme.js puts "light" or "dark" on the document's element before
+   anything is drawn, as the console's layout does; dark when it cannot
+   tell, as there). */
+
+/* Inter, as the console loads it (app/layout.tsx: next/font/google, Inter),
+   from the same files with the same ranges, bundled here (fonts/OFL.txt:
+   SIL Open Font License 1.1), and the console's fallback after it. */
+@font-face{font-family:Inter;font-style:normal;font-weight:100 900;font-display:swap;src:url(fonts/inter-cyrillic-ext.woff2) format("woff2");unicode-range:U+0460-052F,U+1C80-1C8A,U+20B4,U+2DE0-2DFF,U+A640-A69F,U+FE2E-FE2F}
+@font-face{font-family:Inter;font-style:normal;font-weight:100 900;font-display:swap;src:url(fonts/inter-cyrillic.woff2) format("woff2");unicode-range:U+0301,U+0400-045F,U+0490-0491,U+04B0-04B1,U+2116}
+@font-face{font-family:Inter;font-style:normal;font-weight:100 900;font-display:swap;src:url(fonts/inter-greek-ext.woff2) format("woff2");unicode-range:U+1F??}
+@font-face{font-family:Inter;font-style:normal;font-weight:100 900;font-display:swap;src:url(fonts/inter-greek.woff2) format("woff2");unicode-range:U+0370-0377,U+037A-037F,U+0384-038A,U+038C,U+038E-03A1,U+03A3-03FF}
+@font-face{font-family:Inter;font-style:normal;font-weight:100 900;font-display:swap;src:url(fonts/inter-vietnamese.woff2) format("woff2");unicode-range:U+0102-0103,U+0110-0111,U+0128-0129,U+0168-0169,U+01A0-01A1,U+01AF-01B0,U+0300-0301,U+0303-0304,U+0308-0309,U+0323,U+0329,U+1EA0-1EF9,U+20AB}
+@font-face{font-family:Inter;font-style:normal;font-weight:100 900;font-display:swap;src:url(fonts/inter-latin-ext.woff2) format("woff2");unicode-range:U+0100-02BA,U+02BD-02C5,U+02C7-02CC,U+02CE-02D7,U+02DD-02FF,U+0304,U+0308,U+0329,U+1D00-1DBF,U+1E00-1E9F,U+1EF2-1EFF,U+2020,U+20A0-20AB,U+20AD-20C4,U+2113,U+2C60-2C7F,U+A720-A7FF}
+@font-face{font-family:Inter;font-style:normal;font-weight:100 900;font-display:swap;src:url(fonts/inter-latin.woff2) format("woff2");unicode-range:U+00??,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
+@font-face{font-family:"Inter Fallback";src:local("Arial");ascent-override:90.49%;descent-override:22.56%;line-gap-override:0%;size-adjust:107.06%}
+
+:root{
+  /* tailwind.config.ts: theme.extend.colors.brand */
+  --brand-50:#ecfdf5;--brand-100:#d1fae5;--brand-200:#a7f3d0;--brand-300:#6ee7b7;--brand-400:#34d399;--brand-500:#10b981;
+  --brand-600:#059669;--brand-700:#047857;--brand-800:#065f46;--brand-900:#064e3b;--brand-950:#00120f;
+  /* Tailwind's own grays, reds, greens, and ambers, as far as the console uses them */
+  --gray-50:#f9fafb;--gray-100:#f3f4f6;--gray-200:#e5e7eb;--gray-300:#d1d5db;--gray-400:#9ca3af;--gray-500:#6b7280;
+  --gray-600:#4b5563;--gray-700:#374151;--gray-900:#111827;
+  --red-50:#fef2f2;--red-300:#fca5a5;--red-400:#f87171;--red-600:#dc2626;--red-700:#b91c1c;
+  --green-400:#4ade80;--green-600:#16a34a;
+  --amber-400:#fbbf24;--amber-500:#f59e0b;
+
+  /* app/layout.tsx (Inter and its fallback); Tailwind's font-sans and font-mono after them */
+  --sans:Inter,"Inter Fallback",ui-sans-serif,system-ui,sans-serif,"Apple Color Emoji","Segoe UI Emoji","Segoe UI Symbol","Noto Color Emoji";
+  --mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,"Liberation Mono","Courier New",monospace;
+  /* Tailwind's sizes, each with its line height: text-xs, text-sm, text-base, text-lg, text-xl, text-2xl */
+  --xs:12px;--xs-line:16px;--sm:14px;--sm-line:20px;--base:16px;--base-line:24px;--lg:18px;--lg-line:28px;--xl:20px;--xl-line:28px;--xxl:24px;--xxl-line:32px;
+  /* leading-relaxed, tracking-wider */
+  --relaxed:1.625;--wider:.05em;
+  /* The console's corners are square (buttons, fields, cards, menus, the sheet); rounded-lg for the
+     left column's items and the sign-in button, rounded for inline code and badges, rounded-full for the avatar */
+  --round:4px;--round-lg:8px;
+  /* shadow-sm (the sign-in button), shadow-lg (menus), shadow-xl (Modal.tsx) */
+  --shadow-sm:0 1px 2px 0 rgb(0 0 0/.05);
+  --shadow-lg:0 10px 15px -3px rgb(0 0 0/.1),0 4px 6px -4px rgb(0 0 0/.1);
+  --shadow-xl:0 20px 25px -5px rgb(0 0 0/.1),0 8px 10px -6px rgb(0 0 0/.1);
+  /* focus:ring-2 focus:ring-brand-500 */
+  --ring:0 0 0 2px var(--brand-500);
+  /* transition-colors */
+  --ease:color .15s cubic-bezier(.4,0,.2,1),background-color .15s cubic-bezier(.4,0,.2,1),border-color .15s cubic-bezier(.4,0,.2,1);
+  /* bg-brand-500 text-white hover:bg-brand-600 (primary); bg-red-600 hover:bg-red-700 (destructive): the same in light and dark */
+  --primary:var(--brand-500);--primary-hover:var(--brand-600);--on-primary:#fff;
+  --danger:var(--red-600);--danger-hover:var(--red-700);
+  /* Avatar.tsx: bg-green-600 text-white */
+  --avatar:var(--green-600);
+  /* app/login/page.tsx, the same in light and dark: bg-[#00120f]; the button bg-brand-900 border-brand-700 hover:bg-brand-800 text-brand-50 */
+  --login-page:#00120f;--login-button:var(--brand-900);--login-border:var(--brand-700);--login-hover:var(--brand-800);--login-text:var(--brand-50);--login-sub:var(--brand-200);
+
+  /* ── Light (the first of each pair of classes in the console) ── */
+  color-scheme:light;
+  /* (authenticated)/layout.tsx: main bg-white; aside bg-white border-brand-100 */
+  --page:#fff;--side:#fff;--side-line:var(--brand-100);
+  /* its items: text-gray-700 hover:bg-brand-50; the one shown bg-brand-100 text-brand-900 */
+  --item:var(--gray-700);--item-hover:var(--brand-50);--item-on:var(--brand-100);--item-on-text:var(--brand-900);
+  /* text-gray-900, text-gray-700, text-gray-500, text-gray-400: with dark:text-brand-50, -200, -300, -500 */
+  --text:var(--gray-900);--text-2:var(--gray-700);--text-3:var(--gray-500);--text-4:var(--gray-400);
+  /* border-brand-200 (cards, tables), border-brand-300 (fields, secondary buttons), border-brand-100 (rules) */
+  --line:var(--brand-200);--line-strong:var(--brand-300);--line-soft:var(--brand-100);
+  /* fields and secondary buttons bg-white hover:bg-brand-50; menus bg-white border-brand-200, their items text-brand-700 hover:bg-brand-50 */
+  --surface:#fff;--surface-hover:var(--brand-50);--menu-line:var(--brand-200);--menu-text:var(--brand-700);
+  /* placeholder-gray-500 */
+  --placeholder:var(--gray-500);
+  /* chips and what is picked out: bg-brand-100; badges bg-brand-100 text-brand-700; Table.tsx pagination hover:bg-gray-100 */
+  --chip:var(--brand-100);--badge:var(--brand-100);--badge-text:var(--brand-700);--quiet-hover:var(--gray-100);
+  /* links: text-brand-600 hover:underline */
+  --link:var(--brand-600);
+  /* a card that is chosen: border-brand-500 on bg-brand-50 */
+  --chosen:var(--brand-500);--chosen-bg:var(--brand-50);
+  /* inline code: bg-brand-100; blocks of code: bg-brand-900 border-brand-700 text-brand-100 */
+  --code:var(--brand-100);--pre:var(--brand-900);--pre-line:var(--brand-700);--pre-text:var(--brand-100);
+  /* Table.tsx: thead bg-brand-50, text-gray-500 */
+  --thead:var(--brand-50);
+  /* notices: bg-red-50 border-red-300 text-red-700; text-red-600 for what is wrong; "Sign out" text-red-600 hover:bg-red-50 */
+  --bad-bg:var(--red-50);--bad-line:var(--red-300);--bad-text:var(--red-700);--bad:var(--red-600);--out:var(--red-600);--bad-hover:var(--red-50);
+  /* TrustBadge.tsx: text-green-600, text-amber-500, text-red-600 */
+  --ok:var(--green-600);--waiting:var(--amber-500);--wrong:var(--red-600);
+  /* Modal.tsx: the veil bg-gray-500 at 75%; the sheet bg-white, its rule border-gray-200, its foot bg-gray-50 */
+  --veil:rgb(107 114 128/.75);--sheet:#fff;--sheet-line:var(--gray-200);--sheet-foot:var(--gray-50);
+}
+
+:root.dark{
+  /* ── Dark (the dark: class of each pair) ── */
+  color-scheme:dark;
+  /* main dark:bg-brand-950; aside dark:bg-brand-900 dark:border-brand-700 */
+  --page:var(--brand-950);--side:var(--brand-900);--side-line:var(--brand-700);
+  /* dark:text-gray-300 dark:hover:bg-brand-800/30; dark:bg-brand-800/50 dark:text-brand-50 */
+  --item:var(--gray-300);--item-hover:rgb(6 95 70/.3);--item-on:rgb(6 95 70/.5);--item-on-text:var(--brand-50);
+  --text:var(--brand-50);--text-2:var(--brand-200);--text-3:var(--brand-300);--text-4:var(--brand-500);
+  /* dark:border-brand-700, dark:border-brand-600, dark:border-brand-800 */
+  --line:var(--brand-700);--line-strong:var(--brand-600);--line-soft:var(--brand-800);
+  /* dark:bg-brand-800 dark:hover:bg-brand-700; menus dark:bg-brand-800 dark:border-brand-600, items dark:text-brand-100 dark:hover:bg-brand-700 */
+  --surface:var(--brand-800);--surface-hover:var(--brand-700);--menu-line:var(--brand-600);--menu-text:var(--brand-100);
+  /* dark:placeholder-gray-400 */
+  --placeholder:var(--gray-400);
+  /* dark:bg-brand-800; badges dark:bg-brand-800 dark:text-brand-200; dark:hover:bg-brand-800 */
+  --chip:var(--brand-800);--badge:var(--brand-800);--badge-text:var(--brand-200);--quiet-hover:var(--brand-800);
+  /* dark:text-brand-400 */
+  --link:var(--brand-400);
+  /* dark:border-brand-400 on dark:bg-brand-900 */
+  --chosen:var(--brand-400);--chosen-bg:var(--brand-900);
+  /* dark:bg-brand-800; dark:bg-brand-950 border-brand-700 dark:text-brand-200 */
+  --code:var(--brand-800);--pre:var(--brand-950);--pre-line:var(--brand-700);--pre-text:var(--brand-200);
+  /* dark:bg-brand-900 */
+  --thead:var(--brand-900);
+  /* dark:bg-red-900/20 dark:border-red-700 dark:text-red-300; dark:text-red-400; "Sign out" dark:text-red-300 dark:hover:bg-red-900/20 */
+  --bad-bg:rgb(127 29 29/.2);--bad-line:var(--red-700);--bad-text:var(--red-300);--bad:var(--red-400);--out:var(--red-300);--bad-hover:rgb(127 29 29/.2);
+  /* dark:text-green-400, dark:text-amber-400, dark:text-red-400 */
+  --ok:var(--green-400);--waiting:var(--amber-400);--wrong:var(--red-400);
+  /* dark:bg-black at 75%; dark:bg-brand-950, dark:border-brand-800 */
+  --veil:rgb(0 0 0/.75);--sheet:var(--brand-950);--sheet-line:var(--brand-800);--sheet-foot:var(--brand-950);
+}
+
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:var(--page);color:var(--text);font-family:var(--sans);font-size:var(--sm);line-height:var(--sm-line);overflow:hidden;-webkit-font-smoothing:antialiased}
+#app{height:100%}
+button{font:inherit;color:inherit;background:none;border:0;border-radius:0;padding:0;margin:0;cursor:pointer;text-align:left}
+button:disabled{cursor:not-allowed;opacity:.5}
+button:focus-visible{outline:none;box-shadow:var(--ring)}
+/* The console's fields carry no size of their own: text-base */
+input,textarea{font-family:inherit;font-size:var(--base);line-height:var(--base-line);color:var(--text);border-radius:0}
+input:focus,textarea:focus{outline:none;box-shadow:var(--ring)}
+code,pre{font-family:var(--mono);font-size:var(--xs);line-height:var(--xs-line)}
+svg{display:block}
+
+/* An icon of the console (icons.js), in the current color: w-5 h-5; w-4 h-4 */
+.i{display:inline-flex;width:20px;height:20px;flex:none}
+.i svg{width:100%;height:100%}
+.i.s{width:16px;height:16px}
+
+/* Buttons: px-4 py-2 text-sm font-medium, square */
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:8px 16px;background:var(--primary);color:var(--on-primary);font-size:var(--sm);line-height:var(--sm-line);font-weight:500;transition:var(--ease)}
+.btn:hover:not(:disabled){background:var(--primary-hover)}
+.btn.ghost{background:var(--surface);color:var(--text);border:1px solid var(--line-strong);padding:7px 15px}
+.btn.ghost:hover:not(:disabled){background:var(--surface-hover)}
+.btn.danger{background:var(--danger)}
+.btn.danger:hover:not(:disabled){background:var(--danger-hover)}
+.btn.sm{padding:6px 12px}
+.btn.ghost.sm{padding:5px 11px}
+.link{color:var(--link);font-size:var(--sm);line-height:var(--sm-line);white-space:nowrap;display:inline-flex;align-items:center;gap:4px}
+.link:hover{text-decoration:underline}
+
+/* The left column: (authenticated)/layout.tsx */
+.app{display:grid;grid-template-columns:256px minmax(0,1fr);height:100%}
+.side{border-right:1px solid var(--side-line);background:var(--side);display:flex;flex-direction:column;min-height:0}
+.side h3{font-size:var(--xs);line-height:var(--xs-line);letter-spacing:var(--wider);text-transform:uppercase;color:var(--text-3);margin:16px 12px 4px;font-weight:500}
+.side-list{flex:1;overflow-y:auto;min-height:0;padding:8px;display:flex;flex-direction:column;gap:4px}
+.cons{display:flex;align-items:center;width:100%;padding:10px 4px;border-radius:var(--round-lg);color:var(--item);font-weight:500;transition:var(--ease)}
+.cons:hover{background:var(--item-hover)}
+.cons.on{background:var(--item-on);color:var(--item-on-text)}
+.cons .w{min-width:0;margin-left:12px}
+.cons .n{display:block;font-size:var(--sm);line-height:var(--sm-line);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cons .s{display:block;color:var(--text-3);font-size:var(--xs);line-height:var(--xs-line);font-weight:400;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.thr{display:flex;width:100%;padding:6px 8px 6px 36px;border-radius:var(--round-lg);color:var(--item);font-size:var(--sm);line-height:var(--sm-line);gap:8px;align-items:baseline;transition:var(--ease)}
+.thr:hover{background:var(--item-hover)}
+.thr .t{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.thr.on{color:var(--item-on-text);background:var(--item-on);font-weight:500}
+.thr small{color:var(--text-3);font-size:var(--xs);line-height:var(--xs-line);flex:none;font-weight:400}
+.thr.new{color:var(--text-3)}
+.side-add{padding:8px 4px}
+.foot{position:relative;padding:8px 8px 16px;display:flex;align-items:center;gap:8px}
+.foot .who{display:flex;align-items:center;gap:12px;flex:1;min-width:0;padding:4px;border-radius:var(--round-lg);font-size:var(--sm);line-height:var(--sm-line);font-weight:500;color:var(--text);transition:var(--ease)}
+.foot .who:hover{background:var(--item-on)}
+.foot .who .t{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.avatar{width:32px;height:32px;flex:none;border-radius:9999px;background:var(--avatar);color:var(--on-primary);font-weight:600;font-size:var(--sm);display:flex;align-items:center;justify-content:center}
+.avatar:before{content:attr(data-initials)}
+.foot .link{font-size:var(--xs);line-height:var(--xs-line)}
+
+/* The conversation */
+.main{display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--page)}
+.head{position:relative;display:flex;align-items:center;gap:16px;padding:12px 24px;border-bottom:1px solid var(--line-soft)}
+.head .mark{color:var(--text-3)}
+.head .who{min-width:0}
+.head .ti{font-weight:600;font-size:var(--lg);line-height:var(--lg-line);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.head .ag{display:flex;align-items:center;gap:6px;color:var(--text-3);font-size:var(--xs);line-height:var(--xs-line);white-space:nowrap;overflow:hidden}
+.head .ag .t{overflow:hidden;text-overflow:ellipsis}
+/* A badge: inline-flex px-2 py-0.5 rounded text-xs font-medium bg-brand-100 text-brand-700 */
+.hl{margin-left:auto;display:inline-flex;align-items:center;font-size:var(--xs);line-height:var(--xs-line);font-weight:500;padding:2px 8px;border-radius:var(--round);background:var(--badge);color:var(--badge-text);white-space:nowrap}
+/* The header's statements, at the right: each a badge that explains itself on a click */
+.hls{margin-left:auto;display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:6px;min-width:0}
+.hls .hl{margin-left:0;transition:var(--ease)}
+.pop .opt{text-align:left;margin-bottom:6px;padding:8px 10px;gap:10px}
+.pop .why{color:var(--text-3);font-size:var(--xs);line-height:var(--xs-line)}
+/* How one tool's use is recorded: a small outlined mark */
+.step .kind{font-size:var(--xs);line-height:var(--xs-line);color:var(--text-3);border:1px solid var(--line);border-radius:var(--round);padding:0 6px;white-space:nowrap}
+/* A question of the agent, above the request box */
+.ask{margin:8px 24px 0;padding:12px;border:1px solid var(--line-strong);background:var(--surface);display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.ask p{margin:0;flex:1 1 280px;min-width:0;overflow-wrap:anywhere}
+.ask .act{display:flex;gap:8px;flex-wrap:wrap}
+.sheet .hint{margin:0 0 8px;color:var(--text-3);font-size:var(--xs);line-height:var(--xs-line)}
+.dots{color:var(--text-3);padding:0 6px;font-size:var(--lg);line-height:1;transition:var(--ease)}
+.dots:hover{color:var(--text)}
+.conv{flex:1;overflow-y:auto;padding:24px;display:flex;flex-direction:column;gap:16px;min-height:0}
+.you{align-self:flex-end;max-width:70%;background:var(--chip);color:var(--text);padding:8px 12px;white-space:pre-wrap;overflow-wrap:anywhere}
+/* The agent's part takes the whole width of the conversation */
+.agent{width:100%;min-width:0}
+.trow{position:relative;display:flex;align-items:center;gap:4px;margin-bottom:8px;min-height:24px}
+.tools{display:inline-flex;gap:4px;align-items:center;color:var(--text-2);font-size:var(--xs);line-height:var(--xs-line);font-weight:500;padding:4px 8px;margin-left:-8px;transition:var(--ease)}
+button.tools:hover{background:var(--quiet-hover)}
+.time{color:var(--text-3);font-size:var(--xs);line-height:var(--xs-line);font-variant-numeric:tabular-nums}
+.trow > .time{padding:4px 0}
+.icons{display:inline-flex;align-items:center;gap:4px;margin-left:auto}
+.ic{display:inline-flex;width:20px;height:20px;flex:none;align-items:center;justify-content:center}
+.ic svg{width:100%;height:100%}
+.ic.green{color:var(--ok)}.ic.amber{color:var(--waiting)}.ic.red{color:var(--wrong)}
+.steps{border-left:2px solid var(--line);margin:0 0 12px;padding:2px 0 2px 12px;color:var(--text-2)}
+.step{display:flex;width:100%;gap:8px;align-items:center;padding:2px 0;color:var(--text-2)}
+.step b{font-weight:500;color:var(--text);white-space:nowrap}
+.step code{color:var(--text-3);min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.step .tw{color:var(--text-3);font-size:var(--xs);line-height:var(--xs-line);margin-left:auto;white-space:nowrap}
+.step .ic{margin-left:auto;width:16px;height:16px}
+.step .tw + .ic{margin-left:4px}
+.step.failed b{color:var(--bad)}
+.step.work{color:var(--text-3)}
+/* A block of code: border p-4 text-xs font-mono leading-relaxed */
+.io{margin:4px 0 8px 16px;background:var(--pre);border:1px solid var(--pre-line);padding:12px 16px;font-family:var(--mono);font-size:var(--xs);line-height:var(--relaxed);color:var(--pre-text);white-space:pre-wrap;overflow-wrap:anywhere;max-height:320px;overflow:auto}
+.ans{overflow-wrap:anywhere;line-height:var(--relaxed)}
+/* A notice of an error: p-3 bg-red-50 border border-red-300, text-red-700 */
+.err{display:flex;align-items:flex-start;gap:8px;color:var(--bad-text);background:var(--bad-bg);border:1px solid var(--bad-line);padding:12px;margin-top:8px}
+.err .i{color:var(--bad)}
+/* What a notice of a limit offers: the link at its end, in the notice's color */
+.err .link{color:var(--bad-text);text-decoration:underline;margin-left:auto;flex:none;padding-left:8px}
+.sep{display:flex;align-items:center;gap:12px;color:var(--text-4);font-size:var(--xs);line-height:var(--xs-line)}
+.sep:before,.sep:after{content:'';flex:1;border-top:1px solid var(--line-soft)}
+.comp{border-top:1px solid var(--line-soft);padding:12px 24px 16px;display:flex;gap:12px;align-items:flex-end}
+/* A field: px-3 py-2 border border-brand-300 bg-white text-gray-900 */
+.inp{flex:1;border:1px solid var(--line-strong);background:var(--surface);padding:8px 12px;min-height:42px;max-height:180px;resize:none;display:block}
+.inp::placeholder,input.field::placeholder{color:var(--placeholder)}
+.notice{padding:8px 24px 0;color:var(--text-3);font-size:var(--xs);line-height:var(--xs-line)}
+.notice.err{margin:8px 24px 0;padding:12px;color:var(--bad-text);font-size:var(--sm);line-height:var(--sm-line)}
+.banner{margin:0;padding:12px 24px;background:var(--bad-bg);border-bottom:1px solid var(--bad-line);color:var(--bad-text);display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.banner .i{color:var(--bad)}
+.banner .link{color:var(--bad-text);text-decoration:underline;margin-left:8px}
+.state{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;color:var(--text-2);text-align:center;padding:24px}
+.state .i{color:var(--text-3);width:24px;height:24px}
+.state p{margin:0;max-width:460px}
+.state .why{color:var(--text-3)}
+.state .row{display:flex;gap:12px;margin:4px 0 0}
+.state .err{text-align:left}
+.empty{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;color:var(--text-2);text-align:center;padding:24px}
+/* A page's heading: text-2xl font-semibold text-gray-900 */
+.empty h4{font-size:var(--xxl);line-height:var(--xxl-line);font-weight:600;color:var(--text);margin:0}
+.empty .btn{margin-top:16px}
+/* Signed out: app/login/page.tsx */
+.empty.login{background:var(--login-page);color:var(--login-sub)}
+.empty.login h4{color:var(--login-text)}
+.btn.login{padding:12px 24px;background:var(--login-button);border:1px solid var(--login-border);border-radius:var(--round-lg);color:var(--login-text);font-size:var(--base);line-height:var(--base-line);box-shadow:var(--shadow-sm)}
+.btn.login:hover:not(:disabled){background:var(--login-hover)}
+.empty.login .err{text-align:left;color:var(--red-300);background:rgb(127 29 29/.2);border-color:var(--red-700)}
+
+/* What opens above the page: the account's menu in (authenticated)/layout.tsx */
+.pop{position:absolute;z-index:20;right:0;top:100%;width:340px;border:1px solid var(--menu-line);background:var(--surface);padding:12px 16px;margin-top:8px;box-shadow:var(--shadow-lg);white-space:normal}
+.pop b{display:block;margin-bottom:4px;font-weight:600;color:var(--text)}
+.pop p{color:var(--text-2);margin:0 0 8px}
+.head .pop{right:24px}
+.menu{position:absolute;z-index:20;right:24px;top:100%;min-width:224px;border:1px solid var(--menu-line);background:var(--surface);margin-top:4px;box-shadow:var(--shadow-lg);overflow:hidden}
+.menu button{display:flex;align-items:center;gap:8px;width:100%;padding:8px 16px;color:var(--menu-text);transition:var(--ease)}
+.menu button:hover{background:var(--surface-hover)}
+.menu button + button{border-top:1px solid var(--menu-line)}
+.menu button.out{color:var(--out)}
+.menu button.out:hover{background:var(--bad-hover)}
+.foot .menu{left:8px;right:auto;top:auto;bottom:100%;margin:0 0 8px}
+
+/* The sheet: components/ui/Modal.tsx */
+.veil{position:fixed;inset:0;z-index:30;background:var(--veil);display:flex;align-items:flex-start;justify-content:center;overflow-y:auto;padding:32px 16px}
+.sheet{width:672px;max-width:100%;background:var(--sheet);box-shadow:var(--shadow-xl)}
+.sheet-head{padding:16px 24px;border-bottom:1px solid var(--sheet-line)}
+.sheet h4{margin:0;font-size:var(--xl);line-height:var(--xl-line);font-weight:600;color:var(--text)}
+.sheet-head p{color:var(--text-3);margin:4px 0 0}
+.sheet-body{padding:24px}
+.sheet-foot{padding:16px 24px;background:var(--sheet-foot);border-top:1px solid var(--sheet-line)}
+.row{margin:0 0 20px}
+.sheet-body > .row:last-child{margin-bottom:0}
+/* A label: block text-sm font-medium text-gray-700 mb-2 */
+.row label,.row .lab{display:block;font-weight:500;color:var(--text-2);margin-bottom:8px}
+.field{border:1px solid var(--line-strong);background:var(--surface);padding:8px 12px;display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:8px;min-height:42px}
+.field span{min-width:0;overflow-wrap:anywhere}
+.field .dimmed{color:var(--text-3)}
+.field code,.other code{background:var(--code);padding:2px 4px;border-radius:var(--round)}
+input.field{width:100%;display:block}
+.adds{display:flex;gap:8px;flex-wrap:wrap}
+/* A card: border border-brand-200 p-4 */
+.other{border:1px solid var(--line);padding:16px;margin-top:12px}
+.other .row{margin-bottom:12px}
+.other .pick{display:flex;gap:8px}
+.other .pick input{flex:1;margin-bottom:0}
+.other .act{margin-top:12px}
+.opt{display:flex;width:100%;border:1px solid var(--line);padding:12px;margin-bottom:8px;gap:12px;transition:var(--ease)}
+.opt:hover:not(:disabled){border-color:var(--line-strong)}
+.opt.on{border-color:var(--chosen);background:var(--chosen-bg)}
+.radio{width:16px;height:16px;border:1px solid var(--line-strong);border-radius:50%;margin-top:2px;flex:none;background:var(--surface)}
+.opt.on .radio{border:5px solid var(--primary);background:var(--on-primary)}
+.opt small{display:block;color:var(--text-3);font-size:var(--xs);line-height:var(--xs-line);margin-top:2px}
+.opt .t{font-weight:500}
+.opt .rec,.opt .off{display:inline-flex;font-size:var(--xs);line-height:var(--xs-line);font-weight:500;padding:2px 8px;border-radius:var(--round);background:var(--badge);color:var(--badge-text);margin-left:4px}
+.opt .off{background:var(--bad-bg);color:var(--bad-text)}
+.act{display:flex;gap:12px;justify-content:flex-end}
+.formerr{margin-top:0}
+
+/* An answer, as Markdown */
+.md > :first-child{margin-top:0}
+.md > :last-child{margin-bottom:0}
+.md p{margin:0 0 12px}
+.md h1,.md h2,.md h3,.md h4,.md h5,.md h6{margin:20px 0 8px;font-size:var(--sm);line-height:var(--sm-line);font-weight:600;color:var(--text)}
+.md h1{font-size:var(--xl);line-height:var(--xl-line)}.md h2{font-size:var(--lg);line-height:var(--lg-line)}.md h3{font-size:var(--base);line-height:var(--base-line)}
+.md ul,.md ol{margin:0 0 12px;padding-left:24px}
+.md li{margin:4px 0}
+/* text-xs font-mono bg-brand-100 px-1 py-0.5 rounded */
+.md code{background:var(--code);padding:2px 4px;border-radius:var(--round)}
+.md pre{background:var(--pre);border:1px solid var(--pre-line);color:var(--pre-text);padding:16px;overflow:auto;margin:0 0 12px;line-height:var(--relaxed)}
+.md pre code{background:none;padding:0;border-radius:0;color:inherit;line-height:inherit}
+.md blockquote{margin:0 0 12px;padding:2px 0 2px 12px;border-left:2px solid var(--line);color:var(--text-2)}
+.md hr{border:0;border-top:1px solid var(--line-soft);margin:16px 0}
+/* components/ui/Table.tsx */
+.md table{border-collapse:collapse;margin:0 0 12px;display:block;overflow-x:auto;line-height:var(--sm-line)}
+.md th,.md td{border-bottom:1px solid var(--line);padding:16px 24px;text-align:left;vertical-align:top}
+.md th{background:var(--thead);font-size:var(--xs);line-height:var(--xs-line);font-weight:500;color:var(--text-3);text-transform:uppercase;letter-spacing:var(--wider);padding:12px 24px}
+.md-address{color:var(--text-3);font-size:var(--xs);overflow-wrap:anywhere}
+
+/* A conversation's folder: under its title in the left column, and as a line at the top of the conversation */
+.thr .w{flex:1;min-width:0;display:block;text-align:left}
+.thr .w .t,.thr .w .f{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.thr .f{color:var(--text-3);font-size:var(--xs);line-height:var(--xs-line);font-weight:400}
+.fline{color:var(--text-3);font-size:var(--xs);line-height:var(--xs-line);text-align:center}
+.fline code,.choose code,.connect code,.state code,.panel code{background:var(--code);padding:2px 4px}
+/* A command that printed nothing: a short line; one that exists only in the terminal: a quiet notice */
+.sysline{display:flex;align-items:center;gap:12px;color:var(--text-3);font-size:var(--xs);line-height:var(--xs-line)}
+.sysline:before,.sysline:after{content:'';flex:1;border-top:1px solid var(--line-soft)}
+.quiet{color:var(--text-3);font-size:var(--xs);line-height:var(--xs-line)}
+/* What a request can begin with: a list over the request box, as the console's menus */
+.comp{position:relative}
+.slash{position:absolute;z-index:20;left:24px;right:24px;bottom:100%;max-height:320px;overflow-y:auto;border:1px solid var(--menu-line);background:var(--surface);box-shadow:var(--shadow-lg)}
+.slash .lab{padding:8px 16px 4px;color:var(--text-3);font-size:var(--xs);line-height:var(--xs-line);letter-spacing:var(--wider);text-transform:uppercase;font-weight:500}
+.slash .cmd{display:flex;align-items:baseline;gap:12px;width:100%;padding:6px 16px;text-align:left;color:var(--menu-text);transition:var(--ease)}
+.slash .cmd:hover,.slash .cmd.on{background:var(--item-on);color:var(--item-on-text)}
+.slash .cmd code{font-family:var(--mono);white-space:nowrap}
+.slash .cmd small{color:var(--text-3);font-size:var(--xs);line-height:var(--xs-line);min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* A panel of the app's own above the request box: what the agent runs with, what the app supports */
+.panel{margin:8px 24px 0;padding:12px 16px;border:1px solid var(--line-strong);background:var(--surface);max-height:320px;overflow-y:auto}
+.panel-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:8px}
+.panel-head b{font-weight:600;color:var(--text)}
+.panel .kv{display:flex;gap:16px;padding:4px 0;border-top:1px solid var(--line-soft)}
+.panel .k{flex:0 0 200px;color:var(--text-3)}
+.panel .v{min-width:0;overflow-wrap:anywhere;color:var(--text)}
+.panel p{margin:8px 0 0}
+.panel .why{color:var(--text-3);font-size:var(--xs);line-height:var(--xs-line)}
+.panel ul{margin:0;padding-left:20px;color:var(--text-2)}
+.panel li{margin:4px 0}
+/* Questions the agent puts to the user */
+.asks{display:block}
+.asks .q + .q{margin-top:12px}
+.asks .q p{margin:0 0 8px}
+.asks .hl{margin-left:0;margin-right:4px}
+.asks .act{justify-content:flex-start;align-items:center}
+.asks .field{flex:1 1 180px;min-width:120px;margin:0}
+.asks > .act{margin-top:12px;justify-content:flex-end}
+.btn.ghost.on{border-color:var(--chosen);background:var(--chosen-bg)}
+/* A subagent: one entry, its own tools and its text under it */
+.step .what{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--text-2)}
+.steps.sub{margin:4px 0 8px 16px}
+.steps.sub .ans{margin:8px 0 0;color:var(--text-2)}
+/* The model of a conversation, in the header */
+.pop.wide{width:420px;max-height:70vh;overflow-y:auto}
+.pop .picks{margin-bottom:8px}
+.pop .levels{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 8px}
+/* Where a new conversation works */
+.state h4{margin:0;font-size:var(--xl);line-height:var(--xl-line);font-weight:600;color:var(--text)}
+.state .done{display:inline-flex;align-items:center;gap:6px;color:var(--text-2)}
+.choose .recent{width:100%;max-width:460px;margin-top:12px;text-align:left}
+.choose .recent .lab{color:var(--text-3);font-size:var(--xs);line-height:var(--xs-line);letter-spacing:var(--wider);text-transform:uppercase;font-weight:500;margin-bottom:8px}
+.choose .opt{text-align:left;overflow-wrap:anywhere}
+/* The steps that connect Claude Code */
+.connect{flex:1;overflow-y:auto;min-height:0;padding:32px 24px;width:100%;max-width:720px;margin:0 auto}
+.connect-head{position:relative;margin-bottom:24px}
+.connect-head h4{margin:0;font-size:var(--xxl);line-height:var(--xxl-line);font-weight:600;color:var(--text)}
+.connect-head p{margin:4px 0 0;color:var(--text-3)}
+.connect-head .link{position:absolute;right:0;top:4px}
+.wz{border:1px solid var(--line);margin-bottom:12px;background:var(--surface)}
+.wz.now{border-color:var(--line-strong)}
+.wz.later{color:var(--text-3)}
+.wz-head{display:flex;align-items:center;gap:12px;padding:12px 16px}
+.wz-head b{font-weight:600}
+.wz .num{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;flex:none;border:1px solid var(--line-strong);font-size:var(--xs);line-height:var(--xs-line);font-weight:600}
+.wz.done .num{border-color:var(--ok);color:var(--ok)}
+.wz.now .num{border-color:var(--primary);background:var(--primary);color:var(--on-primary)}
+.wz-body{padding:0 16px 16px 52px}
+.wz-body p{margin:0 0 12px;color:var(--text-2)}
+.wz-body .why{color:var(--text-3);font-size:var(--xs);line-height:var(--xs-line)}
+.wz-body .io{margin:0 0 12px}
+.wz-body .act{align-items:center}
+.wz-body .opt{text-align:left}
+.wz-body .err{margin-bottom:12px}
+.connect b.inline{display:inline;font-weight:600;color:var(--text)}
+
+/* Images of a message: chips in the request box, thumbnails in the conversation. */
+.thumbs{display:flex;flex-wrap:wrap;gap:8px;margin-top:6px}
+.thumbs.chips{padding:8px 24px 0;margin:0}
+.thumb{display:inline-flex;align-items:center;justify-content:center;width:64px;height:64px;object-fit:cover;border:1px solid var(--line);background:var(--surface)}
+.thumb.wait{color:var(--text-4);font-size:var(--xs)}
+.chip{position:relative;display:inline-flex}
+.chip .x{position:absolute;top:-6px;right:-6px;width:18px;height:18px;background:var(--surface);border:1px solid var(--line-strong);color:var(--text-2);font-size:var(--xs);line-height:16px;transition:var(--ease)}
+.chip .x:hover{background:var(--surface-hover)}
+.comp .attach{align-self:flex-end;min-width:36px;min-height:42px;font-size:var(--lg)}
+.comp .split{position:relative;align-self:flex-end;display:inline-flex}
+.comp .split .btn{min-height:42px}
+.menu.up{top:auto;bottom:100%;right:0;margin:0 0 4px}
+
+/* A message sent while the agent worked, and a turn the agent began on its own. */
+.you.sent{align-self:flex-end;display:flex;flex-direction:column;gap:2px;margin:6px 0}
+.you.sent small{color:var(--text-3);font-size:var(--xs);line-height:var(--xs-line)}
+.begun{align-self:center;color:var(--text-3);font-size:var(--xs);line-height:var(--xs-line);display:flex;align-items:center;gap:12px;width:100%}
+.begun:before,.begun:after{content:'';flex:1;border-top:1px solid var(--line-soft)}
+
+/* What waits for the turn, and the agent's tasks in the background, above the request box. */
+.strip{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;padding:8px 24px 0;color:var(--text-2);font-size:var(--xs);line-height:var(--xs-line)}
+.strip .lab{color:var(--text-3);text-transform:uppercase;letter-spacing:var(--wider)}
+.chipline{display:inline-flex;align-items:center;gap:8px;padding:4px 8px;background:var(--chip)}
+.chipline .dot{color:var(--waiting)}
+.chipline .tw{color:var(--text-3)}
+
+/* The actions of a notice (an API key Anthropic refused). */
+.err .act{display:inline-flex;gap:8px;margin-left:8px}

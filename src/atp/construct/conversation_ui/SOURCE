@@ -1,0 +1,26 @@
+{
+  "repository": "aiquilibria-desktop",
+  "path": "app/ui/app",
+  "commit": "580c3814a1b4cbc6087988a435e49a2d67e93a7f",
+  "dirty": false,
+  "files": {
+    "hosted.html": "8c981c155ae32ef71b68b8f346a33f5a4338fe7c157547d4b3f83e88252e54b6",
+    "hosted.js": "880b3d3fe2868597328a2d8daf02ef6317dee2ee34b967c374a85f07e558aacd",
+    "app.js": "3e42dada47410c0c527ab95780dc06d07243809f6e2b19311a63ca3d33229e46",
+    "transport-http.js": "d06e75c55b7ea741fb2f649d4438f56f3610808ba42d010fdcf63ba350bdfd97",
+    "verify.js": "2290964ff557927727a1ac6f637370e6a2d67fb13442d5f30bb875708d118fda",
+    "markdown.js": "aa8c580e3e0d348dd8cb6372f54e448111fea05e5e7ee532a89ee7c5593a2362",
+    "icons.js": "5c80d5af2255950058c4d511d972168a9872d664b535c16f5c6b5ce3bf761645",
+    "theme.js": "61bb2c74a412ebe6b0a0e3374c383ac81ca54f1f1770d6b023d568ef14841049",
+    "app.css": "b1cae35d8ad435de6d1d7135e8e5af4208ef21c1711f8ebbc02f6bcca08e5ddb",
+    "HOSTED.md": "1e96784dc01373a15cfc0caaeae380d0ba34d40eb4231ccd14938c7be0ddab3e",
+    "fonts/OFL.txt": "262481e844521b326f5ecd053e59b98c8b2da78c8ee1bdbb6e8174305e54935a",
+    "fonts/inter-cyrillic-ext.woff2": "5c1368cd7e58bef125af1148b03939442a276e2d030c1482bd4515bd85f09e00",
+    "fonts/inter-cyrillic.woff2": "b79dfca183e19e3577c90b4add05baa6a75716d5e58bf61af6630a7412f57602",
+    "fonts/inter-greek-ext.woff2": "5f0b6a188c6e7e0be0dae66440ebf35e9d2bb44975c087ca94031d43a97dbdbc",
+    "fonts/inter-greek.woff2": "1932849ebef7791733ea0d5c776682404405972ca981bb307652585224b8d3c0",
+    "fonts/inter-latin-ext.woff2": "67278d9f80ca49fbd23c1be15a0e541eb8fd4480ef4b48a4594ee48cf181039b",
+    "fonts/inter-latin.woff2": "b7d69bafd0704aab5f420a560e89d7d1d9794670d298c0f9c643313cc15fbe38",
+    "fonts/inter-vietnamese.woff2": "aa031584c23259a29684cd3a10827d44864fbcf3e1d60752e967ae296752a0dc"
+  }
+}
