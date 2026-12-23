@@ -25,8 +25,9 @@ path. With `--public-url http://localhost:8090`:
   provider names each tenant by the organization's id.
 - The public URL is `scheme://host[:port]` without a path. **Plain http is accepted on
   a loopback address only** (`localhost`, `127.0.0.1`, `::1`, `*.localhost`); anything
-  else must be https, with TLS 1.3 and X25519MLKEM768 (spec §7.7) terminated in front
-  of the process, which itself serves plain HTTP.
+  else must be https, with TLS 1.3 and X25519MLKEM768 (spec §7.7): served by the process
+  itself with `--ssl-certfile`/`--ssl-keyfile` (ML-KEM only; a client without it is
+  refused with the alert `insufficient_security`), or terminated in front of it.
 - A request that arrives with another `Host` than the public URL's is answered `404`,
   as the cloud archive answers a request on another hostname.
 
@@ -104,7 +105,7 @@ The admin API is not ATP traffic. It is meant for the Exchange on the same compu
 | Encryption at rest | SSE-KMS with the archive's key | None (the disk's, if any) |
 | Durability | The store's | One disk |
 | Isolation between organizations | An account each | A directory, a database, and an `ArchiveService` each, in one process |
-| Transport | TLS 1.3, X25519MLKEM768 | Plain HTTP on the loopback address |
+| Transport | TLS 1.3, X25519MLKEM768 | Plain HTTP on the loopback address, or TLS 1.3 with X25519MLKEM768 only (`--ssl-certfile`) |
 | Access log | The account's audit trail | The process's log |
 
 The record of each Proof (its expiry and SHA-256) and the nonces of signed requests are

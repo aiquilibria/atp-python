@@ -4,7 +4,7 @@
 >
 > Enable AI agents to create cryptographically verifiable proofs of their work.
 
-[![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.15+](https://img.shields.io/badge/python-3.15+-blue.svg)](https://www.python.org/downloads/)
 [![ATP Spec](https://img.shields.io/badge/ATP%20spec-v0.3%20draft-teal.svg)](https://agenttrustprotocol.org/spec/v0.3)
 [![Tests](https://img.shields.io/badge/tests-656%20passing-brightgreen.svg)](./tests)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](./LICENSE)
@@ -37,6 +37,9 @@ reporting across the three trust dimensions (Integrity, Quality, Compliance).
 ## 🚀 Quick Start
 
 ### Installation
+
+The SDK needs **Python 3.15** or later, whose `ssl` module links OpenSSL 3.5 or later
+(see [Transport security](#-transport-security)).
 
 ```bash
 pip install -e .
@@ -544,7 +547,8 @@ uv run --with-requirements deploy/aws/requirements.txt --extra dev python -m pyt
 ```
 
 > **Note:** ATP transport requires TLS 1.3 with X25519MLKEM768 (§7.7). The image is
-> built on Debian 13, whose OpenSSL 3.5 offers X25519MLKEM768 first. The AWS Lambda
+> built on the official Python 3.15 image (Debian 13), whose OpenSSL 3.5 offers
+> X25519MLKEM768 first. The AWS Lambda
 > Python base image also links OpenSSL 3.5, but Amazon Linux 2023's system crypto
 > policy leaves ML-KEM out of the default groups; there `pq_tls_support()` reports why
 > and https requests raise `TransportSecurityError`.
@@ -630,9 +634,9 @@ there before it is committed ("Store, then commit" above). `max_local_servers` a
 `local_server_grace_seconds` (optional) bound the local servers of the grants file.
 
 `lenient_hosts` (or `ATP_CONSTRUCT_LENIENT_HOSTS`) names the lenient address's hostnames;
-`serve` itself accepts only ML-KEM, so a lenient hostname needs a TLS terminator in front
-that also accepts classical key exchange and passes the `Host` header (see the caveat
-above).
+with `--ssl-certfile`, `serve` accepts classical TLS 1.3 key exchange for a ClientHello
+whose SNI names one of them, and ML-KEM only for every other name (see the caveat above).
+Behind a TLS terminator, that terminator must do the same and pass the `Host` header.
 
 A key in AWS KMS is `{"kind": "kms", "kid": "kms-1", "arn": "arn:aws:kms:…"}`; the key
 spec is `ML_DSA_65` with usage `SIGN_VERIFY`, and the private key never leaves KMS.
@@ -676,14 +680,16 @@ ATP-compliant, `{"token": {"label": …, "lenient": false}}` (never both), with 
 }
 ```
 
-**TLS.** With `--ssl-certfile`, `serve` accepts TLS 1.3 only, and on Python 3.15 and
-later only the X25519MLKEM768 key exchange. On earlier Pythons OpenSSL 3.5 negotiates
-X25519MLKEM768 with every client that offers it, but cannot be told to refuse a client
-that does not; to meet §7.7 there, terminate TLS in front of `serve` with ML-KEM groups
-only (for example nginx on OpenSSL 3.5 with `ssl_protocols TLSv1.3;` and
-`ssl_ecdh_curve X25519MLKEM768;`), or set `Groups = X25519MLKEM768` in an OpenSSL
-configuration file named by `OPENSSL_CONF`. Without TLS, bind to `127.0.0.1` (the
-default) behind such a proxy.
+**TLS.** With `--ssl-certfile` (and `--ssl-keyfile`), `serve` accepts TLS 1.3 only, with
+the X25519MLKEM768 key exchange (and the other ML-KEM groups of §13.3) only. A client
+whose ClientHello offers no ML-KEM group is refused with the TLS alert
+`insufficient_security` (71), and one that does not offer TLS 1.3 with `protocol_version`
+(70), as §7.7 requires (`atp.core.tls_server`: a small front reads each ClientHello and
+refuses it, or relays the connection unopened to uvicorn, which terminates TLS on a
+loopback port with the strict context; the application sees connections from the
+loopback address). `serve` refuses to start when the interpreter's OpenSSL has no
+ML-KEM. `atp-archive serve` takes the same options. Without TLS, bind to `127.0.0.1`
+(the default), or put a terminator with the same behavior in front.
 
 **AWS.** `atp-construct init --backend aws …` and then `atp-construct deploy-info
 --account … --region …` print the steps for `deploy/aws`: build the image, `cdk deploy`
@@ -704,7 +710,8 @@ access (`.grants()`) and the agents (`.agents`).
 ## 🔐 Transport security
 
 ATP v0.3 requires TLS 1.3 with the post-quantum key exchange X25519MLKEM768 (spec §7.7). The
-SDK needs a Python whose `ssl` module links OpenSSL 3.5 or later
+SDK needs Python 3.15 (`SSLContext.set_groups`, new in 3.15, restricts key exchange to
+chosen groups) with an `ssl` module that links OpenSSL 3.5 or later
 (`python -c "import ssl; print(ssl.OPENSSL_VERSION)"`); otherwise https requests raise
 `TransportSecurityError`. Pass `ATPConfig(tls_context=...)` to supply a context configured
 another way.
@@ -717,13 +724,10 @@ it, `pq_tls_support()` returns `(False, reason)` naming the crypto policy, and b
 context raises `TransportSecurityError`; allow the group in the policy, or pass
 `ATPConfig(tls_context=...)`.
 
-> **Note:** On Python 3.15 and later the client restricts key exchange to ML-KEM groups
-> (`SSLContext.set_groups`) and refuses a server without ML-KEM. Earlier Pythons offer no way to
-> restrict the groups, so the client uses OpenSSL's defaults, which offer X25519MLKEM768 first
-> and so negotiate ML-KEM with every server that supports it. Enforcement then rests with the
-> server: ATP servers accept only ML-KEM key exchange, and TLS 1.3 binds the negotiated group
-> into the signed handshake, so it cannot be downgraded in transit. On these Pythons the client
-> does not itself refuse a non-compliant server that still accepts classical key exchange.
+The client offers only the ML-KEM groups (`SSLContext.set_groups`): its ClientHello names
+no classical group, so it never negotiates a key exchange without ML-KEM, and a server that
+does not accept ML-KEM fails the handshake. It never falls back to a classical context.
+Servers the SDK runs itself refuse a client without ML-KEM (`atp-construct serve` above).
 
 ## 🛠️ Development
 

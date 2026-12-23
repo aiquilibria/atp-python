@@ -34,6 +34,18 @@ custom domain is the only way in. Per spec §7.7, a client offering no ML-KEM gr
 refused with the TLS alert `insufficient_security` (71) and an unknown hostname with
 `unrecognized_name` (112); the SDK reports both as `TransportSecurityError`.
 
+**Where TLS terminates.** The hosted runtime never terminates TLS itself: the platform's
+Caddy front (the passthrough module) reads the ClientHello, refuses one without ML-KEM
+(alert 71) or for a host it does not serve (112), and forwards the connection unopened;
+API Gateway terminates TLS, and the function receives plain events. On one computer
+(the Exchange's local hosting provider), a second Caddy with a local CA stands in for
+API Gateway behind the same passthrough front: TLS 1.3 with `curves x25519mlkem768` on
+the strict host, any TLS 1.3 group on the compat host, plain HTTP to the Constructs'
+processes. Where the SDK serves TLS itself (`atp-construct serve --ssl-certfile`,
+`atp-archive serve --ssl-certfile`), it does what the front does: TLS 1.3, ML-KEM only,
+alert 71 for a client without it (`atp.core.tls_server`). The SDK and its images need
+Python 3.15 (`SSLContext.set_groups`).
+
 **Strict and lenient addresses.** `<org>.<parent>` is each Construct's strict address
 (the ATP address above). An organization may also turn on a *lenient address*,
 `<org>.compat.<parent>` (`LenientAccess`), for agents that are not ATP-compliant and

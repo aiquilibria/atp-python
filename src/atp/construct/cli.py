@@ -92,7 +92,8 @@ from atp.core.exceptions import ATPError
 from atp.core.hashing import canonical_timestamp
 from atp.core.identity import RegisteredKey
 from atp.core.keys import ML_DSA_65, Signer, SigningKey, VerifyingKey, validate_kid
-from atp.core.transport import X25519MLKEM768
+from atp.core.tls_server import uvicorn_server
+from atp.core.transport import TransportSecurityError
 
 PROG = "atp-construct"
 LENIENT_HOSTS_ENV = "ATP_CONSTRUCT_LENIENT_HOSTS"
@@ -803,19 +804,12 @@ def serve_app(construct: Construct, config: ConstructConfig) -> Any:
     return application
 
 
-def harden_server_tls(context: ssl.SSLContext) -> None:
-    """TLS 1.3 only, and on Python 3.15+ key exchange X25519MLKEM768 only (spec §7.7)."""
-    context.minimum_version = ssl.TLSVersion.TLSv1_3
-    if hasattr(context, "set_groups"):
-        context.set_groups(X25519MLKEM768)
-
-
 def cmd_serve(args: argparse.Namespace) -> int:
     config = ConstructConfig.load(config_path(args))
     if config.backend != "local":
         raise CLIError(f"the {config.backend} backend runs in the cloud: see `{PROG} deploy-info`")
     try:
-        import uvicorn
+        import uvicorn  # noqa: F401  (the serve extra)
     except ImportError:
         raise CLIError(
             "serve needs an ASGI server: pip install 'atp-python[serve]' (uvicorn), or mount "
@@ -837,18 +831,19 @@ def cmd_serve(args: argparse.Namespace) -> int:
             "X25519MLKEM768 (spec §7.7): pass --ssl-certfile, or terminate TLS in front",
             file=sys.stderr,
         )
-    server_config = uvicorn.Config(
-        serve_app(construct, config),
-        host=args.host,
-        port=args.port,
-        ssl_certfile=args.ssl_certfile,
-        ssl_keyfile=args.ssl_keyfile,
-        log_level=args.log_level,
-        lifespan="on",
-    )
-    server_config.load()
-    if server_config.ssl is not None:
-        harden_server_tls(server_config.ssl)
+    try:
+        server = uvicorn_server(
+            serve_app(construct, config),
+            host=args.host,
+            port=args.port,
+            certfile=args.ssl_certfile,
+            keyfile=args.ssl_keyfile,
+            lenient_hosts=construct.settings.lenient_hosts,
+            log_level=args.log_level,
+            lifespan="on",
+        )
+    except (TransportSecurityError, OSError, ssl.SSLError) as e:
+        raise CLIError(f"cannot serve TLS: {e}") from e
     routes = ", ".join(r.endpoint for r in construct.routes) or "none"
     scheme = "https" if tls else "http"
     print(f"Serving {config.name} at {scheme}://{args.host}:{args.port}/ (MCP endpoints: {routes})")
@@ -860,12 +855,16 @@ def cmd_serve(args: argparse.Namespace) -> int:
     if construct.archive is not None:
         print(f"Proof archive: {config_archive_url(config)} (every Proof is stored there first).")
     if construct.settings.lenient_hosts:
-        print(
-            f"Lenient address: {', '.join(construct.settings.lenient_hosts)}. Its TLS must also "
-            "accept classical key exchange (a terminator in front): traffic there may be "
-            "readable in future by anyone who recorded it; the records stay post-quantum signed."
+        where = (
+            "this process accepts classical TLS 1.3 key exchange for those names only"
+            if tls
+            else "its TLS terminator in front must also accept classical key exchange"
         )
-    server = uvicorn.Server(server_config)
+        print(
+            f"Lenient address: {', '.join(construct.settings.lenient_hosts)}; {where}: traffic "
+            "there may be readable in future by anyone who recorded it; the records stay "
+            "post-quantum signed."
+        )
     server.run()
     return 0 if getattr(server, "started", True) else 1
 
@@ -1185,8 +1184,10 @@ def parser() -> argparse.ArgumentParser:
         parents=[common, exchange],
         help="run the Construct locally (needs the serve extra)",
         description="Run the Construct on the local backend under uvicorn. With "
-        "--ssl-certfile it serves TLS 1.3 (X25519MLKEM768 only on Python 3.15+); "
-        "otherwise terminate TLS in front of it.",
+        "--ssl-certfile it serves TLS 1.3 with X25519MLKEM768 only, refusing a client "
+        "without it with the alert insufficient_security (spec §7.7; the lenient "
+        "address's names also accept classical key exchange); otherwise terminate TLS "
+        "in front of it.",
     )
     serve.add_argument("--host", default="127.0.0.1", help="default: 127.0.0.1")
     serve.add_argument("--port", type=int, default=8080, help="default: 8080")

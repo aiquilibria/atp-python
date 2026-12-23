@@ -78,6 +78,7 @@ import logging
 import os
 import re
 import secrets
+import ssl
 import stat
 import sys
 import threading
@@ -97,7 +98,8 @@ from atp.construct.archive_service import (
 from atp.construct.local import SQLiteKeyValueStore
 from atp.construct.ports import ConditionFailedError, HttpRequest, HttpResponse, StoredObject
 from atp.core.exceptions import ATPStorageError
-from atp.core.transport import is_loopback
+from atp.core.tls_server import uvicorn_server
+from atp.core.transport import TransportSecurityError, is_loopback
 
 logger = logging.getLogger(__name__)
 
@@ -686,7 +688,7 @@ def _sweeper(archive: LocalArchive, interval: float, stop: threading.Event) -> N
 
 def cmd_serve(args: argparse.Namespace) -> int:
     try:
-        import uvicorn
+        import uvicorn  # noqa: F401  (the serve extra)
     except ImportError:
         raise CLIError(
             "serve needs an ASGI server: pip install 'atp-python[serve]' (uvicorn), or mount "
@@ -697,13 +699,14 @@ def cmd_serve(args: argparse.Namespace) -> int:
     archive = archive_from_args(args)
     public = urlsplit(archive.public_url)
     port = args.port or public.port or (443 if public.scheme == "https" else 80)
-    if public.scheme == "https":
+    tls = bool(args.ssl_certfile)
+    if public.scheme == "https" and not tls:
         print(
             f"{PROG}: the public url is https: this process serves plain HTTP, so terminate "
-            "TLS 1.3 with X25519MLKEM768 (spec §7.7) in front of it",
+            "TLS 1.3 with X25519MLKEM768 (spec §7.7) in front of it, or pass --ssl-certfile",
             file=sys.stderr,
         )
-    elif args.host not in ("127.0.0.1", "localhost", "::1"):
+    elif not tls and args.host not in ("127.0.0.1", "localhost", "::1"):
         print(
             f"{PROG}: warning: listening on {args.host} without TLS; publish the port on "
             "this computer's loopback address only",
@@ -726,11 +729,19 @@ def cmd_serve(args: argparse.Namespace) -> int:
         f"{archive.public_url}/<tenant>/{ARCHIVE_SEGMENT} (listening on {args.host}:{port}; "
         f"data in {archive.data_dir})"
     )
-    server = uvicorn.Server(
-        uvicorn.Config(
-            asgi(archive), host=args.host, port=port, log_level=args.log_level, lifespan="on"
+    try:
+        server = uvicorn_server(
+            asgi(archive),
+            host=args.host,
+            port=port,
+            certfile=args.ssl_certfile,
+            keyfile=args.ssl_keyfile,
+            log_level=args.log_level,
+            lifespan="on",
         )
-    )
+    except (TransportSecurityError, OSError, ssl.SSLError) as e:
+        stop.set()
+        raise CLIError(f"cannot serve TLS: {e}") from e
     try:
         server.run()
     finally:
@@ -817,6 +828,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     serve.add_argument("--host", default="127.0.0.1", help="listen address (default 127.0.0.1)")
     serve.add_argument("--port", type=int, help="listen port (default: the public url's)")
+    serve.add_argument(
+        "--ssl-certfile",
+        metavar="PATH",
+        help="serve TLS 1.3 with X25519MLKEM768 only (spec §7.7) with this certificate "
+        "chain (PEM); without it, plain HTTP for this computer's loopback address",
+    )
+    serve.add_argument("--ssl-keyfile", metavar="PATH", help="its private key (PEM)")
     serve.add_argument(
         "--immutable",
         action="store_true",

@@ -526,3 +526,65 @@ def test_atp_archive_serves_uploads_and_challenges_over_http(tmp_path):
             process.terminate()
             process.wait(timeout=20)
     assert exchange.rejected == []
+
+
+def test_atp_archive_serves_tls_with_ml_kem_only(tmp_path):
+    """``atp-archive serve --ssl-certfile`` as a process: TLS 1.3 with X25519MLKEM768
+    for the SDK's client, the alert insufficient_security for a classical client
+    (spec §7.7)."""
+    pytest.importorskip("uvicorn")
+    import socket
+    import ssl
+
+    from atp.core.transport import pq_ssl_context
+    from tests._tls import write_certificate
+
+    from ._served import free_port
+
+    key, cert = write_certificate(tmp_path)
+    port = free_port()
+    public = f"https://localhost:{port}"
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "atp.construct.archive_local",
+            "serve",
+            "--data-dir",
+            str(tmp_path / "data"),
+            "--public-url",
+            public,
+            "--exchange-url",
+            "http://127.0.0.1:9",
+            "--ssl-certfile",
+            cert,
+            "--ssl-keyfile",
+            key,
+            "--log-level",
+            "warning",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        verify = pq_ssl_context(cafile=cert)
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                if httpx.get(f"{public}/healthz", timeout=2, verify=verify).status_code == 200:
+                    break
+            except httpx.HTTPError:
+                pass
+            if process.poll() is not None or time.monotonic() > deadline:
+                raise AssertionError(f"atp-archive did not start: {process.stdout.read()}")
+            time.sleep(0.1)
+        classical = ssl.create_default_context(cafile=cert)
+        classical.set_groups("X25519:secp256r1")
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
+            with pytest.raises(ssl.SSLError) as caught:
+                classical.wrap_socket(raw, server_hostname="localhost")
+        assert caught.value.reason == "TLSV1_ALERT_INSUFFICIENT_SECURITY"
+    finally:
+        process.terminate()
+        process.wait(timeout=20)

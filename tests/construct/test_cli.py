@@ -361,10 +361,26 @@ class _FakeUvicorn(types.ModuleType):
         self.Server = Server
 
 
+class _FakeServer:
+    started = True
+
+    def __init__(self, **kwargs: Any) -> None:
+        self.kwargs = kwargs
+
+    def run(self) -> None:
+        pass
+
+
 def test_serve_runs_uvicorn_with_tls_settings(workdir, monkeypatch, capsys) -> None:
     assert init() == 0
-    fake = _FakeUvicorn()
-    monkeypatch.setitem(sys.modules, "uvicorn", fake)
+    monkeypatch.setitem(sys.modules, "uvicorn", _FakeUvicorn())
+    servers: list[_FakeServer] = []
+
+    def server(app: Any, **kwargs: Any) -> _FakeServer:
+        servers.append(_FakeServer(app=app, **kwargs))
+        return servers[-1]
+
+    monkeypatch.setattr(cli, "uvicorn_server", server)
     assert (
         run(
             "serve",
@@ -379,14 +395,22 @@ def test_serve_runs_uvicorn_with_tls_settings(workdir, monkeypatch, capsys) -> N
         )
         == 0
     )
-    (config_,) = fake.configs
-    assert config_.kwargs["host"] == "0.0.0.0" and config_.kwargs["port"] == 8443
-    assert config_.kwargs["ssl_certfile"] == "cert.pem"
-    assert config_.kwargs["lifespan"] == "on"
-    assert config_.ssl.minimum_version == ssl.TLSVersion.TLSv1_3
+    (served,) = servers
+    assert served.kwargs["host"] == "0.0.0.0" and served.kwargs["port"] == 8443
+    assert served.kwargs["certfile"] == "cert.pem" and served.kwargs["keyfile"] == "key.pem"
+    assert served.kwargs["lifespan"] == "on"
     captured = capsys.readouterr()
     assert "https://0.0.0.0:8443/" in captured.out
     assert "warning" not in captured.err
+
+
+def test_serve_refuses_tls_without_ml_kem(workdir, monkeypatch, capsys) -> None:
+    """The strict context is built before listening: no ML-KEM, no server."""
+    assert init() == 0
+    monkeypatch.setitem(sys.modules, "uvicorn", _FakeUvicorn())
+    monkeypatch.setattr("atp.core.tls_server.ssl.OPENSSL_VERSION_INFO", (3, 0, 16, 0, 0))
+    assert run("serve", "--ssl-certfile", "cert.pem", "--ssl-keyfile", "key.pem") == 1
+    assert "OpenSSL" in capsys.readouterr().err
 
 
 def test_serve_warns_on_plain_http_beyond_this_host(workdir, monkeypatch, capsys) -> None:
@@ -407,12 +431,6 @@ def test_serve_refuses_the_aws_backend(workdir, capsys) -> None:
     assert init("--backend", "aws") == 0
     assert run("serve") == 1
     assert "deploy-info" in capsys.readouterr().err
-
-
-def test_harden_server_tls() -> None:
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    cli.harden_server_tls(context)
-    assert context.minimum_version == ssl.TLSVersion.TLSv1_3
 
 
 # -- local servers and the Proof archive ------------------------------------------
