@@ -27,8 +27,9 @@ the cloud, a tenant accepts a Proof from a system whose record at the Exchange i
 active with the tenant's ``archive_url`` as its ``url``; the Exchange guarantees that
 only the tenant's organization registers that address.
 
-**The Exchange credential.** A v0.3 Exchange serves key histories and system records
-only with a credential (spec §4.6), and the archive reads both to verify every upload
+**The Exchange credential.** An Exchange may serve key histories and system records
+only with its credential (an Exchange MAY require one, spec §4.6; the AIquilibria
+Exchange does), and the archive reads both to verify every upload
 and Challenge. Each tenant reads with its own organization's key, the
 ``exchange_api_key`` its creator gave (admin API, or ``tenant add
 --exchange-api-key-file``), kept in ``exchange-api-key`` (mode 0600) beside

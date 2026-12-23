@@ -277,7 +277,8 @@ class ChallengeHandler:
         except SignedRequestError as e:
             if isinstance(e, IssuerKeysUnreadableError):
                 # Not transient: this system cannot read keys at its Exchange (no
-                # credential, or a refused one, spec v0.3 §4.6). Refused, never
+                # credential where the Exchange requires one, or a refused one, spec
+                # v0.3 §4.6). Refused, never
                 # answered unverified.
                 logger.error(f"Cannot verify the Challenge: {e}")
                 return _error(

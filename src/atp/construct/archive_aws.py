@@ -21,11 +21,13 @@ nothing else. It cannot delete a Proof or a version of one, and no one can befor
 the retention date. It holds no signing key. It reads the Exchange with one API key,
 the organization's archive credential, a ``SecureString`` the Exchange writes at
 ``/atp/archive/exchange-api-key`` (``ATP_API_KEY_PARAMETER``; the role may get that
-parameter and no other): a v0.3 Exchange serves key histories and system records only
-with a credential (spec §4.6). Without it the archive starts, logs the error, and
+parameter and no other): the AIquilibria Exchange serves key histories and system
+records only with its credential (an Exchange MAY require one, spec §4.6). Without it the archive starts, logs the error, and
 refuses every upload and Challenge (503, ``-32005``), reading the parameter again at
-the next invocation; with it, again every ``ATP_PARAMETER_CACHE_SECONDS`` (a rotated
-key is picked up).
+the next invocation; with it, again every ``ATP_PARAMETER_CACHE_SECONDS``, and at once when the Exchange
+refuses the key it holds: the Exchange rotates the key by writing the parameter and
+then revoking the previous key, and the invocation the previous key fails for is
+answered again with the key read anew. No redeployment is needed.
 
 The container image is the Construct's; this module is the archive function's entry
 point (``python -m atp.construct.archive_aws``), a client of the Lambda Runtime API
@@ -189,6 +191,7 @@ def _instance() -> ArchiveService:
     ttl = float(os.environ.get("ATP_PARAMETER_CACHE_SECONDS", "300"))
     stale = _service is not None and (
         not getattr(_service.exchange, "has_credential", True)
+        or getattr(_service.exchange, "refused", False)
         or (bool(os.environ.get("ATP_API_KEY_PARAMETER")) and now - _built_at >= ttl)
     )
     if _service is None or stale:
@@ -197,9 +200,27 @@ def _instance() -> ArchiveService:
     return _service
 
 
+async def _answer(event: Any) -> dict[str, Any]:
+    """
+    Answer an event with this instance's archive. When the Exchange refused the key
+    the archive held (the Exchange rotated it: it writes the new key to the parameter
+    before it revokes the old one), the parameter is read again and the event answered
+    once more: a refused request stored nothing and recorded no nonce, as the archive
+    verifies before it writes.
+    """
+    service = _instance()
+    result = await handle_event(event, service)
+    if getattr(service.exchange, "refused", False) and os.environ.get("ATP_API_KEY_PARAMETER"):
+        logger.warning("The Exchange refused the archive's API key; reading the parameter again")
+        service = _instance()
+        if getattr(service.exchange, "has_credential", False):
+            result = await handle_event(event, service)
+    return result
+
+
 def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     """A Lambda entry point for a managed Python runtime (the image uses ``main``)."""
-    return asyncio.run(handle_event(event, _instance()))
+    return asyncio.run(_answer(event))
 
 
 async def run(
@@ -215,7 +236,10 @@ async def run(
         invocation = await api.next()
         served += 1
         try:
-            result = await handle_event(invocation.event, service or _instance())
+            if service is not None:
+                result = await handle_event(invocation.event, service)
+            else:
+                result = await _answer(invocation.event)
             await api.respond(invocation.request_id, json.dumps(result).encode())
         except Exception as e:
             logger.exception(f"Invocation {invocation.request_id} failed")

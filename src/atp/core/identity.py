@@ -332,7 +332,7 @@ class KeyResolver(Protocol):
     system, ``ATPUnrecognizedExchangeError`` for a DID at an Exchange the resolver
     does not serve (``ATPForeignExchangeError`` when it recognizes that Exchange but
     holds no credential for it), ``ATPCredentialRequiredError`` when the resolver's
-    Exchange refuses its credential or it holds none (spec v0.3 §4.6), and another
+    Exchange requires a credential and refuses it or gets none (spec v0.3 §4.6), and another
     ``ATPError`` when the Exchange cannot be reached.
     """
 
@@ -359,8 +359,8 @@ class ExchangeResolver:
     and nothing is resolved without it.
 
     A system of another recognized Exchange cannot be resolved: this resolver holds
-    no credential for that Exchange, and a v0.3 Exchange serves no key history to
-    one who has none. Its key history and record raise ``ATPForeignExchangeError``
+    no credential for that Exchange and reads keys at its own Exchange only (reads
+    between Exchanges belong to spec §16). Its key history and record raise ``ATPForeignExchangeError``
     (an ``ATPUnrecognizedExchangeError``, refused with -32004) without a request, so
     its signatures are refused as unverifiable rather than accepted; public reads
     between Exchanges belong to interoperation (§16). A DID whose host is not a
@@ -445,9 +445,9 @@ class ExchangeResolver:
         if not own:
             raise ATPForeignExchangeError(
                 f"cannot read the {what} of {did}: it is a system of another Exchange, "
-                "and this verifier holds no credential for it; a v0.3 Exchange serves "
-                "keys and system records only with its own credential (spec §4.6, §16), "
-                "so its signatures cannot be verified here"
+                "for which this verifier holds no credential; it reads keys and system "
+                "records at its own Exchange only (reads between Exchanges belong to "
+                "spec §16), so its signatures cannot be verified here"
             )
         return system_id
 

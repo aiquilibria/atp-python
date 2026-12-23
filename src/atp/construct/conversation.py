@@ -867,8 +867,9 @@ class Conversations:
             try:
                 keys = await self._exchange_keys()
             except ATPCredentialRequiredError:
-                # The grant cannot be verified without the Exchange's keys, which a
-                # v0.3 Exchange serves only with the Construct's API key (§11.4).
+                # The grant cannot be verified without the Exchange's keys, which this
+                # Exchange serves only with its credential (an Exchange MAY require
+                # it, §4.6, §11.4), and it refused the Construct's API key.
                 logger.error(
                     "The Exchange refused the Construct's API key reading its "
                     "countersignature keys: no grant can be verified"

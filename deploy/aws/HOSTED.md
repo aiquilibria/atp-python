@@ -968,8 +968,8 @@ Construct's own address and nothing else),
 **The grant.** The console opens `<Url>/conversation/#grant=<grant>`; the page hands
 the grant over once. It is `base64url(claims_json) "." base64url(signature)`,
 unpadded, the signature ML-DSA-65 by the Exchange's key (`GET <ExchangeUrl>/api/v1/exchange/keys`,
-read with the Construct's API key, since a v0.3 Exchange serves its keys only with a
-credential, spec §11.4; cached five minutes and read again for a `kid` not listed; a key
+read with the Construct's API key, since the AIquilibria Exchange serves its keys only
+with its credential (an Exchange MAY require one, spec §4.6, §11.4); cached five minutes and read again for a `kid` not listed; a key
 the Exchange refuses opens no page session, `503` `not_serving`) over
 `"aiquilibria-conversation-grant/v1\n"` and `claims_json`, which must be the claims'
 canonical JSON. The Construct refuses (`401`) a grant whose form or signature fails, whose
@@ -1250,10 +1250,10 @@ Errors are the codes of §12.2, with HTTP `200`. `-32002` (expired) is told from
 (never existed) by the archive's own record of each Proof it stored, which outlives the
 Proof by 90 days; after that, and for a Task it holds no record of, by the target's
 commit at the Exchange (sketch `timestamp` plus the registered `proof_ttl_seconds`),
-for systems registered with this archive as their `url`. The Exchange serves commits
-only with credentials today, and the archive has none, so this second lookup answers
-only where the Exchange serves `GET /systems/{id}/tasks/{task_id}/commit` without
-authentication; otherwise such a Task is reported as `-32001`. A Challenge addressed to
+for systems registered with this archive as their `url`, read with the archive's
+Exchange credential (`GET /systems/{id}/tasks/{task_id}/commit` is in the scope of the
+key the Exchange issues it); without a credential, or when the Exchange does not serve
+the commit, such a Task is reported as `-32001`. A Challenge addressed to
 no system of the organization's Exchange is refused with `-32006` (audience); one
 addressed to a system with nothing stored here, `-32001`.
 
@@ -1340,8 +1340,9 @@ no member's key admits it) may:
 
 It has no signing key, and no other parameter.
 
-**The archive's Exchange credential.** A v0.3 Exchange serves a system's key history,
-DID document, and record only with a credential (spec §4.6), and the archive reads all
+**The archive's Exchange credential.** The AIquilibria Exchange serves a system's key
+history, DID document, and record only with its credential (whether to require one is
+an Exchange's choice, spec §4.6), and the archive reads all
 three to verify every upload and Challenge. Its credential is an Exchange API key of the
 organization, which **the Exchange writes** as the `SecureString` parameter
 `/atp/archive/exchange-api-key` (the organization template's output
@@ -1349,12 +1350,23 @@ organization, which **the Exchange writes** as the `SecureString` parameter
 template never holds a secret), in the organization's account, with the AWS managed key
 `aws/ssm`, when it provisions the organization unit, and again when it rotates the key.
 Least privilege: the key is used for reads only (key histories, records, and the
-archive's own commit lookups of `GET /systems/{id}/tasks/{task_id}/commit`); an Exchange
-that can scope a key should issue one that reads and does nothing else, and one that is
-not a member's personal key (the archive acts for the organization, and a member who
-leaves must not take the archive's access along). The function reads the parameter when
-an instance starts and again every `ATP_PARAMETER_CACHE_SECONDS` (default 300), so a
-rotated key is picked up within five minutes; it never logs the key.
+archive's own commit lookups of `GET /systems/{id}/tasks/{task_id}/commit`). The
+AIquilibria Exchange issues a key the organization owns, not a member (a member who
+leaves does not take the archive's access along), scoped to exactly those reads (a
+system's DID document, key history, and record, the Exchange's countersignature keys,
+and a commit by system and Task) and refused (`403`) on every other route, writes it
+here when it sets up the organization unit (and for an organization whose archive
+predates it, when the Exchange starts), and issues another when the archive's key is
+missing or refused, or when an owner or admin rotates it.
+
+**Rotation without redeployment.** The function reads the parameter when an instance
+starts, again every `ATP_PARAMETER_CACHE_SECONDS` (default 300), and at once when the
+Exchange refuses the key it holds (`401` or `403`). The Exchange rotates by writing the
+new key to the parameter first and revoking the previous key after, so a warm instance's
+first read with the previous key is refused, the instance reads the parameter again, and
+it answers the same invocation with the new key (a refused upload stored nothing and a
+refused Challenge recorded no nonce: the archive verifies before it writes). No
+redeployment and no wait for the cache. It never logs the key.
 
 Until the parameter exists, or while the Exchange refuses the key, the archive refuses
 every upload and every Challenge it cannot verify, with `503` and `-32005`, and logs why;

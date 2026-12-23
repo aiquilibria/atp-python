@@ -96,9 +96,9 @@ class ATPAuthError(ATPError):
 class ATPCredentialRequiredError(ATPAuthError):
     """
     A read the Exchange serves only with a credential was made without one, or the
-    Exchange refused the credential (401). In v0.3 a system's DID document, key
-    history, and metadata are read with an Exchange credential (spec §4.6, §12.1):
-    a verifier that cannot read a key cannot verify the signature, and refuses.
+    Exchange refused the credential (401). An Exchange MAY require its credential for
+    a system's DID document, key history, and metadata (spec §4.6, §12.1); where it
+    does, a verifier that cannot read a key cannot verify the signature, and refuses.
     """
 
     pass

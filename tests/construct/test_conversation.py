@@ -425,8 +425,8 @@ async def test_a_page_session_from_a_grant_and_the_grants_refused(world, clock):
 async def test_the_exchanges_keys_are_read_with_the_constructs_credential(
     world, platform, router, clock
 ):
-    """Spec v0.3 §11.4: the Exchange serves its countersignature keys only with a
-    credential. The Construct reads them with its API key; when the Exchange refuses
+    """Spec v0.3 §4.6, §11.4: an Exchange MAY serve its countersignature keys only with
+    its credential, and this one does. The Construct reads them with its API key; when the Exchange refuses
     it, no grant is verified and no page session opens (503), never one unverified."""
     before = len(router.requests)
     assert await Page(world).open(sign_grant(**claims_for(clock()))) == 204

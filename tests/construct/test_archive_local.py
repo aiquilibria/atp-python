@@ -644,7 +644,10 @@ async def test_a_tenant_without_a_credential_refuses_what_it_cannot_verify(local
         await uploader(who, "bare").put(task_id, raw)
     assert "503" in str(refused.value) and refused.value.retryable
     assert not (local.data_dir / "tenants" / "bare" / "objects" / "proofs").exists()
-    assert not [r for r in router.requests[before:] if r.url.host == "exchange.test"]
+    # Its reads carry no credential, and this Exchange (as the AIquilibria Exchange)
+    # refuses them: requiring one is the Exchange's choice (spec §4.6).
+    sent = [r for r in router.requests[before:] if r.url.host == "exchange.test"]
+    assert sent and not [r for r in sent if "authorization" in r.headers]
     # Given its key, it stores.
     local.create_tenant("bare", 31, api_key=ACME_KEY)
     await uploader(who, "bare").put(task_id, raw)

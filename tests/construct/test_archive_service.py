@@ -941,9 +941,10 @@ async def test_the_archive_reads_with_its_own_credential(archive, router, constr
 async def test_without_a_credential_nothing_is_verified_or_stored(
     stores, router, clock, exchange, construct, challenger
 ):
-    """An archive without an Exchange credential refuses every upload and Challenge
-    (503, -32005): it never stores or answers what it cannot verify, and sends no
-    request it knows the Exchange refuses."""
+    """An archive without an Exchange credential, at an Exchange that requires one for
+    these reads (as the AIquilibria Exchange does), refuses every upload and Challenge
+    (503, -32005): it never stores or answers what it cannot verify. Its reads carry no
+    credential, and the Exchange refuses them."""
     assert PublicExchange is ExchangeReader  # the former name
     service = ArchiveService(
         ArchiveSettings(url=URL, retention_seconds=RETENTION_DAYS * 86400),
@@ -963,7 +964,36 @@ async def test_without_a_credential_nothing_is_verified_or_stored(
     answer = await archive.challenge(challenger, construct.did, task_id)
     assert answer["error"]["code"] == -32005
     assert "cannot read" in answer["error"]["data"]["reason"]
-    assert not [r for r in router.requests[before:] if r.url.host == "exchange.test"]
+    sent = [r for r in router.requests[before:] if r.url.host == "exchange.test"]
+    assert sent and not [r for r in sent if "authorization" in r.headers]
+    assert exchange.unauthorized
+
+
+async def test_without_a_credential_an_open_exchange_is_read(
+    stores, router, clock, exchange, construct, challenger
+):
+    """Whether an Exchange requires its credential for key histories and system records
+    is its choice (spec §4.6, an Exchange MAY): at one that serves them openly, an
+    archive without a credential verifies, stores, and answers."""
+    exchange.open_reads = True
+    service = ArchiveService(
+        ArchiveSettings(url=URL, retention_seconds=RETENTION_DAYS * 86400),
+        ExchangeReader(EXCHANGE),
+        S3ObjectStore(BUCKET, client=stores["s3"], kms_key_id=KMS_KEY),
+        DynamoKeyValueStore(TABLE, client=stores["dynamodb"], clock=clock, prefix="archive#"),
+        clock=clock,
+    )
+    archive = Archive(service, stores, clock)
+    router.mount(HOST, archive)
+    before = len(router.requests)
+    task_id = new_task_id()
+    status, _ = await archive.put(construct, task_id, proof_bytes(construct, task_id))
+    assert status == 201
+    answer = await archive.challenge(challenger, construct.did, task_id)
+    assert "result" in answer
+    sent = [r for r in router.requests[before:] if r.url.host == "exchange.test"]
+    assert sent and not [r for r in sent if "authorization" in r.headers]
+    assert not exchange.unauthorized
 
 
 async def test_a_refused_credential_is_not_an_outage(archive, exchange, construct, challenger):
@@ -1186,6 +1216,60 @@ async def test_function_reads_its_api_key_from_parameter_store(
     assert archive_aws._instance().exchange.has_credential
     first = archive_aws._instance()
     assert archive_aws._instance() is first and len(built) == 2
+
+
+async def test_function_reads_a_rotated_key_without_redeployment(
+    stores, router, exchange, construct, local_agent, monkeypatch, caplog
+):
+    """The Exchange rotates the archive's key by writing the parameter, then revoking
+    the previous key. A warm instance still holds the previous key; the first read the
+    Exchange refuses makes it read the parameter again and answer the same invocation
+    with the new key, without waiting for ATP_PARAMETER_CACHE_SECONDS or a redeployment.
+    Neither key is logged."""
+    ssm = boto3.client("ssm", region_name=REGION)
+    name = "/atp/archive/exchange-api-key"
+    env = {k: v for k, v in ENV.items() if k != "ATP_API_KEY"} | {
+        "ATP_API_KEY_PARAMETER": name,
+        "ATP_PARAMETER_CACHE_SECONDS": "3600",
+    }
+    monkeypatch.delenv("ATP_API_KEY", raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(archive_aws, "_service", None)
+    ssm.put_parameter(Name=name, Value="archive-key-1", Type="SecureString")
+    exchange.api_keys = {"archive-key-1"}
+    clock = Clock()
+
+    task_id = new_task_id()
+    proof = proof_bytes(construct, task_id)
+    url, headers = upload(construct, task_id, proof, clock)
+    answer = await archive_aws._answer(proxy_event("PUT", httpx.URL(url).path, headers, proof))
+    assert answer["statusCode"] == 201
+    first = archive_aws._service
+
+    # Rotation: the parameter first, then the previous key is refused.
+    ssm.put_parameter(Name=name, Value="archive-key-2", Type="SecureString", Overwrite=True)
+    exchange.api_keys = {"archive-key-2"}
+    before = len(router.requests)
+    task_id = new_task_id()
+    proof = proof_bytes(local_agent, task_id)  # another uploader: its keys are read now
+    url, headers = upload(local_agent, task_id, proof, clock)
+    answer = await archive_aws._answer(proxy_event("PUT", httpx.URL(url).path, headers, proof))
+    assert answer["statusCode"] == 201
+    assert archive_aws._service is not first and first.exchange.refused
+    sent = [r for r in router.requests[before:] if r.url.host == "exchange.test"]
+    assert sent[0].headers["authorization"] == "Bearer archive-key-1"
+    assert sent[-1].headers["authorization"] == "Bearer archive-key-2"
+    assert "archive-key-1" not in caplog.text and "archive-key-2" not in caplog.text
+
+    # A key that is revoked and not replaced is refused once more, and stays so.
+    exchange.api_keys = set()
+    task_id = new_task_id()
+    proof = proof_bytes(construct, task_id)
+    url, headers = upload(construct, task_id, proof, clock)
+    monkeypatch.setattr(archive_aws, "_service", None)
+    answer = await archive_aws._answer(proxy_event("PUT", httpx.URL(url).path, headers, proof))
+    assert answer["statusCode"] == 503
 
 
 async def test_function_from_its_environment(stores, router, exchange, construct, challenger):

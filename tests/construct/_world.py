@@ -64,10 +64,13 @@ class FakeExchange:
         self.down = False  # answer every commit with 503
         self.rejected: list[str] = []
         self.key_proofs: set[str] = set()
-        # Spec v0.3 §4.6, §11.4: a system's record, DID document, and key history, and
-        # the Exchange's countersignature keys, are served only with a credential.
-        # ``api_keys`` None accepts any bearer key; a set accepts only those.
+        # Spec v0.3 §4.6, §11.4: an Exchange MAY serve a system's record, DID document,
+        # and key history, and its countersignature keys, only with its credential; this
+        # one does, as the AIquilibria Exchange does, unless ``open_reads`` (an Exchange
+        # that serves them without one). ``api_keys`` None accepts any bearer key; a
+        # set accepts only those.
         self.api_keys: set[str] | None = None
+        self.open_reads = False
         self.unauthorized: list[str] = []  # paths refused for want of a credential
         self.exchange_keys: list[dict[str, Any]] = []  # JWKs served at /exchange/keys
 
@@ -93,7 +96,7 @@ class FakeExchange:
         if request.method == "GET" and (
             parts == ["exchange", "keys"] or (parts[0] == "systems" and len(parts) >= 2)
         ):
-            if not self.authorized(request):
+            if not self.open_reads and not self.authorized(request):
                 self.unauthorized.append(path)
                 return _json(401, {"error": "an API key is required"})
         if parts == ["exchange", "keys"]:

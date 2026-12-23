@@ -11,10 +11,11 @@ with the DID ``did:web:<slug>.<parent>:archive``. It holds no signing key: every
 answer is either a status or a stored Proof, which the challenger verifies against
 the committed Proof Sketch. It holds one Exchange API key, the organization's
 archive credential (``ExchangeReader``), with which it reads what it verifies: the
-uploaders' and challengers' key histories and system records, which a v0.3 Exchange
-serves only with a credential (spec §4.6). Without that credential the archive
-refuses every upload and Challenge it cannot verify (503, ``-32005``); it never
-accepts one unverified. See ``HOSTED.md`` for how the Exchange delivers it.
+uploaders' and challengers' key histories and system records, which an Exchange may
+serve only with its credential (an Exchange MAY require one, spec §4.6; the
+AIquilibria Exchange does). It sends the credential it holds, and reads without one
+when it holds none; where the Exchange then refuses, the archive refuses every upload
+and Challenge it cannot verify (503, ``-32005``); it never accepts one unverified. See ``HOSTED.md`` for how the Exchange delivers it.
 
 ==============================  =====================================================
 ``PUT {url}/proofs/{task_id}``  store a Proof (the upload of ``HttpProofArchive`` and
@@ -37,7 +38,7 @@ runs the receiver checks of §7.5 and then requires that
 - ``iss`` is a system of this organization: registered at the organization's
   Exchange, not deprecated, and with this archive as its registered ``url`` (its
   challenge address). The archive reads this from the system's record
-  (``GET /systems/{id}``, read with the archive's credential, §4.6, §12.1); see
+  (``GET /systems/{id}``, read with the archive's credential where it has one, §4.6, §12.1); see
   ``HOSTED.md`` for what the Exchange guarantees about that ``url``;
 - the Proof's ``storage.expires_at`` is within the archive's retention.
 
@@ -198,9 +199,9 @@ class ArchiveSettings:
 
 
 NO_CREDENTIAL = (
-    "the archive holds no Exchange credential: a v0.3 Exchange serves key histories and "
-    "system records only with one (spec §4.6), so nothing can be verified; give the "
-    "archive its organization's archive API key"
+    "the archive holds no Exchange credential and its Exchange serves key histories and "
+    "system records only with one (an Exchange MAY require it, spec §4.6), so nothing "
+    "can be verified; give the archive its organization's archive API key"
 )
 
 
@@ -210,8 +211,11 @@ class ExchangeReader(ATPClient):
     records (spec §4.6, §12.1), read with ``api_key``, the archive's Exchange
     credential (``Authorization: Bearer <api_key>``). It holds no signing key.
 
-    Without ``api_key`` it sends nothing: every read raises
-    ``ATPCredentialRequiredError``, and the archive refuses what it cannot verify.
+    Without ``api_key`` it reads without a credential: an Exchange that serves these
+    reads openly answers them (whether it requires its credential is the Exchange's
+    choice, spec §4.6), and one that requires it (the AIquilibria Exchange) refuses
+    them (401), which raises ``ATPCredentialRequiredError``: the archive then refuses
+    what it cannot verify.
 
     ``system_uri_base``: the base of the Exchange's System URIs (and so of its
     systems' DIDs) when it differs from ``exchange_url``.
@@ -240,6 +244,9 @@ class ExchangeReader(ATPClient):
         self._base = (system_uri_base or exchange_url).rstrip("/")
         self._public: httpx.AsyncClient | None = None
         self._public_loop: asyncio.AbstractEventLoop | None = None
+        # Set once the Exchange refuses the key (401, 403): it was revoked or
+        # rotated, and whoever built this reader may read the key again.
+        self.refused = False
 
     def __repr__(self) -> str:  # never the key
         return (
@@ -272,8 +279,6 @@ class ExchangeReader(ATPClient):
             await self._public.aclose()
 
     def _get_client(self) -> httpx.AsyncClient:
-        if self._api_key is None:
-            raise ATPCredentialRequiredError(NO_CREDENTIAL)
         try:
             loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
         except RuntimeError:
@@ -284,10 +289,31 @@ class ExchangeReader(ATPClient):
                 base_url=url,
                 timeout=self.config.commit_timeout,
                 verify=self.tls_verify(url),
-                headers={"Authorization": f"Bearer {self._api_key}"},
+                headers={"Authorization": f"Bearer {self._api_key}"} if self._api_key else {},
+                event_hooks={"response": [self._note_refusal]},
             )
             self._public_loop = loop
         return self._public
+
+    async def _note_refusal(self, response: httpx.Response) -> None:
+        if response.status_code in (401, 403):
+            self.refused = True
+
+    async def _get_json(self, path: str, what: str) -> Any:
+        try:
+            return await super()._get_json(path, what)
+        except ATPCredentialRequiredError:
+            if self._api_key is None:
+                raise ATPCredentialRequiredError(NO_CREDENTIAL) from None
+            raise
+
+    async def get_system(self, system_id: str) -> Any:
+        try:
+            return await super().get_system(system_id)
+        except ATPCredentialRequiredError:
+            if self._api_key is None:
+                raise ATPCredentialRequiredError(NO_CREDENTIAL) from None
+            raise
 
     async def get_public_system(self, system_uri: str) -> Any:
         raise ATPCredentialRequiredError(

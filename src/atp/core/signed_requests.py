@@ -145,7 +145,8 @@ class IssuerResolutionUnavailableError(SignedRequestError):
 class IssuerKeysUnreadableError(IssuerResolutionUnavailableError):
     """
     The receiver cannot read the keys or record of ``iss`` at its Exchange: it holds
-    no Exchange credential, or the Exchange refused it (spec v0.3 §4.6). A key the
+    no Exchange credential where the Exchange requires one, or the Exchange refused
+    it (an Exchange MAY require its credential for these reads, spec v0.3 §4.6). A key the
     receiver cannot read is a signature it cannot verify, so the request is refused
     (-32005); unlike an unreachable Exchange, a retry does not help until the
     receiver's credential is fixed.

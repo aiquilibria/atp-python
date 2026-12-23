@@ -86,18 +86,24 @@ A tenant: `{"name", "archive_url", "archive_did", "upstream_host", "retention_da
 Exchange API key (never the key). `GET /healthz` needs no token and answers
 `{"ok": true}`.
 
-**The tenant's Exchange credential.** A v0.3 Exchange serves a system's key history, DID
-document, and record only with a credential (spec §4.6), and the archive reads them to
+**The tenant's Exchange credential.** The AIquilibria Exchange serves a system's key
+history, DID document, and record only with its credential (whether to require one is
+an Exchange's choice, spec §4.6), and the archive reads them to
 verify every upload and Challenge. **The Exchange passes the organization's API key as
 `exchange_api_key`** in the `PUT` that creates the tenant (and again in a `PUT` when it
 rotates the key). The archive keeps it in `<data-dir>/tenants/<tenant>/exchange-api-key`
 (mode `0600`), never in `tenant.json`, never in an answer, never in its logs, and reads
 the Exchange for that tenant with it alone: one organization's key never serves another
 organization's archive. Least privilege: the key is used only to read (key histories,
-system records, and the tenant's own commit lookups); an Exchange that can scope keys
-should issue one that reads and does nothing else, and not a member's personal key. A
-tenant without a key refuses every upload and Challenge with `503` and `-32005` (it never
-stores or answers anything unverified) until it is given one.
+system records, and the tenant's own commit lookups). The AIquilibria Exchange's local
+hosting provider passes a key the organization owns, not a member, scoped to exactly
+those reads (refused, `403`, on every other route of the Exchange): in the `PUT` of the
+run that sets up the tenant, for a tenant that predates it when the Exchange starts, and
+again when the tenant reports no key (`exchange_credential` false), when the key is
+refused, or when an owner or admin rotates it. The archive reads the key file again on
+each request, so a rotated key is used at once. A tenant without a key refuses every
+upload and Challenge with `503` and `-32005` (it never stores or answers anything
+unverified) until it is given one.
 
 The admin API is not ATP traffic. It is meant for the Exchange on the same computer
 (or the same container network); do not publish the port beyond the loopback address.

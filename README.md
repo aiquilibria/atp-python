@@ -145,17 +145,21 @@ See [`examples`](https://github.com/aiquilibria/atp-examples) for a complete Fas
 | `atp.construct` | Construct runtime: attached servers at one MCP endpoint each, access by UCAN delegation or token, every use recorded (spec §4.3, §8.5) |
 | `atp.adapters.base` | `FrameworkAdapter` — the extension point for framework integrations |
 
-### Reading keys needs a credential (spec v0.3 §4.6, §11.4)
+### Reading keys, with the credential you have (spec v0.3 §4.6, §11.4)
 
-An Exchange serves a system's DID document (`/systems/{id}/did.json`), key history
+An Exchange MAY serve a system's DID document (`/systems/{id}/did.json`), key history
 (`/systems/{id}/keys`), and metadata (`/systems/{id}`), and its own countersignature keys
-(`/exchange/keys`), only with a credential. Every verifier in the SDK reads them with the
-API key of its `ATPClient` (`Authorization: Bearer <key>`): `ExchangeResolver` (signed
+(`/exchange/keys`), only with its credential; whether it does is the Exchange's choice
+(the AIquilibria Exchange does). Every verifier in the SDK reads them with the API key of
+its `ATPClient` (`Authorization: Bearer <key>`), and so works against an Exchange that
+serves them openly as well as one that requires the key; the Proof archive's reader
+(`ExchangeReader`) sends the key it holds, and reads without one when it has none: `ExchangeResolver` (signed
 requests, delegation chains and the "is a registered Construct" check, Challenges),
 `ATPClient.verify_assessment`, countersignature and grant verification. Nothing is
 accepted unverified:
 
-- a key the Exchange refuses (`401`) raises `ATPCredentialRequiredError` (an
+- a key the Exchange refuses, or a read without one at an Exchange that requires it
+  (`401`), raises `ATPCredentialRequiredError` (an
   `ATPAuthError`); a signed request or Challenge whose keys cannot be read is refused
   (`-32005`, `IssuerKeysUnreadableError`);
 - a system of another Exchange cannot be verified, since the verifier holds no

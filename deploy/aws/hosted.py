@@ -47,8 +47,9 @@ asset or bootstrap stack is referenced (the runtime image comes from ``ImageUri`
   too, and put them with a retention date, use that key through S3, and get and put
   items ``archive#…`` of
   the table, and get one parameter, the organization's archive credential
-  ``/atp/archive/exchange-api-key`` (a ``SecureString`` the Exchange writes: a v0.3
-  Exchange serves key histories and system records only with a credential, §4.6); it
+  ``/atp/archive/exchange-api-key`` (a ``SecureString`` the Exchange writes: the
+  AIquilibria Exchange serves key histories and system records only with its credential,
+  as an Exchange MAY require, §4.6); it
   deletes nothing, and it holds no signing key.
 
 ``UserStack`` (``atp-user.template.json``), one per member who hosts Constructs:

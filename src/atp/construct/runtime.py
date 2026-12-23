@@ -2215,9 +2215,9 @@ class Construct:
 
         Raises:
             _UnverifiableError: the caller is a system of another Exchange (recognized
-                or not): this Construct holds no credential for it, and a v0.3
-                Exchange serves its reads only with one (spec §4.6, §12.1; public
-                reads between Exchanges belong to §16), so nothing is read there.
+                or not): this Construct holds no credential for it and reads only its
+                own Exchange (reads between Exchanges belong to spec §16), so nothing
+                is read there.
             ATPError: the Exchange could not be reached.
         """
         try:
@@ -2227,7 +2227,7 @@ class Construct:
         if not here:
             raise _UnverifiableError(
                 f"{iss} is a system of another Exchange, for which this Construct holds no "
-                "credential (spec v0.3 §4.6, §16)"
+                "credential; reads between Exchanges belong to spec v0.3 §16"
             )
         try:
             return await self.client.get_commit_by_system_and_task(system_id, caller_task_id)
@@ -2263,7 +2263,7 @@ class Construct:
         by the scheduler, at doubling intervals up to that end.
 
         Callers registered at another Exchange cannot be checked: this Construct holds
-        no credential for that Exchange (spec v0.3 §4.6, §16), so the check is not
+        no credential for that Exchange and reads only its own (spec v0.3 §16), so the check is not
         possible and is logged as a warning. ``name`` names the scheduled recheck
         (default ``omission-<task_id>``; a Task kept open checks each invocation's uses
         under its own name, so that one recheck does not replace another).

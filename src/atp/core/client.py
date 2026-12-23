@@ -96,18 +96,18 @@ def _credential_refused(what: str) -> ATPCredentialRequiredError:
     """The error for a read of the Exchange that refused this client's API key (401)."""
     return ATPCredentialRequiredError(
         f"The Exchange refused the API key reading {what} (401): the key is missing, "
-        "invalid, or revoked. A v0.3 Exchange serves a system's DID document, key "
-        "history, and metadata, and its own countersignature keys, only with a "
-        "credential (spec §4.6, §11.4)."
+        "invalid, or revoked. This Exchange serves a system's DID document, key "
+        "history, and metadata, and its own countersignature keys, only with its "
+        "credential (an Exchange MAY require one, spec §4.6, §11.4)."
     )
 
 
 def _credential_required(url: str) -> ATPCredentialRequiredError:
     """The error for a read made without a credential that the Exchange refused."""
     return ATPCredentialRequiredError(
-        f"{url} is not served without a credential: a v0.3 Exchange serves a system's "
-        "DID document, key history, and metadata only with its own credential "
-        "(spec §4.6); public reads between Exchanges belong to §16"
+        f"{url} is not served without a credential: that Exchange requires its own "
+        "credential for a system's DID document, key history, and metadata (an Exchange "
+        "MAY, spec §4.6); public reads between Exchanges belong to §16"
     )
 
 
@@ -848,8 +848,8 @@ class ATPClient:
     async def get_system(self, system_id: str) -> System:
         """
         Get system details by ID (``GET /systems/{id}``), read with this client's API
-        key: a v0.3 Exchange serves a system's metadata only with a credential
-        (spec §4.6, §12.1).
+        key (an Exchange may require its credential for a system's metadata, spec
+        §4.6, §12.1).
 
         Args:
             system_id: System identifier
@@ -1526,7 +1526,7 @@ class ATPClient:
         Get the key history of a system (spec §4.6, ``GET /systems/{id}/keys``):
         every key it registered, with ``valid_from``, ``valid_until``, and
         ``compromised_since`` times (a JWK Set), read with this client's API key
-        (v0.3 Exchanges serve it only with a credential, §4.6).
+        (an Exchange may require its credential for it, §4.6).
 
         Raises:
             ATPCredentialRequiredError: If the Exchange refuses the API key (401)
@@ -1543,10 +1543,10 @@ class ATPClient:
     async def get_public_system(self, system_uri: str) -> System:
         """
         Get a system's metadata, including its ``type``, from ``GET {system_uri}``
-        without a credential. A v0.3 Exchange does not serve it so (spec §4.6, §12.1:
-        it is read with an Exchange credential, ``get_system``); only an Exchange
-        that offers public reads between Exchanges (§16) does. ``ExchangeResolver``
-        does not use it.
+        without a credential, as an Exchange that does not require its credential for
+        it serves it (spec §4.6, §12.1: an Exchange MAY require one, and then it is
+        read with ``get_system``); public reads between Exchanges belong to §16.
+        ``ExchangeResolver`` does not use it.
 
         Raises:
             ATPCredentialRequiredError: If the Exchange requires a credential (401, 403)
@@ -1576,10 +1576,10 @@ class ATPClient:
     async def get_public_key_history(self, system_uri: str) -> list[RegisteredKey]:
         """
         Get the key history of a system from ``{system_uri}/keys`` without a
-        credential. A v0.3 Exchange does not serve it so (spec §4.6: it is read with
-        an Exchange credential, ``get_key_history``); only an Exchange that offers
-        public reads between Exchanges (§16) does. ``ExchangeResolver`` does not use
-        it.
+        credential, as an Exchange that does not require its credential for it serves
+        it (spec §4.6: an Exchange MAY require one, and then it is read with
+        ``get_key_history``); public reads between Exchanges belong to §16.
+        ``ExchangeResolver`` does not use it.
 
         Raises:
             ATPCredentialRequiredError: If the Exchange requires a credential (401, 403)
@@ -1609,8 +1609,8 @@ class ATPClient:
     async def get_did_document(self, system_id: str) -> dict[str, Any]:
         """
         Get the DID document of a system (spec §4.6, ``GET /systems/{id}/did.json``),
-        which lists the keys currently valid, read with this client's API key (v0.3
-        Exchanges serve it only with a credential). Parse its keys with
+        which lists the keys currently valid, read with this client's API key (an
+        Exchange may require its credential for it, §4.6). Parse its keys with
         ``atp.core.identity.parse_did_document``.
 
         Raises:
@@ -1748,8 +1748,8 @@ class ATPClient:
     async def get_exchange_keys(self) -> list[RegisteredKey]:
         """
         Get the Exchange's countersignature keys (spec §11.4, ``GET /exchange/keys``),
-        read with this client's API key: a v0.3 Exchange serves them only with a
-        credential (§4.6, §11.4).
+        read with this client's API key (an Exchange may require its credential for
+        them, §4.6, §11.4).
 
         Returns:
             The keys, each with its algorithm and validity period
