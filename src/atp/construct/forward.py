@@ -75,7 +75,7 @@ class ForwardContext:
     per Task, ``atp.construct.stdio``).
     """
 
-    construct: "Construct"
+    construct: Construct
     cmd: str
     tool: str
     args: dict[str, Any]
@@ -134,7 +134,7 @@ def credential_headers(ctx: ForwardContext, secret: str | None) -> dict[str, str
     return _held_headers(ctx.construct, secret)
 
 
-def _held_headers(construct: "Construct", secret: str | None) -> dict[str, str]:
+def _held_headers(construct: Construct, secret: str | None) -> dict[str, str]:
     if secret is None:
         return {}
     value = construct.secrets.get(secret)
@@ -399,7 +399,7 @@ MAX_LIST_PAGES = 100
 
 
 async def mcp_tools(
-    construct: "Construct", url: str, headers: dict[str, str], timeout: float
+    construct: Construct, url: str, headers: dict[str, str], timeout: float
 ) -> list[dict[str, Any]]:
     """
     The tools an MCP server lists (``tools/list``), following ``nextCursor`` through
@@ -497,7 +497,7 @@ class McpProxy:
     def single_tool(self, cmd: str) -> str | None:
         return self.tool
 
-    async def list_tools(self, construct: "Construct") -> list[dict[str, Any]]:
+    async def list_tools(self, construct: Construct) -> list[dict[str, Any]]:
         """The server's tools (for ``tool``, the upstream listing of that tool)."""
         headers = _held_headers(construct, self.secret)
         tools = await mcp_tools(construct, self.url, headers, self.timeout)
@@ -568,7 +568,7 @@ class Link:
             return self.tool
         return self.tool or last_segment(cmd)
 
-    async def list_tools(self, construct: "Construct") -> list[dict[str, Any]]:
+    async def list_tools(self, construct: Construct) -> list[dict[str, Any]]:
         """The Toolbox's tools, over MCP (for ``tool``, the listing of that tool)."""
         if self.transport != "mcp":
             return []

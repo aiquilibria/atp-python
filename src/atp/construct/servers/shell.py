@@ -157,7 +157,7 @@ def _descendants(pid: int) -> list[int]:
     return found
 
 
-def end_tree(process: "subprocess.Popen[bytes]", grace: float = 1.0) -> None:
+def end_tree(process: subprocess.Popen[bytes], grace: float = 1.0) -> None:
     """End ``process`` and its descendants: ``SIGTERM``, then ``SIGKILL`` after ``grace``."""
     pids = [process.pid, *_descendants(process.pid)]
     for pid in pids:
@@ -176,7 +176,7 @@ def end_tree(process: "subprocess.Popen[bytes]", grace: float = 1.0) -> None:
         process.wait(5)
 
 
-def _spawn(command: str, *, merge: bool) -> "subprocess.Popen[bytes]":
+def _spawn(command: str, *, merge: bool) -> subprocess.Popen[bytes]:
     try:
         return subprocess.Popen(
             [SHELL, "-c", command],

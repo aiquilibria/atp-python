@@ -64,7 +64,7 @@ LOCAL_HOSTS = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
 class Job:
     process: asyncio.subprocess.Process
     lines: list[str] = field(default_factory=list)
-    reader: "asyncio.Task[None] | None" = None
+    reader: asyncio.Task[None] | None = None
 
 
 @dataclass

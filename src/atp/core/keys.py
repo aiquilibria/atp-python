@@ -124,7 +124,7 @@ class VerifyingKey:
             )
 
     @classmethod
-    def from_jwk(cls, jwk: dict[str, Any]) -> "VerifyingKey":
+    def from_jwk(cls, jwk: dict[str, Any]) -> VerifyingKey:
         """Import a JOSE AKP public key (``{"kty": "AKP", "alg": …, "pub": …}``)."""
         if not isinstance(jwk, dict) or jwk.get("kty") != "AKP":
             raise ATPKeyError('A registered key is a JWK with "kty": "AKP"')
@@ -205,13 +205,13 @@ class SigningKey:
         return f"SigningKey(alg={self.alg!r}, kid={self.kid!r})"
 
     @classmethod
-    def generate(cls, *, alg: str = DEFAULT_ALGORITHM, kid: str = "k1") -> "SigningKey":
+    def generate(cls, *, alg: str = DEFAULT_ALGORITHM, kid: str = "k1") -> SigningKey:
         """Generate a fresh key."""
         params = algorithm(alg)
         return cls(params.private_cls.generate().private_bytes_raw(), alg=alg, kid=kid)
 
     @classmethod
-    def from_jwk(cls, jwk: dict[str, Any]) -> "SigningKey":
+    def from_jwk(cls, jwk: dict[str, Any]) -> SigningKey:
         """
         Import a private JOSE AKP key (``priv`` is the base64url seed). The public
         part, when present, must match the seed.

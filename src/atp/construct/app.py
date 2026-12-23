@@ -199,7 +199,7 @@ async def _streamed(
             return refuse(e)
         raise RuntimeError("a served call returned before it was accepted")
 
-    async def events() -> AsyncGenerator[bytes, None]:
+    async def events() -> AsyncGenerator[bytes]:
         frames = relay(task, sink, heartbeat=heartbeat)
         try:
             async for kind, value in frames:
@@ -700,7 +700,7 @@ def asgi(app: HttpApp) -> Any:
     return application
 
 
-async def _send_stream(stream: AsyncGenerator[bytes, None], receive: Any, send: Any) -> None:
+async def _send_stream(stream: AsyncGenerator[bytes], receive: Any, send: Any) -> None:
     """
     Send a streamed response chunk by chunk. When the client disconnects, the stream
     is closed: the call is interrupted, and its use committed with what was received.

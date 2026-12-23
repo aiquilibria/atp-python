@@ -169,7 +169,7 @@ class MinimalAdapter(FrameworkAdapter):
         response = await adapter.handle_challenge(request_body)
     """
 
-    def __init__(self, config: "ATPConfig", challenge_policy: ChallengePolicy | None = None):
+    def __init__(self, config: ATPConfig, challenge_policy: ChallengePolicy | None = None):
         """
         Initialize minimal adapter.
 

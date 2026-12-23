@@ -243,7 +243,7 @@ class OpenApiProxy:
     def single_tool(self, cmd: str) -> None:
         return None  # a whole server: one tool per operation
 
-    async def _document(self, construct: "Construct") -> dict[str, Any]:
+    async def _document(self, construct: Construct) -> dict[str, Any]:
         if _is_url(self.openapi):
             headers = {"accept": "application/json, application/yaml;q=0.9, */*;q=0.1"}
             if self.url is not None and _same_origin(self.url, self.openapi):
@@ -263,7 +263,7 @@ class OpenApiProxy:
             raise ValueError(f"{self.openapi}: not an OpenAPI 3.x document")
         return document
 
-    async def _load(self, construct: "Construct") -> tuple[str, dict[str, Operation]]:
+    async def _load(self, construct: Construct) -> tuple[str, dict[str, Operation]]:
         document = await self._document(construct)
         found = operations(document)
         if self.url is not None:
@@ -280,14 +280,14 @@ class OpenApiProxy:
             base = urljoin(self.openapi, base)
         return base, found
 
-    async def loaded(self, construct: "Construct") -> tuple[str, dict[str, Operation]]:
+    async def loaded(self, construct: Construct) -> tuple[str, dict[str, Operation]]:
         """The base URL and the operations, read once per listing TTL."""
         result: tuple[str, dict[str, Operation]] = await construct.cached(
             ("openapi", self), lambda: self._load(construct)
         )
         return result
 
-    async def list_tools(self, construct: "Construct") -> list[dict[str, Any]]:
+    async def list_tools(self, construct: Construct) -> list[dict[str, Any]]:
         """The operations as MCP tools, named by ``operationId``."""
         _, found = await self.loaded(construct)
         return [op.tool for op in found.values()]

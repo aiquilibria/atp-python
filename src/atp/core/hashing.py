@@ -109,7 +109,7 @@ def _check_strings(value: Any) -> None:
                 _check_strings(item)
 
 
-def parse_json(text: "str | bytes | bytearray") -> Any:
+def parse_json(text: str | bytes | bytearray) -> Any:
     """
     Parse a JSON text that will be hashed, signed, or verified in canonical form.
 
@@ -198,7 +198,7 @@ def parse_timestamp(value: str) -> datetime:
         raise ValueError(f"Not an RFC 3339 timestamp: {value!r} ({e})") from e
 
 
-def canonical_timestamp(value: "datetime | str") -> str:
+def canonical_timestamp(value: datetime | str) -> str:
     """
     Render a timestamp in the ATP canonical timestamp form (spec §5.3).
 
@@ -323,7 +323,7 @@ def _get(obj: Any, name: str) -> Any:
     return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
 
 
-def _dep_eval_to_canonical(ev: "DependencyEvaluation | dict[str, Any]") -> dict[str, Any]:
+def _dep_eval_to_canonical(ev: DependencyEvaluation | dict[str, Any]) -> dict[str, Any]:
     """Serialize one evaluation to its Proof form (spec §8.4, omit-empty per §5.3)."""
     d: dict[str, Any] = {
         "evaluation_type": _get(ev, "evaluation_type"),
@@ -336,7 +336,7 @@ def _dep_eval_to_canonical(ev: "DependencyEvaluation | dict[str, Any]") -> dict[
     return d
 
 
-def dependency_to_proof_entry(dep: "Dependency | dict[str, Any]") -> dict[str, Any]:
+def dependency_to_proof_entry(dep: Dependency | dict[str, Any]) -> dict[str, Any]:
     """
     Serialize a dependency to the entry carried in a Proof (spec §8.4).
 
@@ -364,7 +364,7 @@ def dependency_to_proof_entry(dep: "Dependency | dict[str, Any]") -> dict[str, A
 
 
 def compute_dependencies_hash(
-    dependencies: "list[Dependency] | list[dict[str, Any]] | None" = None,
+    dependencies: list[Dependency] | list[dict[str, Any]] | None = None,
 ) -> str:
     """
     Compute the canonical SHA-256 hash of the dependencies list (ATP §5.3).
@@ -424,7 +424,7 @@ def proof_hash_formula(spec_version: Any) -> str | None:
 
 
 @overload
-def compute_proof_hash(sketch: "ProofSketch") -> str: ...
+def compute_proof_hash(sketch: ProofSketch) -> str: ...
 
 
 @overload
@@ -434,7 +434,7 @@ def compute_proof_hash(
     invocation_hash: str,
     outcome_hash: str,
     dependencies_hash: str | None,
-    timestamp: "datetime | str",
+    timestamp: datetime | str,
     classification_hash: str | None = None,
     *,
     spec_version: str = ...,
@@ -442,12 +442,12 @@ def compute_proof_hash(
 
 
 def compute_proof_hash(  # type: ignore[misc]
-    system_uri_or_sketch: "str | ProofSketch",
+    system_uri_or_sketch: str | ProofSketch,
     task_id: str | None = None,
     invocation_hash: str | None = None,
     outcome_hash: str | None = None,
     dependencies_hash: str | None = None,
-    timestamp: "datetime | str | None" = None,
+    timestamp: datetime | str | None = None,
     classification_hash: str | None = None,
     *,
     spec_version: str = "0.3.0",

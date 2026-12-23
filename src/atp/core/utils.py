@@ -52,7 +52,7 @@ logger = logging.getLogger(__name__)
 # Set by ATPTaskContext.__aenter__, reset in __aexit__.
 # ATPClientSession reads this to auto-register MCP tool-call proofs as
 # dependencies on the active task without any explicit plumbing in the agent.
-_current_atp_task: ContextVar["ATPTaskContext | None"] = ContextVar(
+_current_atp_task: ContextVar[ATPTaskContext | None] = ContextVar(
     "_current_atp_task", default=None
 )
 

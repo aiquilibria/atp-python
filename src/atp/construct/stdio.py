@@ -178,7 +178,7 @@ class StdioServer:
     @classmethod
     def local(
         cls, name: str, *, cwd: str, env: dict[str, str] | None = None, timeout: float = 30.0
-    ) -> "StdioServer":
+    ) -> StdioServer:
         """
         A built-in local server (``shell`` or ``files``), run with the Python
         interpreter that runs the Construct, in isolated mode (``-I``: the working
@@ -211,7 +211,7 @@ class StdioServer:
         return found
 
     async def list_tools_in(
-        self, construct: "Construct", task_id: str, cmd: str
+        self, construct: Construct, task_id: str, cmd: str
     ) -> list[dict[str, Any]]:
         """The tools the process of ``(task_id, cmd)`` lists (started if need be)."""
         session = construct.local_session(task_id, cmd)
@@ -281,7 +281,7 @@ async def end_group(process: asyncio.subprocess.Process, grace: float) -> None:
 class StdioSession:
     """The process of one ``(Task, route)`` and the MCP session with it."""
 
-    def __init__(self, pool: "LocalServers", task_id: str, cmd: str, server: StdioServer):
+    def __init__(self, pool: LocalServers, task_id: str, cmd: str, server: StdioServer):
         self.pool = pool
         self.task_id = task_id
         self.cmd = cmd
@@ -531,7 +531,7 @@ class StdioSession:
                 self._ended(INTERRUPTED, use_id)
                 raise
 
-    def close(self) -> "asyncio.Task[None] | None":
+    def close(self) -> asyncio.Task[None] | None:
         """End the session for good (its Task closed); returns the ending, if any."""
         self.closed = True
         process, self.process = self.process, None
@@ -595,13 +595,13 @@ class LocalServers:
         self._timers.pop(task_id, None)
         self.watch(self.close_task(task_id))
 
-    def watch(self, coro: Any) -> "asyncio.Task[Any]":
+    def watch(self, coro: Any) -> asyncio.Task[Any]:
         task = asyncio.get_running_loop().create_task(coro)
         self._background.add(task)
         task.add_done_callback(self._background.discard)
         return task
 
-    def end(self, process: asyncio.subprocess.Process) -> "asyncio.Task[None]":
+    def end(self, process: asyncio.subprocess.Process) -> asyncio.Task[None]:
         """End a process group in the background (``end_group``)."""
         self._ending[process.pid] = process
 

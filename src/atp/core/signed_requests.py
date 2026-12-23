@@ -330,7 +330,7 @@ class SignedEnvelopes:
     proofs: list[str] = field(default_factory=list)  # base64url envelopes, root first
 
     @classmethod
-    def of(cls, invocation: Invocation, chain: Iterable[Delegation] = ()) -> "SignedEnvelopes":
+    def of(cls, invocation: Invocation, chain: Iterable[Delegation] = ()) -> SignedEnvelopes:
         return cls(invocation.to_base64url(), [d.to_base64url() for d in chain])
 
 

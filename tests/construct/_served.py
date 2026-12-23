@@ -65,7 +65,7 @@ class Served:
 
         asyncio.run(main())
 
-    def __enter__(self) -> "Served":
+    def __enter__(self) -> Served:
         self.thread.start()
         deadline = time.monotonic() + 20
         while not all(s.started for s in self.servers):

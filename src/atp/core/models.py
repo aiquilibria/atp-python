@@ -234,7 +234,7 @@ class Ontology(BaseModel):
     capabilities: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
-    def _unclassified_stands_alone(self) -> "Ontology":
+    def _unclassified_stands_alone(self) -> Ontology:
         """``unclassified`` is the only capability, with no occupation or work activities."""
         if UNCLASSIFIED in self.capabilities and (
             len(self.capabilities) > 1 or self.occupation or self.work_activities
@@ -366,7 +366,7 @@ class ATPMetadata(BaseModel):
 
     @model_validator(mode="wrap")
     @classmethod
-    def _keep_received(cls, data: Any, handler: ValidatorFunctionWrapHandler) -> "ATPMetadata":
+    def _keep_received(cls, data: Any, handler: ValidatorFunctionWrapHandler) -> ATPMetadata:
         obj: ATPMetadata = handler(data)
         raw = data.get("classification") if isinstance(data, dict) else None
         if isinstance(raw, dict) and obj.classification is not None:
@@ -645,7 +645,7 @@ class Commit(BaseModel):
     classification_description: str | None = None
 
     @classmethod
-    def from_api_response(cls, data: dict[str, Any]) -> "Commit":
+    def from_api_response(cls, data: dict[str, Any]) -> Commit:
         """
         Create Commit from API response.
 
@@ -722,7 +722,7 @@ class System(BaseModel):
     proof_ttl_seconds: int | None = None
 
     @classmethod
-    def from_api_response(cls, data: dict[str, Any]) -> "System":
+    def from_api_response(cls, data: dict[str, Any]) -> System:
         """Create System from API response."""
         system_id = data.get("system_id") or data.get("id")
         if not system_id:
@@ -908,7 +908,7 @@ class AssessmentRecord(BaseModel):
     recorded_at: CanonicalDatetime | None = None
 
     @classmethod
-    def from_api_response(cls, data: dict[str, Any]) -> "AssessmentRecord":
+    def from_api_response(cls, data: dict[str, Any]) -> AssessmentRecord:
         """Create AssessmentRecord from raw API response dict."""
         signature = data.get("assessor_signature")
         signed = data.get("signed_request")
@@ -946,7 +946,7 @@ class AssessmentsResponse(BaseModel):
     assessments: list[AssessmentRecord] = Field(default_factory=list)
 
     @classmethod
-    def from_api_response(cls, data: dict[str, Any]) -> "AssessmentsResponse":
+    def from_api_response(cls, data: dict[str, Any]) -> AssessmentsResponse:
         """Create AssessmentsResponse from raw API response dict."""
         return cls(
             system_id=data["system_id"],

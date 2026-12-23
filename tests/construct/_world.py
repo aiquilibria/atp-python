@@ -416,7 +416,7 @@ class Participant:
         self.client = ATPClient(self.config)
         self.store = MemoryStore()
 
-    async def register(self) -> "Participant":
+    async def register(self) -> Participant:
         await self.client.register_system(self.name, self.system_type, url=self.url)
         return self
 

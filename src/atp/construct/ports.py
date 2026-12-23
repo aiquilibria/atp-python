@@ -182,7 +182,7 @@ class HttpResponse:
     status: int
     body: bytes = b""
     headers: dict[str, str] = field(default_factory=lambda: {"content-type": "application/json"})
-    stream: AsyncGenerator[bytes, None] | None = None
+    stream: AsyncGenerator[bytes] | None = None
 
 
 __all__ = [

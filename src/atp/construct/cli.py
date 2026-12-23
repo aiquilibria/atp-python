@@ -187,7 +187,7 @@ class ConstructConfig:
         os.replace(tmp, self.path)
 
     @classmethod
-    def load(cls, path: Path) -> "ConstructConfig":
+    def load(cls, path: Path) -> ConstructConfig:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except FileNotFoundError:

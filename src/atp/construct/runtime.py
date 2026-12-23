@@ -1322,7 +1322,7 @@ class Construct:
             await frames.aclose()
             await asyncio.wait({work})
 
-    def _final_line(self, closed: "ClosedTask") -> dict[str, Any]:
+    def _final_line(self, closed: ClosedTask) -> dict[str, Any]:
         meta: dict[str, Any] = {
             "responder_system_uri": self.system_uri,
             "responder_task_id": closed.task_id,
@@ -1890,7 +1890,7 @@ class Construct:
                 return []
             server, task, key = route.forward, task_id, ("tools", id(route), task_id)
 
-            async def list_tools(construct: "Construct") -> list[dict[str, Any]]:
+            async def list_tools(construct: Construct) -> list[dict[str, Any]]:
                 return await server.list_tools_in(construct, task, route.cmd)
 
         listed: list[dict[str, Any]] = []

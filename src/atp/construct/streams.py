@@ -162,7 +162,7 @@ class UseStream:
         self._chain = chain_start(task_id)
 
     @classmethod
-    def restored(cls, task_id: str, entries: list[dict[str, Any]]) -> "UseStream":
+    def restored(cls, task_id: str, entries: list[dict[str, Any]]) -> UseStream:
         """The stream of ``task_id`` from its stored entries (after a restart)."""
         stream = cls(task_id)
         for entry in entries:
@@ -231,8 +231,8 @@ class UseStream:
 
 
 async def relay(
-    task: "asyncio.Future[Any]", sink: StreamSink, *, heartbeat: float | None = None
-) -> AsyncGenerator[tuple[str, Any], None]:
+    task: asyncio.Future[Any], sink: StreamSink, *, heartbeat: float | None = None
+) -> AsyncGenerator[tuple[str, Any]]:
     """
     The messages ``task`` forwards to ``sink``, as ``("message", m)``, then
     ``("final", result)`` once it returns (after it committed), or ``("error", e)``;

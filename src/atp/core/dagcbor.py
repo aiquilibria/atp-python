@@ -110,7 +110,7 @@ class CID:
         self.digest = raw[i:]
 
     @classmethod
-    def of(cls, data: bytes, codec: int = DAG_CBOR) -> "CID":
+    def of(cls, data: bytes, codec: int = DAG_CBOR) -> CID:
         """The CIDv1 (sha2-256) of ``data``."""
         digest = hashlib.sha256(data).digest()
         return cls(
@@ -122,7 +122,7 @@ class CID:
         )
 
     @classmethod
-    def parse(cls, text: str) -> "CID":
+    def parse(cls, text: str) -> CID:
         """Parse a multibase CID string: base58btc (``z…``) or base32 lower (``b…``)."""
         if not isinstance(text, str) or len(text) < 2:
             raise DagCborError(f"not a CID: {text!r}")
