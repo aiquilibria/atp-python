@@ -10,7 +10,7 @@ answer).
 
 | Agent | What it is |
 |---|---|
-| `atp_agent.py` | an ATP agent: registers at the Exchange with its ML-DSA-65 key, calls the tool with a signed MCP `tools/call` under the Construct's delegation, verifies the use's response against its commit, records its Task `A_i` with dependencies `[A_(i-1), U…]` (the Task it answered last for the same `R`), commits it before its final message, stamps every message with `atp/stream`, and answers Challenges (`atp.challenge`) from its Proofs |
+| `atp_agent.py` | an ATP agent: registers at the Exchange with its ML-DSA-65 key, calls the tool with a signed MCP `tools/call` under the Construct's delegation, verifies the response against the commit of the Construct's Task for the call, records its Task `A_i` with dependencies `[A_(i-1), U…]` (the Task it answered last for the same `R`), commits it before its final message, stamps every message with `atp/stream`, and answers Challenges (`atp.challenge`) from its Proofs |
 | `token_agent.py` | an agent that is not ATP-compliant: no registration or Proofs; calls the tool at the endpoint it was given in `mcp_servers` with `Authorization: Bearer <token>` |
 
 ```bash

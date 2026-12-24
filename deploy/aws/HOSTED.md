@@ -790,7 +790,7 @@ The template wires this end to end without a parameter or output:
   first 10 MB a response is limited to 2 MB/s. A complete (non-streamed) response must
   still start within the 29-second integration timeout. The function's timeout is 900 s
   and the runtime interrupts a stream at `ATP_STREAM_LEASE_SECONDS` (870 s), committing
-  its use as `stream_interrupted`.
+  the Task for the call as `stream_interrupted`.
 - **Lambda.** Lambda streams responses only from Node.js managed runtimes and custom
   runtimes, so the image's entry point is the SDK's Runtime API client,
   `atp.construct.lambda_runtime`: HTTP calls are answered in the HTTP integration format
@@ -799,15 +799,15 @@ The template wires this end to end without a parameter or output:
   before. The Lambda Web Adapter was not used: in its streaming mode it would answer the
   `register` and scheduler events in the HTTP format too.
 - **Record before forward** uses the shared table only (`GetItem`/`PutItem` on the
-  Construct's own keys, `<id>#stream:…`): no new permission. A use whose stream an
+  Construct's own keys, `<id>#stream:…`): no new permission. A Task for a call whose stream an
   instance left open (the instance stopped) is committed as `stream_interrupted` from the
   stored messages when its lease ends, by a one-time schedule in the Construct's group
   (`stream-<task>`) and at each cold start.
 - **Disconnects.** Lambda does not tell a function that API Gateway's client went away;
-  the use runs to its end (or its lease) and is committed. With `atp-construct serve`
+  the call runs to its end (or its lease) and its Task is committed. With `atp-construct serve`
   a disconnect interrupts the stream at once. *To optimize later:* stop the upstream call when
   the caller has gone (for example by detecting failed writes to the response stream),
-  committing the use as `stream_interrupted`, so a hosted Construct does not run work
+  committing the Task for the call as `stream_interrupted`, so a hosted Construct does not run work
   nobody will receive.
 
 ## Invoking an agent
@@ -875,7 +875,7 @@ Construct's `LenientHostname`). The token is returned only here and in the reque
 "authorization_token"}` per server); the Construct stores only its SHA-256 hash, under
 `<construct-id>#token:sha256:…` in the shared table. It expires at `R`'s deadline and
 is invalid once `R` closes. Calls with it (`Authorization: Bearer <token>` on the MCP
-endpoints) are recorded as uses whose input names the agent by its label and the
+endpoints) are recorded as Tasks whose input names the agent by its label and the
 token's permitted `cmd`/`pol`; `R` closes with dependencies `[U_last]` and the agent's
 answer as received. Refusals: an unknown, expired, or invalidated token is HTTP 401
 (`WWW-Authenticate: Bearer error="invalid_token"`), a call outside the permitted
@@ -895,8 +895,8 @@ only, every change a conditional write) and the Proof bucket.
 
 | Item (under `<construct-id>#`) | Holds |
 |---|---|
-| `task:<R>` | the session: open or closed, its capability, the turn under way and its lease (the turn's deadline) and owner, the current turn's delegation CIDs or token hash, the uses and chain head, the stop flag, the idle period and last activity, the Task it continues and the one that continues it, the principal |
-| `turn:<R>:<n>` | each turn: state, timing, its uses, the agent Task with its evaluations and `proof_hash` (or the hash of the outcome received while the commit is unreadable), the stream's `{count, chain}`, the omission check's findings |
+| `task:<R>` | the session: open or closed, its capability, the turn under way and its lease (the turn's deadline) and owner, the current turn's delegation CIDs or token hash, the Tasks recorded for calls and the chain head, the stop flag, the idle period and last activity, the Task it continues and the one that continues it, the principal |
+| `turn:<R>:<n>` | each turn: state, timing, the Tasks recorded for its calls, the agent Task with its evaluations and `proof_hash` (or the hash of the outcome received while the commit is unreadable), the stream's `{count, chain}`, the omission check's findings |
 | `answer:<R>:<n>` (and `.k` pieces) | an agent with token access: the answer as received, every message of it |
 | `stream:<R>.turn<n>` … | a token agent's answer in progress, each message stored before it is forwarded (§7.8) |
 | `sessions` | the register of open sessions and of held commits |
@@ -907,7 +907,7 @@ request that streams it (API Gateway response streaming; a turn's deadline is at
 `ATP_STREAM_LEASE_SECONDS`, 870). A stop may arrive in another request, on another
 instance: it sets the stop flag in `task:<R>`, which the running turn reads every
 `ATP_SESSION_POLL_SECONDS` (0.25; one strongly consistent `GetItem`), together with the
-uses its agent's calls claimed (served by other requests). Scheduled events are one-time
+Tasks its agent's calls claimed on the chain (served by other requests). Scheduled events are one-time
 EventBridge schedules (`atp-<name>`, the same role and group as the deadline events):
 
 | Event | When | What it does |
@@ -931,7 +931,7 @@ every turn a stopped process left under way (`atp-construct serve` does).
 
 **Why a restart does not close the session.** §8.5 keeps `R` open across invocations and
 §7.8 records a broken stream as an interrupted answer; neither closes `R` because one
-invocation broke off. The interrupted turn's uses stay on `R`'s chain and are checked for
+invocation broke off. The Tasks recorded for the interrupted turn's calls stay on `R`'s chain and are checked for
 omission; an agent Task it never named is not in `R`'s index.
 
 ## Conversations
@@ -1007,8 +1007,8 @@ view shows a divider between them.
 **Transcripts and history.** For an ATP agent `R` records no conversation content, so
 the Construct stores, per turn, what it sent and received: the request as sent (a token
 left out), the agent's answer with its response context and outcome as received, and
-the turn's uses. Each time it reads a turn back for a view, it verifies it against the Exchange's commits: the object's SHA-256, the agent Task's
-`outcome_hash` and `proof_hash`, each use's Proof against its commit, `R`'s Proof and its
+the Tasks recorded for the turn's calls. Each time it reads a turn back for a view, it verifies it against the Exchange's commits: the object's SHA-256, the agent Task's
+`outcome_hash` and `proof_hash`, the Proof of each Task for a call against its commit, `R`'s Proof and its
 index (`check_session_index`) once committed; for an agent with token access, the answer
 against the one `R` records. A transcript that is gone is read from the agent's own Proof
 by a Challenge (§12.2) and verified the same way. A record that does not match turns the
@@ -1080,7 +1080,7 @@ accept a stream; a job longer than 870 seconds uses `start`, `read_output`, and 
 Caveats: the public address is protected only by the secret; one shell serves every
 Task (state carries over, nothing is cleaned up when a Task closes); the tunnel provider
 terminates TLS and sees commands and output; the shell keeps no record of its own (the
-Construct's uses are the record).
+Tasks the Construct records for the calls are the record).
 
 ## Proof archive for local Constructs
 
@@ -1151,7 +1151,7 @@ A system stores Proofs only as itself: Construct or agent, the body's
 
 ### Uploads
 
-**Store, then commit.** For every Task it records — each use, and `R` — the Construct
+**Store, then commit.** For every Task it records — each Task for a call, and `R` — the Construct
 writes the Proof to its own store, uploads it, and only then commits the Proof Sketch to
 the Exchange. If the upload does not succeed, it commits nothing for that Task and fails
 the call; it retries the upload, then commits. A committed Task therefore always has an
@@ -1171,7 +1171,7 @@ ATP-Invocation: <base64url UCAN invocation envelope>
 | Part | Value |
 |---|---|
 | `archive_url` | The uploader's setting (`archive_url`, or `ATP_CONSTRUCT_ARCHIVE_URL`); a trailing `/` is dropped. Reached with ATP transport security (TLS 1.3, X25519MLKEM768, §7.7). |
-| `task_id` | The Task whose Proof this is: a use Task, `R`, or an agent's Task. A version 4 UUID. |
+| `task_id` | The Task whose Proof this is: a Task the Construct records for a call, `R`, or an agent's Task. A version 4 UUID. |
 | Body | The Proof exactly as the uploader stored it: the UTF-8 JSON bytes of the Proof (§5.1), the same bytes its own Challenge handler would return as the `result` of `atp.challenge` (§12.2). At most 4 MiB (4194304 bytes). The archive stores the bytes unchanged and returns them unchanged. |
 | `ATP-Invocation` | A signed request in the HTTP binding (§7.5), signed with the uploader's registered ML-DSA-65 key. No `ATP-Proofs` header: there are no delegations. |
 
@@ -1376,7 +1376,7 @@ it never stores or answers anything unverified. A local Construct's uploads are 
 **Limits.** A Proof of at most 4 MiB: it passes through API Gateway into a Lambda
 event (6 MB, base64) and back in a Challenge's answer. The function answers `413` up to
 the size its event can carry (about 4.4 MB); a larger body is refused by Lambda or API
-Gateway before the function runs, with their own status (`413` above 10 MB). A use that
+Gateway before the function runs, with their own status (`413` above 10 MB). A call whose Task
 records more than 4 MiB (a model call with a very large context) cannot be archived and
 so is not committed; raising the limit needs uploads that go to S3 directly. The function answers within API Gateway's
 29 seconds.

@@ -250,7 +250,7 @@ construct = Construct(
     routes=[
         # A whole MCP server that is not ATP-compliant: proxied with a held credential.
         Route("/crm", McpProxy("https://crm.internal/mcp", secret="crm")),
-        # An ATP-compliant Toolbox: linked; its Task becomes a dependency of the use.
+        # An ATP-compliant Toolbox: linked; its Task becomes a dependency of the Construct's Task for the call.
         Route("/kb", Link("https://kb.example.com/mcp", did="did:web:…:systems:kb1", transport="mcp")),
     ],
 )
@@ -282,8 +282,8 @@ names a server (`/crm`) or every server (`/`).
 | `McpProxy(url, tool, secret)`, `Link(…, tool=…)` | one tool | `tool` |
 | `HttpProxy(url, method, secret, name)`, `Link` over `http`/`a2a` | a plain HTTP service, a linked system | one: `name` (`tool`), default the command's last segment |
 
-**Classification of uses** (§6.2, ontology v0.3.0). Each use the Construct records is
-classified `tool-use` under ontology v0.3.0
+**Classification of the Construct's Tasks** (§6.2, ontology v0.3.0). Each Task the Construct
+records for a call is classified `tool-use` under ontology v0.3.0
 (`https://agenttrustprotocol.org/ontology/v0.3.0`) unless a more specific identifier
 applies: a route's own `classification` (`Route(…, classification=…)`, or
 `"classification": ["log-analysis"]` in a route entry), else
@@ -316,13 +316,13 @@ along the chain: every tool `[]`; one tool `[["==", ".name", "getContact"]]`; a 
 chain's policies against each tool with only `.name` known, in three-valued logic
 (`atp.core.policy.evaluate_name`: a statement on any other selector is unknown): a tool is
 listed unless some policy is definitely false for its name. A listing carries no
-invocation, is not a use, and is not recorded; each chain in `_meta["atp/proofs"]` is
+invocation and is not recorded; each chain in `_meta["atp/proofs"]` is
 verified (§9.4 except the policy step).
 
 **Serve.** Each call is verified (signature, audience, time, nonce, `args` and `cmd`, and
 the chain of §9.4, including `cmd`, `pol`, and `max_depth`); the Construct checks that `R`
 is open, unexpired, and issued the chain's root delegation; claims the chain head with one
-conditional write; forwards; records the use `U_k` with dependencies `[R, U_(k-1)]` (plus
+conditional write; forwards; records the call as Task `U_k` with dependencies `[R, U_(k-1)]` (plus
 the linked Task); stores its Proof; commits it with the system signature; and only then
 returns the response context with `responder_task_id: U_k`. A call failing the checks of
 §7.5 is refused with `-32006` (HTTP 401); one whose chain, command, policy, depth, or Task
@@ -346,7 +346,7 @@ permitted `[{cmd, pol}]`, expires at `R`'s deadline, and is invalid as soon as `
 closes. The agent presents it as `Authorization: Bearer <token>` on the MCP endpoints;
 `run_task` sends it, with the endpoints, as `mcp_servers` (`{"type": "url", "name",
 "url", "authorization_token"}`). Each call is checked (cmd, every policy, `R` open,
-expiry) and recorded, committed, and chained as a use exactly as a signed call is; its
+expiry) and recorded as a Task, committed, and chained exactly as a signed call is; its
 input records the label and the permitted `cmd`/`pol`, never the token. An unknown,
 expired, or invalidated token is refused with HTTP 401, a call outside the permitted
 `cmd`/`pol` with 403 (both `-32007`). `R` closes with dependencies `[U_last]` and the
@@ -376,8 +376,8 @@ response binding) — is verified against the committed sketch before the result
 the Construct answers its MCP and A2A callers in the same binding.
 
 **Close.** On an ATP agent's result the Construct verifies its outcome against the
-committed sketch (§8.2), runs the omission check (§9.5: every caller Task named by a use
-must list it in its public dependencies, and a caller Task still uncommitted at the end
+committed sketch (§8.2), runs the omission check (§9.5: every caller Task named by a Task
+the Construct records for a call must list that Task in its public dependencies, and a caller Task still uncommitted at the end
 of its registered retention window after the use counts as missing; a missing listing is
 reported as Integrity `compromised`. A caller at another Exchange cannot be checked:
 the Construct holds no credential there, so the check is logged as not possible), draws the challenge coin
@@ -387,7 +387,7 @@ commits; the events `run_task`, `open_task`, and `close_task` invoke an agent.
 
 **Streams** (§7.8). When a server answers a call with a stream (MCP Streamable HTTP
 `text/event-stream`, A2A `message/stream`, HTTP server-sent events), the Construct records
-every message in order in the use's `outcome.stream` — `{"message": m}`, plus `"seq": n`
+every message in order in the `outcome.stream` of the Task it records for the call — `{"message": m}`, plus `"seq": n`
 when it was forwarded, or `"reply": e` for a request the server sent back (sampling,
 elicitation, roots), which is answered with JSON-RPC `-32601` (method not supported),
 POSTed to the server as MCP clients send responses, and never forwarded. A server that
@@ -404,7 +404,7 @@ carries `atp/stream` = `{"seq": n, "chain": h_n}` (MCP: `params._meta`; A2A: the
 from a server of another binding is carried as data (an MCP `notifications/message`, an
 A2A `status-update`). MCP progress notifications are forwarded only when the call
 carried a progress token (passed to the server); log messages always. The final message
-is sent only after the use is committed and its response context carries
+is sent only after the Task for the call is committed and its response context carries
 `atp_metadata.stream` = `{"count", "chain"}`. Wire format:
 
 | Binding | Intermediate event | Final event |
@@ -467,7 +467,7 @@ standard input and output. It has no network port: the Construct is its only cli
   holds the Exchange API key, its key settings, and the credentials of proxied services
   (`ATP_SECRET_*`); a local server sees none of it, only the variables listed in `env`.
 - **Messages during a call** are handled as a streamed upstream response is (§7.8, "Streams"
-  below): every message is recorded in the use's `outcome.stream`; notifications are
+  below): every message is recorded in the `outcome.stream` of the Task for the call; notifications are
   forwarded to a caller that accepts a stream, each stored first (progress only with the
   caller's progress token); a request from the server is refused with `-32601` and recorded
   with the refusal. What the process writes to standard error goes to the Construct's log
@@ -480,17 +480,17 @@ standard input and output. It has no network port: the Construct is its only cli
   notices its input has closed (the built-in ones do, and stop their jobs), but a
   background process a tool started may be left running.
 - **If the process exits during a call**, stays silent past `timeout`, or the caller of a
-  streamed call goes away, the call is recorded as an error use (`outcome.error.code`
+  streamed call goes away, the call is recorded as a Task with an error outcome (`outcome.error.code`
   `server_exited` or `server_timeout`; `stream_interrupted` when messages of its stream
   had been received) and what is left of the process group is ended. The next call starts
   a fresh process, and its recorded outcome says so:
   `"session": {"restarted": true, "start": 2, "previous": {"reason": "exited", "exit_code": 1,
-  "signal": null, "during": "<the use in flight, or null>"}}` (`reason` is `exited`,
-  `timed_out`, `interrupted`, `protocol_error`, or `failed_to_start`). Only that first use
-  after a restart carries `outcome.session`.
+  "signal": null, "during": "<task_id of the Task for the call in flight, or null>"}}` (`reason` is `exited`,
+  `timed_out`, `interrupted`, `protocol_error`, or `failed_to_start`). Only the Task for the first
+  call after a restart carries `outcome.session`.
 - **A limit on processes.** At most `max_local_servers` (default 8) are held at once, over
   all open Tasks. A call that would need one more is refused before it is recorded as a
-  use (JSON-RPC `-32603`, HTTP 503), and may be tried again when a Task has closed.
+  Task (JSON-RPC `-32603`, HTTP 503), and may be tried again when a Task has closed.
 
 The built-in servers use only the standard library:
 
@@ -511,8 +511,8 @@ with the grant's `pol`, and prefer `files` when reading and writing files is eno
 so a Construct that runs on one keeps its Proofs where a responder can answer for it.
 With an archive configured (`archive_url` and `archive_did` in the config file, or
 `ATP_CONSTRUCT_ARCHIVE_URL` and `ATP_CONSTRUCT_ARCHIVE_DID`; in code,
-`Construct(archive=HttpProofArchive(url, did, client=…, signer=…))`), every Proof — each
-use's and `R`'s — is uploaded to the archive after it is written to the Construct's own
+`Construct(archive=HttpProofArchive(url, did, client=…, signer=…))`), every Proof — of each
+Task for a call and of `R` — is uploaded to the archive after it is written to the Construct's own
 store and before its Proof Sketch is committed, so no committed Task lacks an archived
 Proof. The upload is `PUT {archive_url}/proofs/{task_id}` with the Proof exactly as stored
 and a signed request (`ATP-Invocation`, `cmd` `/atp/proofs/put`, `args` binding the body by
@@ -565,7 +565,7 @@ Caveats: the public address is protected only by the secret (anyone who has it c
 commands as that user); there is one shell for every Task (files, jobs, and state carry
 over between Tasks, and nothing is cleaned up when a Task closes); the tunnel provider
 terminates TLS and sees the commands and their output; and the shell server keeps no
-record of its own: the Construct's use records are the only record.
+record of its own: the Tasks the Construct records for the calls are the only record.
 
 **Known limits.** The Construct does not perform an MCP `initialize` handshake or keep a
 session with upstream MCP servers, so a stateful upstream that requires a session fails.
@@ -656,7 +656,7 @@ with token access), within `R`'s capability and expiring with the turn
 (`deadline_seconds`, default `Settings.session_turn_seconds`); no call is served between
 turns. At each turn's end the agent's outcome is verified against its commit (§8.2), a
 streamed answer against its record (§7.8), and the omission check (§9.5) runs over the
-turn's uses; at close it runs once more over every use. A session closes on
+Tasks of the turn's calls; at close it runs once more over every Task of the chain. A session closes on
 `close_session`, or after `idle_seconds` (default `Settings.session_idle_seconds`, 300)
 with no turn under way; `Settings.max_session_turns` (1000) caps the turns of one `R`
 (`SessionFullError`: close it and continue it).
