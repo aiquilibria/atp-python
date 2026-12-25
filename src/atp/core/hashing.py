@@ -12,6 +12,7 @@ Public API
 - ``compute_data_hash(data)``         → ``"<hex>"``         — the same digest without the prefix
 - ``compute_dependencies_hash(deps)`` → ``"sha256:<hex>"``  — canonical hash of dependencies list
 - ``compute_classification_hash(c)``  → ``"sha256:<hex>"``  — hash of a classification (spec §5.3)
+- ``compute_context_hash(c)``         → ``"sha256:<hex>"``  — hash of a Proof's context (spec §5.1, §5.3)
 - ``dependency_to_proof_entry(dep)``  → dependency entry as carried in a Proof (spec §8.4)
 - ``proof_hash_formula(spec_version)``→ the formula a Proof's ``spec_version`` selects (spec §5.5)
 - ``compute_proof_hash(...)``         → ``"<hex>"``         — ephemeral proof hash (spec §5.5)
@@ -304,6 +305,45 @@ def compute_classification_hash(classification: Any) -> str:
     return hash_with_prefix(classification)
 
 
+# The members of a v0.3 Proof's ``atp_metadata.context`` (spec §5.1): a closed set.
+CONTEXT_MEMBERS = frozenset({"invoked_by"})
+INVOKED_BY_MEMBERS = frozenset({"system_uri", "task_id"})
+
+
+def check_context(context: Any) -> tuple[bool, str]:
+    """
+    Whether ``atp_metadata.context`` is of the closed form of spec §5.1: the empty
+    object, or ``{"invoked_by": {"system_uri": <string>, "task_id": <string>}}`` and
+    no other member.
+    """
+    if not isinstance(context, dict):
+        return False, "A context is an object (spec §5.1)"
+    extra = set(context) - CONTEXT_MEMBERS
+    if extra:
+        return False, f"A context carries only invoked_by (spec §5.1), not {sorted(extra)}"
+    if "invoked_by" not in context:
+        return True, "The context is valid"
+    invoked_by = context["invoked_by"]
+    if not isinstance(invoked_by, dict):
+        return False, "invoked_by is an object (spec §5.1)"
+    if set(invoked_by) != INVOKED_BY_MEMBERS:
+        return False, "invoked_by carries exactly system_uri and task_id (spec §5.1)"
+    if not all(isinstance(invoked_by[m], str) and invoked_by[m] for m in INVOKED_BY_MEMBERS):
+        return False, "invoked_by's system_uri and task_id are non-empty strings (spec §5.1)"
+    return True, "The context is valid"
+
+
+def compute_context_hash(context: Any) -> str:
+    """
+    ``context_hash`` of a v0.3 Proof (spec §5.1, §5.3): ``sha256:`` of the canonical
+    JSON of ``atp_metadata.context`` exactly as recorded; the empty object (nothing
+    invoked the Task) hashes as ``"{}"``.
+    """
+    if context is None:
+        raise ValueError("A v0.3 Proof carries a context (spec §5.1); none to hash")
+    return hash_with_prefix(context)
+
+
 # ---------------------------------------------------------------------------
 # Dependencies hash
 #
@@ -410,9 +450,10 @@ def proof_hash_formula(spec_version: Any) -> str | None:
     (spec §5.5), and nothing else selects:
 
     * a string beginning ``"0.3."`` → ``PROOF_HASH_V0_3``: the message ends with
-      ``classification_hash``, which the sketch MUST carry;
+      ``classification_hash`` and ``context_hash``, which the sketch MUST carry;
     * a string beginning ``"0.2."`` → ``PROOF_HASH_V0_2_1``: the message ends with
-      the timestamp, and the sketch MUST NOT carry a ``classification_hash``;
+      the timestamp, and the sketch MUST NOT carry ``classification_hash``,
+      ``context_hash``, or a context;
     * anything else → ``None``: no formula; the sketch fails verification.
     """
     if isinstance(spec_version, str):
@@ -436,6 +477,7 @@ def compute_proof_hash(
     dependencies_hash: str | None,
     timestamp: datetime | str,
     classification_hash: str | None = None,
+    context_hash: str | None = None,
     *,
     spec_version: str = ...,
 ) -> str: ...
@@ -449,6 +491,7 @@ def compute_proof_hash(  # type: ignore[misc]
     dependencies_hash: str | None = None,
     timestamp: datetime | str | None = None,
     classification_hash: str | None = None,
+    context_hash: str | None = None,
     *,
     spec_version: str = "0.3.0",
 ) -> str:
@@ -456,19 +499,21 @@ def compute_proof_hash(  # type: ignore[misc]
     Compute the proof hash (spec §5.5). For a v0.3 Proof::
 
         SHA256(system_uri | task_id | inv_hash | out_hash | deps_hash | timestamp
-               | classification_hash)
+               | classification_hash | context_hash)
 
     and for a v0.2.1 Proof the same message ending at ``timestamp``, with
     ``timestamp`` in canonical timestamp form (§5.3). ``spec_version`` selects the
-    formula (``proof_hash_formula``) and nothing else does: a v0.3 Proof without a
-    ``classification_hash``, a v0.2.1 Proof with one, and a ``spec_version`` that
-    selects no formula are errors, never a reason to try the other formula.
+    formula (``proof_hash_formula``) and nothing else does: a v0.3 Proof without
+    ``classification_hash`` or ``context_hash``, a v0.2.1 Proof with either, and a
+    ``spec_version`` that selects no formula are errors, never a reason to try another
+    formula. The formula of earlier drafts of v0.3, whose message ends at
+    ``classification_hash``, is retired and never computed.
 
     Accepts either a ``ProofSketch``, whose ``atp_metadata.spec_version`` selects
     the formula, or the individual parts::
 
         h = compute_proof_hash(proof_sketch)
-        h = compute_proof_hash(system_uri, task_id, inv, out, deps, ts, classification_hash)
+        h = compute_proof_hash(system_uri, task_id, inv, out, deps, ts, cls_hash, ctx_hash)
         h = compute_proof_hash(system_uri, task_id, inv, out, deps, ts, spec_version="0.2.1")
 
     Returns:
@@ -476,8 +521,8 @@ def compute_proof_hash(  # type: ignore[misc]
 
     Raises:
         ValueError: If a part is missing, ``spec_version`` selects no formula, or
-            ``classification_hash`` is missing, malformed, or present against the
-            formula selected.
+            ``classification_hash`` or ``context_hash`` is missing, malformed, or
+            present against the formula selected.
     """
     if hasattr(system_uri_or_sketch, "atp_metadata"):
         sketch = system_uri_or_sketch
@@ -488,6 +533,7 @@ def compute_proof_hash(  # type: ignore[misc]
         outcome_hash = sketch.cryptography.outcome_hash  # type: ignore[union-attr]
         dependencies_hash = sketch.cryptography.dependencies_hash  # type: ignore[union-attr]
         classification_hash = sketch.cryptography.classification_hash  # type: ignore[union-attr]
+        context_hash = sketch.cryptography.context_hash  # type: ignore[union-attr]
         timestamp = sketch.timestamp  # type: ignore[union-attr]
     else:
         system_uri = str(system_uri_or_sketch)
@@ -517,18 +563,23 @@ def compute_proof_hash(  # type: ignore[misc]
         canonical_timestamp(timestamp),  # type: ignore[arg-type]
     ]
     if formula == PROOF_HASH_V0_3:
-        if not classification_hash:
-            raise ValueError(
-                "compute_proof_hash: a v0.3 Proof carries classification_hash (spec §5.5)"
-            )
-        if not isinstance(classification_hash, str) or not _HASH_RE.fullmatch(classification_hash):
-            raise ValueError(
-                "compute_proof_hash: classification_hash is 'sha256:' and 64 lowercase "
-                "hex digits (spec §5.3)"
-            )
-        terms.append(classification_hash)
-    elif classification_hash is not None:
-        raise ValueError(
-            "compute_proof_hash: a v0.2.1 Proof carries no classification_hash (spec §5.5)"
-        )
+        for name, value in (
+            ("classification_hash", classification_hash),
+            ("context_hash", context_hash),
+        ):
+            if not value:
+                raise ValueError(f"compute_proof_hash: a v0.3 Proof carries {name} (spec §5.5)")
+            if not isinstance(value, str) or not _HASH_RE.fullmatch(value):
+                raise ValueError(
+                    f"compute_proof_hash: {name} is 'sha256:' and 64 lowercase "
+                    "hex digits (spec §5.3)"
+                )
+            terms.append(value)
+    else:
+        for name, value in (
+            ("classification_hash", classification_hash),
+            ("context_hash", context_hash),
+        ):
+            if value is not None:
+                raise ValueError(f"compute_proof_hash: a v0.2.1 Proof carries no {name} (spec §5.5)")
     return compute_sha256("|".join(terms))

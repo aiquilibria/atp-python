@@ -42,6 +42,7 @@ def make_proof(
             system_type="agent",
             task_id=task_id,
             classification=DEFAULT_CLASSIFICATION,
+            context={},
         ),
         invocation=invocation,
         outcome=outcome,
@@ -51,6 +52,7 @@ def make_proof(
             outcome_hash=hash_with_prefix(outcome),
             dependencies_hash=compute_dependencies_hash(deps),
             classification_hash=compute_classification_hash(DEFAULT_CLASSIFICATION),
+            context_hash=hash_with_prefix({}),
         ),
         timestamp=now,
         storage=ProofStorage(

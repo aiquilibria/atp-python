@@ -352,6 +352,11 @@ class ATPMetadata(BaseModel):
         classification: Task classification (REQUIRED by Exchange v0.2.0+).
             When ``None``, ``ATPClient.create_commit()`` substitutes
             ``DEFAULT_CLASSIFICATION`` (``unclassified``) automatically.
+        context: What invoked the Task (spec v0.3 §5.1), exactly as recorded: ``{}``
+            when nothing ATP can name invoked it, or ``{"invoked_by": {"system_uri",
+            "task_id"}}`` naming the Task within which the request it executes was
+            made. REQUIRED in a v0.3 Proof (``context_hash`` covers it); absent from a
+            v0.2.1 Proof. Omitted from JSON when ``None``.
     """
 
     spec_version: str = SPEC_VERSION
@@ -362,6 +367,7 @@ class ATPMetadata(BaseModel):
     # Classification is REQUIRED for all commits as of ATP v0.2.0 Exchange enforcement.
     # ATPClient.create_commit() substitutes DEFAULT_CLASSIFICATION when this is None.
     classification: Capability | None = None
+    context: dict[str, Any] | None = None
 
     # The classification exactly as received, when this object was parsed from JSON
     # (a commit read from the Exchange, a stored Proof), with the parsed value it
@@ -393,6 +399,13 @@ class ATPMetadata(BaseModel):
     @field_serializer("classification")
     def _classification(self, _value: Capability | None) -> dict[str, Any] | None:
         return self.classification_record()
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_context(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        if data.get("context") is None:
+            data.pop("context", None)
+        return data
 
 
 class DependencyEvaluation(BaseModel):
@@ -466,6 +479,10 @@ class Cryptography(BaseModel):
             as recorded (``compute_classification_hash``). REQUIRED in a v0.3 Proof,
             where it is the last term of ``proof_hash``; absent from a v0.2.1 Proof.
             Omitted from JSON when ``None``.
+        context_hash: sha256: prefixed hash of ``atp_metadata.context`` as recorded
+            (``compute_context_hash``). REQUIRED in a v0.3 Proof, where it is the last
+            term of ``proof_hash``; absent from a v0.2.1 Proof. Omitted from JSON when
+            ``None``.
     """
 
     algorithm: str = "SHA-256"
@@ -473,14 +490,16 @@ class Cryptography(BaseModel):
     outcome_hash: str  # "sha256:" + 64 lowercase hex chars
     dependencies_hash: str | None = None  # "sha256:" + 64 lowercase hex chars
     classification_hash: str | None = None  # "sha256:" + 64 lowercase hex chars (v0.3)
+    context_hash: str | None = None  # "sha256:" + 64 lowercase hex chars (v0.3)
 
     @model_serializer(mode="wrap")
     def _omit_absent_classification_hash(
         self, handler: SerializerFunctionWrapHandler
     ) -> dict[str, Any]:
         data: dict[str, Any] = handler(self)
-        if data.get("classification_hash") is None:
-            data.pop("classification_hash", None)
+        for member in ("classification_hash", "context_hash"):
+            if data.get(member) is None:
+                data.pop(member, None)
         return data
 
 

@@ -1,10 +1,10 @@
 """ATP v0.3.0 (draft) Exchange vectors (spec §4.5, §4.6, §5.5, §9.3, §11.4, §11.6).
 
 ``tests/vectors/vectors_v0.3.0_exchange.json`` is copied verbatim from the specification
-repository (``test-vectors/vectors_v0.3.0_exchange.json``, a draft file not yet committed
-there; copied 2026-12-04 with the ``assessment_signature`` cases and assessment reads of
-§9.3 at spec commit a24b3ff, SHA-256
-fe50c40bf1943bf01c05b762d496f22a8260f337a07cb6d18caa38551521c133), where
+repository (``test-vectors/vectors_v0.3.0_exchange.json``; copied 2026-12-25 at spec
+commit 4509e84, with ``context_hash`` in the v0.3 ``proof_hash``, the context cases of
+§5.1 and §9.2, and the token-access shape of §8.5, SHA-256
+d84a89a7c238c3c09af2ea68682cbb544e7d36347924e127dfb1642868c5b4b2), where
 ``test-vectors/generate_v0.3.0_exchange.py`` produces it independently of this SDK
 (dilithium-py, deterministic ML-DSA). Refresh it from there; do not edit it by hand.
 """
@@ -28,8 +28,10 @@ from atp.core.countersignature import (
 )
 from atp.core.hashing import (
     JSONTextError,
+    compute_sha256,
     canonical_json,
     compute_classification_hash,
+    compute_context_hash,
     compute_proof_hash,
     hash_with_prefix,
     parse_json,
@@ -237,10 +239,12 @@ def test_commit_signature_verifies():
             inputs["dependencies_hash"],
             inputs["timestamp"],
             inputs["classification_hash"],
+            inputs["context_hash"],
         )
         == SCS["proof_hash"]
     )
     assert compute_classification_hash(inputs["classification"]) == inputs["classification_hash"]
+    assert compute_context_hash(inputs["context"]) == inputs["context_hash"]
     assert commit_signature_message(SCS["proof_hash"]).decode() == SCS["message"]
     assert verify_commit_signature(
         SCS["system_signature"], SCS["proof_hash"], HISTORY, AT, did=SYSTEM["did"]
@@ -359,7 +363,8 @@ def test_assessment_reads_judge_the_key_at_recorded_at(case):
 
 
 # ---------------------------------------------------------------------------
-# proof_hash with classification_hash; the formula spec_version selects (§5.5)
+# proof_hash with classification_hash and context_hash; the formula spec_version
+# selects (§5.5)
 # ---------------------------------------------------------------------------
 
 PH = VECTORS["proof_hash"]
@@ -380,9 +385,15 @@ def test_proof_hash_cases(case):
         assert canonical_json(meta["classification"]) == case["classification_canonical"]
         assert compute_classification_hash(meta["classification"]) == case["classification_hash"]
         assert crypto["classification_hash"] == case["classification_hash"]
-        assert case["message"].endswith("|" + case["classification_hash"])
+        assert canonical_json(meta["context"]) == case["context_canonical"]
+        assert compute_context_hash(meta["context"]) == case["context_hash"]
+        assert crypto["context_hash"] == case["context_hash"]
+        assert case["message"].endswith(
+            "|" + case["classification_hash"] + "|" + case["context_hash"]
+        )
     else:
         assert "classification_hash" not in crypto
+        assert "context_hash" not in crypto and "context" not in meta
         assert case["message"].endswith("Z")
     # By parts.
     assert (
@@ -394,17 +405,21 @@ def test_proof_hash_cases(case):
             crypto["dependencies_hash"],
             proof["timestamp"],
             crypto.get("classification_hash"),
+            crypto.get("context_hash"),
             spec_version=meta["spec_version"],
         )
         == case["proof_hash"]
     )
-    # From the sketch as an Exchange serves it: the classification is hashed as received.
+    assert compute_sha256(case["message"]) == case["proof_hash"]
+    # From the sketch as an Exchange serves it: classification and context are hashed
+    # as received, and serialize again as received.
     sketch = sketch_from_record(proof)
     assert compute_proof_hash(sketch) == case["proof_hash"]
     assert check_sketch(sketch)[0]
-    assert (
-        sketch.model_dump(mode="json")["atp_metadata"]["classification"] == meta["classification"]
-    )
+    dumped = sketch.model_dump(mode="json")
+    assert dumped["atp_metadata"]["classification"] == meta["classification"]
+    assert dumped["atp_metadata"].get("context") == meta.get("context")
+    assert dumped["cryptography"] == crypto
 
 
 def _accepts(proof: dict, proof_hash: str) -> bool:
@@ -424,12 +439,54 @@ def _accepts(proof: dict, proof_hash: str) -> bool:
 @pytest.mark.parametrize("case", PH["negative"]["cases"], ids=lambda c: c["name"])
 def test_proof_hash_negatives(case):
     assert case["expect"] == "rejected"
+    assert case["reason"] in NEGATIVE_REASONS, case["reason"]
     if case["reason"] == "classification_member":
         # The closed member set of §6.1 is the Exchange's check at commit; a reader
         # hashes the classification as received, and these cases' hashes are consistent.
         assert _accepts(case["proof"], case["proof_hash"])
         return
     assert not _accepts(case["proof"], case["proof_hash"])
+
+
+NEGATIVE_REASONS = {
+    "classification_hash_mismatch",
+    "proof_hash_mismatch",
+    "classification_hash_missing",
+    "classification_hash_not_allowed",
+    "classification_member",
+    "context_hash_mismatch",
+    "context_missing",
+    "context_hash_missing",
+    "context_not_allowed",
+    "context_member",
+    "hash_format",
+    "spec_version",
+}
+
+
+def test_every_negative_reason_is_exercised():
+    reasons = {c["reason"] for c in PH["negative"]["cases"]}
+    assert reasons == NEGATIVE_REASONS
+
+
+def test_earlier_draft_v0_3_formula_is_refused():
+    """The message of earlier drafts of v0.3, ending at classification_hash, is retired."""
+    case = PH["cases"][0]
+    proof = case["proof"]
+    crypto, meta = proof["cryptography"], proof["atp_metadata"]
+    earlier = compute_sha256(case["message"].rsplit("|", 1)[0])
+    assert earlier != case["proof_hash"]
+    assert not _accepts(proof, earlier)
+    with pytest.raises(ValueError):
+        compute_proof_hash(
+            meta["system_uri"],
+            meta["task_id"],
+            crypto["invocation_hash"],
+            crypto["outcome_hash"],
+            crypto["dependencies_hash"],
+            proof["timestamp"],
+            crypto["classification_hash"],
+        )
 
 
 def test_proof_hash_positive_control():

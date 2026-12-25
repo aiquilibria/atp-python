@@ -14,7 +14,9 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from atp.core.hashing import (
+    check_context,
     compute_classification_hash,
+    compute_context_hash,
     compute_dependencies_hash,
     hash_with_prefix,
 )
@@ -40,6 +42,7 @@ def build_invocation(
     method: str = "query",
     source: str = DEFAULT_TRIGGER_SOURCE,
     requester_system_uri: str | None = None,
+    caller_task_id: str | None = None,
     authenticated: bool | None = None,
     context: dict[str, Any] | None = None,
     parameters: dict[str, Any] | None = None,
@@ -56,6 +59,11 @@ def build_invocation(
         source: What triggered execution — a free string; ``TRIGGER_SOURCES``
             lists the recommended values (spec §5.1).
         requester_system_uri: System URI of the requesting ATP system, if any.
+        caller_task_id: The caller's Task within which the request was made (the
+            request's ``caller_task_id``, spec §7.2). With ``requester_system_uri`` it is
+            what identifies the caller of an unsigned request, recorded as
+            ``trigger.caller_task_id`` (spec v0.3 §5.1); a signed request is recorded as
+            a ``ucan/invocation`` part instead.
         authenticated: Whether the requester was authenticated.
         context: Input context, if any.
         parameters: Input parameters, if any.
@@ -65,6 +73,8 @@ def build_invocation(
     trigger: dict[str, Any] = {"source": source}
     if requester_system_uri is not None:
         trigger["requester_system_uri"] = requester_system_uri
+    if caller_task_id is not None:
+        trigger["caller_task_id"] = caller_task_id
     if authenticated is not None:
         trigger["authenticated"] = authenticated
     task_input: dict[str, Any] = {"query": query}
@@ -132,6 +142,7 @@ def build_proof(
     dependencies: Iterable[Dependency] = (),
     timestamp: datetime | None = None,
     created_at: datetime | None = None,
+    context: dict[str, Any] | None = None,
 ) -> Proof:
     """
     Assemble a full Proof (spec §5.1) and compute its hashes.
@@ -153,8 +164,17 @@ def build_proof(
         dependencies: Declared dependencies (spec §8.4).
         timestamp: Task completion time (default: now).
         created_at: When the Proof is stored (default: ``timestamp``).
+        context: What invoked the Task (spec v0.3 §5.1): ``build_context(...)`` —
+            ``{"invoked_by": {"system_uri", "task_id"}}`` for a Task that executes a
+            request made within another Task, the empty object (the default) when
+            nothing ATP can name invoked it. Hashed into ``context_hash`` and so into
+            ``proof_hash`` (§5.5): set it here, not after.
     """
     require_valid_task_id(task_id)
+    context = {} if context is None else context
+    ok, message = check_context(context)
+    if not ok:
+        raise ValueError(message)
     timestamp = timestamp or datetime.now(UTC)
     created_at = created_at or timestamp
     deps = list(dependencies)
@@ -163,6 +183,7 @@ def build_proof(
         system_type=system_type,
         task_id=task_id,
         classification=classification or DEFAULT_CLASSIFICATION,
+        context=context,
     )
     return Proof(
         atp_metadata=metadata,
@@ -174,6 +195,7 @@ def build_proof(
             outcome_hash=hash_with_prefix(outcome),
             dependencies_hash=compute_dependencies_hash(deps),
             classification_hash=compute_classification_hash(metadata.classification_record()),
+            context_hash=compute_context_hash(context),
         ),
         timestamp=timestamp,
         storage=ProofStorage(
@@ -182,6 +204,41 @@ def build_proof(
             expires_at=created_at + timedelta(seconds=ttl_seconds),
         ),
     )
+
+
+def build_context(system_uri: str | None = None, task_id: str | None = None) -> dict[str, Any]:
+    """
+    The context of a Task (spec v0.3 §5.1): ``{"invoked_by": {"system_uri",
+    "task_id"}}`` when both the caller's System URI and its Task are known (the
+    request identified them), otherwise ``{}``: nothing ATP can name invoked it.
+    """
+    if system_uri and task_id:
+        return {"invoked_by": {"system_uri": system_uri, "task_id": task_id}}
+    return {}
+
+
+def caller_of_request(request: Any) -> tuple[str | None, str | None]:
+    """
+    The caller an unsigned request identifies (spec §5.1, §7.2): the
+    ``(requester_system_uri, caller_task_id)`` of its ATP request context — read from
+    ``atp_metadata`` at the top level of a body, or from an MCP ``_meta`` /
+    A2A ``metadata`` that carries it — each ``None`` when absent or not a string. A
+    signed request identifies its caller by its invocation instead (``iss`` and
+    ``meta.atp.caller_task_id``).
+    """
+    if not isinstance(request, dict):
+        return None, None
+    meta: Any = request.get("atp_metadata")
+    if not isinstance(meta, dict):
+        for member in ("_meta", "metadata"):
+            holder = request.get(member)
+            if isinstance(holder, dict) and isinstance(holder.get("atp_metadata"), dict):
+                meta = holder["atp_metadata"]
+                break
+    if not isinstance(meta, dict):
+        return None, None
+    uri, task = meta.get("requester_system_uri"), meta.get("caller_task_id")
+    return (uri if isinstance(uri, str) else None, task if isinstance(task, str) else None)
 
 
 def build_response_context(

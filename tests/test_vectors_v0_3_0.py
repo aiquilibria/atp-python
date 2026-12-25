@@ -2,7 +2,8 @@
 §11.6, §13.3).
 
 ``tests/vectors/vectors_v0.3.0.json`` is copied verbatim from the specification
-repository (``test-vectors/vectors_v0.3.0.json``), where ``test-vectors/generate_v0.3.0.py``
+repository (``test-vectors/vectors_v0.3.0.json``; copied 2026-12-25 at spec commit 4509e84, SHA-256
+ba04ec9faba9ab93b9c5773b368a7461a6690aeebbf9acdc91f8b59b8a77f058), where ``test-vectors/generate_v0.3.0.py``
 produces it with implementations independent of this SDK (dilithium-py for
 deterministic ML-DSA, dag-cbor and multiformats for DAG-CBOR and CIDs). Refresh it from
 there; do not edit it by hand.

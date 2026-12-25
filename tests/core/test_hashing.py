@@ -11,6 +11,8 @@ import pytest
 from atp.core.hashing import (
     JSONTextError,
     canonical_timestamp,
+    check_context,
+    compute_context_hash,
     compute_classification_hash,
     compute_data_hash,
     compute_dependencies_hash,
@@ -440,6 +442,7 @@ URI, TASK = "https://exchange.example.com/systems/a1b2b3", "1f0e6c58-9f3a-4d2b-8
 INV, OUT = "sha256:" + "a" * 64, "sha256:" + "b" * 64
 DEPS = compute_dependencies_hash([])
 TS = "2026-12-07T10:30:00.123Z"
+CTX = "sha256:" + compute_sha256("{}")
 CLASSIFICATION = {"ontology": {"ontology_uri": "https://agenttrustprotocol.org/ontology/v0.2.1",
                                "capabilities": ["unclassified"]}}  # fmt: skip
 
@@ -459,10 +462,59 @@ class TestProofHashFormula:
     def test_none(self, version):
         assert proof_hash_formula(version) is None
 
-    def test_v0_3_message_ends_with_the_classification_hash(self):
+    def test_v0_3_message_ends_with_the_classification_and_context_hashes(self):
         c = compute_classification_hash(CLASSIFICATION)
-        message = "|".join([URI, TASK, INV, OUT, DEPS, TS, c])
-        assert compute_proof_hash(URI, TASK, INV, OUT, DEPS, TS, c) == compute_sha256(message)
+        message = "|".join([URI, TASK, INV, OUT, DEPS, TS, c, CTX])
+        assert compute_proof_hash(URI, TASK, INV, OUT, DEPS, TS, c, CTX) == compute_sha256(message)
+
+    def test_the_earlier_draft_v0_3_formula_is_never_computed(self):
+        """A message ending at classification_hash is retired (spec §5.5)."""
+        c = compute_classification_hash(CLASSIFICATION)
+        with pytest.raises(ValueError, match="context_hash"):
+            compute_proof_hash(URI, TASK, INV, OUT, DEPS, TS, c)
+
+    def test_context_hash_of_the_empty_context_is_the_hash_of_braces(self):
+        assert compute_context_hash({}) == "sha256:" + compute_sha256("{}")
+        named = {"invoked_by": {"task_id": TASK, "system_uri": URI}}
+        assert compute_context_hash(named) == "sha256:" + compute_sha256(
+            '{"invoked_by":{"system_uri":"' + URI + '","task_id":"' + TASK + '"}}'
+        )
+
+    def test_a_changed_context_changes_proof_hash(self):
+        c = compute_classification_hash(CLASSIFICATION)
+        other = compute_context_hash({"invoked_by": {"system_uri": URI, "task_id": TASK}})
+        assert compute_proof_hash(URI, TASK, INV, OUT, DEPS, TS, c, CTX) != compute_proof_hash(
+            URI, TASK, INV, OUT, DEPS, TS, c, other
+        )
+
+    def test_v0_2_1_refuses_a_context_hash(self):
+        with pytest.raises(ValueError, match="v0.2.1"):
+            compute_proof_hash(URI, TASK, INV, OUT, DEPS, TS, None, CTX, spec_version="0.2.1")
+
+    @pytest.mark.parametrize(
+        "context",
+        [
+            {},
+            {"invoked_by": {"system_uri": "https://x/systems/a", "task_id": "t"}},
+        ],
+    )
+    def test_closed_context_accepted(self, context):
+        assert check_context(context)[0]
+
+    @pytest.mark.parametrize(
+        "context",
+        [
+            None,
+            [],
+            {"invoked_by": None},
+            {"invoked_by": {"system_uri": "https://x/systems/a"}},
+            {"invoked_by": {"system_uri": "https://x/systems/a", "task_id": "t", "x": 1}},
+            {"invoked_by": {"system_uri": "https://x/systems/a", "task_id": "t"}, "other": 1},
+            {"caller": "x"},
+        ],
+    )
+    def test_context_outside_the_closed_set_refused(self, context):
+        assert not check_context(context)[0]
 
     def test_classification_hash_is_of_the_canonical_json_as_recorded(self):
         canonical = (
@@ -488,8 +540,8 @@ class TestProofHashFormula:
         a = compute_classification_hash(CLASSIFICATION)
         b = compute_classification_hash({"description": "other", **CLASSIFICATION})
         assert a != b
-        assert compute_proof_hash(URI, TASK, INV, OUT, DEPS, TS, a) != compute_proof_hash(
-            URI, TASK, INV, OUT, DEPS, TS, b
+        assert compute_proof_hash(URI, TASK, INV, OUT, DEPS, TS, a, CTX) != compute_proof_hash(
+            URI, TASK, INV, OUT, DEPS, TS, b, CTX
         )
 
     def test_v0_3_requires_a_classification_hash(self):
@@ -510,7 +562,7 @@ class TestProofHashFormula:
     def test_the_two_formulas_never_agree(self):
         """A v0.2.1 message ends in "Z", a v0.3 message in a hex digit (spec §5.5)."""
         c = compute_classification_hash(CLASSIFICATION)
-        assert compute_proof_hash(URI, TASK, INV, OUT, DEPS, TS, c) != compute_proof_hash(
+        assert compute_proof_hash(URI, TASK, INV, OUT, DEPS, TS, c, CTX) != compute_proof_hash(
             URI, TASK, INV, OUT, DEPS, TS, spec_version="0.2.1"
         )
 

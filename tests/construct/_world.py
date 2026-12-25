@@ -5,8 +5,11 @@ that sends each host to an in-process handler, and small ATP participants.
 The fake Exchange implements the endpoints the runtime uses (spec v0.3 §12.1) and
 the commit checks that matter here: the system commit signature (§11.6), the
 recomputed ``proof_hash`` and ``dependencies_hash``, the closed dependency members
-(§8.4), one commit per Task (409), and acceptance of dependencies on Tasks
-committed later (§8.5). It records the order of commits and every assessment.
+(§8.4), the context and its hash (§5.1), one commit per Task (409), and, as an
+Exchange MAY (§11.5), refusal of a dependency on a Task of a system registered with it
+that has no commit, unless the entry carries Integrity ``compromised`` (the one
+exception, §8.2); a context naming a Task not yet committed is accepted. It records
+the order of commits and every assessment.
 """
 
 import json
@@ -23,6 +26,7 @@ from atp.core.config import ATPConfig
 from atp.core.countersignature import verify_commit_signature
 from atp.core.hashing import (
     canonical_timestamp,
+    check_context,
     compute_proof_hash,
     hash_with_prefix,
     proof_hash_formula,
@@ -73,6 +77,10 @@ class FakeExchange:
         self.open_reads = False
         self.unauthorized: list[str] = []  # paths refused for want of a credential
         self.exchange_keys: list[dict[str, Any]] = []  # JWKs served at /exchange/keys
+        # §8.4, §11.5: a dependency names a committed Task (save Integrity compromised).
+        self.refuse_uncommitted_dependencies = True
+        # Every read of a commitment: (path, the bearer key that read it).
+        self.commit_reads: list[tuple[str, str]] = []
 
     def authorized(self, request: httpx.Request) -> bool:
         scheme, _, token = request.headers.get("authorization", "").partition(" ")
@@ -119,6 +127,9 @@ class FakeExchange:
                 return _json(200, {"keys": system["keys"]})
             if parts[2:] == ["did.json"]:
                 return _json(200, self._did_document(system))
+            if parts[2:] == ["commits"] or (len(parts) == 5 and parts[4] == "commit"):
+                key = request.headers.get("authorization", "").partition(" ")[2].strip()
+                self.commit_reads.append((path, key))
             if parts[2:] == ["commits"]:
                 limit = int(request.url.params.get("limit", "10"))
                 offset = int(request.url.params.get("offset", "0"))
@@ -257,6 +268,8 @@ class FakeExchange:
         for dependency in sketch["dependencies"]:
             if not set(dependency) <= {"system_uri", "task_id", "evaluations"}:
                 return self._reject(400, "dependency members")
+            if self.refuse_uncommitted_dependencies and not self._committed_or_marked(dependency):
+                return self._reject(400, "dependency on an uncommitted Task")
         # §5.5, §11.5: spec_version selects the formula; a v0.3 commit carries the hash
         # of its classification, whose members form the closed set of §6.1.
         meta = sketch["atp_metadata"]
@@ -280,8 +293,18 @@ class FakeExchange:
                 return self._reject(400, "classification members")
             if crypto.get("classification_hash") != hash_with_prefix(classification):
                 return self._reject(400, "classification_hash mismatch")
+            # §5.1, §11.5 step 4 and 7: the context, of the closed set, and its hash.
+            if "context" not in meta:
+                return self._reject(400, "context required")
+            valid, reason = check_context(meta["context"])
+            if not valid:
+                return self._reject(400, f"context: {reason}")
+            if crypto.get("context_hash") != hash_with_prefix(meta["context"]):
+                return self._reject(400, "context_hash mismatch")
         elif "classification_hash" in crypto:
             return self._reject(400, "classification_hash in a v0.2.1 commit")
+        elif "context_hash" in crypto or "context" in meta:
+            return self._reject(400, "context in a v0.2.1 commit")
         try:
             proof_hash = compute_proof_hash(
                 uri,
@@ -291,6 +314,7 @@ class FakeExchange:
                 crypto["dependencies_hash"],
                 sketch["timestamp"],
                 crypto.get("classification_hash"),
+                crypto.get("context_hash"),
                 spec_version=meta["spec_version"],
             )
         except ValueError as e:
@@ -333,6 +357,20 @@ class FakeExchange:
                 "created_at": now,
                 "message": "committed",
             },
+        )
+
+    def _committed_or_marked(self, dependency: dict[str, Any]) -> bool:
+        """A dependency on a committed Task, outside this Exchange, or marked compromised."""
+        prefix = self.base + "/systems/"
+        uri = str(dependency.get("system_uri") or "")
+        if not uri.startswith(prefix):
+            return True
+        system_id = uri[len(prefix) :]
+        if system_id not in self.systems or (system_id, dependency.get("task_id")) in self.commits:
+            return True
+        return any(
+            e.get("evaluation_type") == "integrity" and e.get("evaluation_result") == "compromised"
+            for e in dependency.get("evaluations") or []
         )
 
     def _assess(self, body: dict[str, Any]) -> httpx.Response:
@@ -479,12 +517,20 @@ class Participant:
         dependencies: list[Dependency] = (),  # type: ignore[assignment]
         *,
         source: str = "agent",
+        context: dict[str, Any] | None = None,
     ) -> Proof:
         """Record and commit a Task (§8.1)."""
+        invoked_by = (context or {}).get("invoked_by") or {}
         proof = build_proof(
             system_uri=self.system_uri,
             task_id=task_id,
-            invocation=build_invocation(query, source=source),
+            context=context,
+            invocation=build_invocation(
+                query,
+                source=source,
+                requester_system_uri=invoked_by.get("system_uri"),
+                caller_task_id=invoked_by.get("task_id"),
+            ),
             outcome=build_outcome(response),
             ttl_seconds=3600,
             system_type=self.system_type,

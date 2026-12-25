@@ -190,7 +190,9 @@ async def test_commit_sends_the_v0_3_proof_hash(client):
         crypto["dependencies_hash"],
         payload["proof"]["timestamp"],
         crypto["classification_hash"],
+        crypto["context_hash"],
     )
+    assert crypto["context_hash"] == hash_with_prefix(payload["proof"]["atp_metadata"]["context"])
     # The Proof kept locally and the sketch committed agree.
     assert payload["proof"]["cryptography"] == proof.model_dump(mode="json")["cryptography"]
 
@@ -220,9 +222,12 @@ async def test_commit_of_a_v0_2_1_sketch_uses_the_v0_2_1_formula(client):
     sketch = _proof().to_sketch()
     sketch.atp_metadata.spec_version = "0.2.1"
     sketch.cryptography.classification_hash = None
+    sketch.cryptography.context_hash = None
+    sketch.atp_metadata.context = None
     payload = await _commit(client, sketch)
     crypto = payload["proof"]["cryptography"]
     assert "classification_hash" not in crypto
+    assert "context_hash" not in crypto and "context" not in payload["proof"]["atp_metadata"]
     assert payload["proof_hash"] == compute_proof_hash(
         SYSTEM_URI,
         TASK_ID,
@@ -232,6 +237,26 @@ async def test_commit_of_a_v0_2_1_sketch_uses_the_v0_2_1_formula(client):
         payload["proof"]["timestamp"],
         spec_version="0.2.1",
     )
+
+
+async def test_commit_refuses_a_v0_2_1_sketch_with_a_context(client):
+    sketch = _proof().to_sketch()
+    sketch.atp_metadata.spec_version = "0.2.1"
+    sketch.cryptography.classification_hash = None
+    await _refused(client, sketch, "v0.2.1 Proof Sketch carries no context")
+
+
+async def test_commit_refuses_a_context_changed_after_the_proof_was_built(client):
+    sketch = _proof().to_sketch()
+    sketch.atp_metadata.context = {"invoked_by": {"system_uri": SYSTEM_URI, "task_id": TASK_ID}}
+    await _refused(client, sketch, "context_hash is not the hash")
+
+
+async def test_commit_refuses_a_context_outside_the_closed_set(client):
+    sketch = _proof().to_sketch()
+    sketch.atp_metadata.context = {"caller": "x"}
+    sketch.cryptography.context_hash = None
+    await _refused(client, sketch, "context is not valid")
 
 
 async def test_commit_refuses_a_v0_2_1_sketch_with_a_classification_hash(client):
@@ -325,6 +350,10 @@ def test_v0_3_sketch_relabeled_v0_2_1_does_not_keep_its_proof_hash():
     with pytest.raises(ValueError, match="v0.2.1 Proof carries no classification_hash"):
         compute_proof_hash(sketch_from_record(copy.deepcopy(served)))
     del served["cryptography"]["classification_hash"]
+    with pytest.raises(ValueError, match="v0.2.1 Proof carries no context_hash"):
+        compute_proof_hash(sketch_from_record(copy.deepcopy(served)))
+    del served["cryptography"]["context_hash"]
+    del served["atp_metadata"]["context"]
     served["atp_metadata"]["classification"]["description"] = "Something else"
     assert compute_proof_hash(sketch_from_record(served)) != signed
 

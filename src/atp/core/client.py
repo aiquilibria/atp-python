@@ -37,7 +37,9 @@ from atp.core.exceptions import (
 from atp.core.hashing import (
     PROOF_HASH_V0_3,
     canonical_timestamp,
+    check_context,
     compute_classification_hash,
+    compute_context_hash,
     compute_proof_hash,
     parse_json,
     parse_timestamp,
@@ -617,6 +619,35 @@ class ATPClient:
                 )
         elif proof_sketch.cryptography.classification_hash is not None:
             raise ATPCommitError("A v0.2.1 Proof Sketch carries no classification_hash (spec §5.5)")
+
+        # Spec §5.1, §5.5: a v0.3 sketch carries its context (the empty object when
+        # nothing invoked the Task) and its hash, which proof_hash covers; a v0.2.1
+        # sketch carries neither.
+        if formula == PROOF_HASH_V0_3:
+            if proof_sketch.atp_metadata.context is None:
+                if proof_sketch.cryptography.context_hash is not None:
+                    raise ATPCommitError(
+                        "The sketch carries a context_hash but no context (spec §5.1)"
+                    )
+                proof_sketch.atp_metadata.context = {}
+            valid, reason = check_context(proof_sketch.atp_metadata.context)
+            if not valid:
+                raise ATPCommitError(f"The sketch's context is not valid: {reason}")
+            expected = compute_context_hash(proof_sketch.atp_metadata.context)
+            if proof_sketch.cryptography.context_hash is None:
+                proof_sketch.cryptography.context_hash = expected
+            elif proof_sketch.cryptography.context_hash != expected:
+                raise ATPCommitError(
+                    "cryptography.context_hash is not the hash of atp_metadata.context "
+                    "(spec §5.5); the context of a Proof cannot change after the Proof is built"
+                )
+        elif (
+            proof_sketch.cryptography.context_hash is not None
+            or proof_sketch.atp_metadata.context is not None
+        ):
+            raise ATPCommitError(
+                "A v0.2.1 Proof Sketch carries no context or context_hash (spec §5.5)"
+            )
 
         # Compute ephemeral proof_hash — sent alongside the sketch so the Exchange
         # can validate it without storing it.
