@@ -44,7 +44,6 @@ from atp.core.config import ATPConfig
 from atp.core.identity import ExchangeResolver
 from atp.core.keys import SigningKey
 from atp.core.models import Dependency
-from atp.core.ucan import decode_invocation
 from atp.core.proof import new_task_id
 from atp.core.signed_requests import (
     RequestVerifier,
@@ -55,6 +54,7 @@ from atp.core.signed_requests import (
     mcp_args,
     mcp_tools_call_params,
 )
+from atp.core.ucan import decode_invocation
 
 from ._world import Participant, Router, parse_proofs_header
 

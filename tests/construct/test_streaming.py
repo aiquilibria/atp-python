@@ -14,8 +14,8 @@ from atp.construct import AgentTarget, Grant, HttpProxy, HttpRequest, McpProxy, 
 from atp.core.hashing import hash_with_prefix
 from atp.core.models import Proof
 from atp.core.proof import build_outcome, build_proof, new_task_id, record_request
-from atp.core.ucan import decode_invocation
 from atp.core.streams import chain_next, chain_start, stamp, verify_stream, with_container
+from atp.core.ucan import decode_invocation
 
 from ._streaming import SSE, StreamingHttp, StreamingMcp, log, progress, sampling
 from .test_runtime import deadline, sketch
