@@ -6,7 +6,7 @@ Resources:
 - KMS key ``ML_DSA_65`` (``SIGN_VERIFY``): the Construct's registered key (spec §4.6);
   the private key never leaves KMS.
 - DynamoDB table (partition key ``pk``, TTL ``expires_at``): Task records with the
-  chain head, commit states, and the nonce cache (spec §7.5, §8.5).
+  calls served within each Task, commit states, and the nonce cache (spec §7.5, §8.5).
 - S3 bucket with Object Lock in ``COMPLIANCE`` mode: Proofs under ``proofs/``, each
   retained until its ``expires_at`` (§5.1); a one-day default retention covers any
   object written without its date. The runtime has no ``s3:ListBucket``: whether a
