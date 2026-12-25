@@ -1197,7 +1197,7 @@ class Construct:
         The request that invokes the agent within ``task_id`` (``R``): its body and
         headers, the ``ucan/delegation`` parts of ``delegations``, and the request as
         ``R`` records it (a content part, §5.6; a token left out). ``context_id`` is
-        the A2A ``contextId`` of the message (a Task kept open across invocations).
+        the A2A ``contextId`` of the message, if one is to be set.
         """
         context = build_request_context(task_id, requester_system_uri=self.system_uri)
         proofs = [d.to_base64url() for d in delegations]
@@ -2396,8 +2396,7 @@ class Construct:
         Callers registered at another Exchange cannot be checked: this Construct holds
         no credential for that Exchange and reads only its own (spec v0.3 §16), so the check is not
         possible and is logged as a warning. ``name`` names the scheduled recheck
-        (default ``omission-<task_id>``; a Task kept open checks each invocation's uses
-        under its own name, so that one recheck does not replace another).
+        (default ``omission-<task_id>``).
         """
         report = OmissionReport()
         wanted = set(only) if only is not None else None

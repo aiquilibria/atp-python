@@ -224,11 +224,14 @@ reference pipeline wires five systems across three frameworks with a few dozen l
 ## 🏛️ Construct runtime
 
 `atp.construct` runs a Construct (spec v0.3 §4.3, §8.5). A Construct acts for its
-*principal*, the party that invokes it: it opens a Task `R`, gives the agent it invokes
-access to the principal's attached servers — by signing a UCAN delegation for each server
-an ATP agent may use, or by issuing a bearer token to an agent that is not ATP-compliant —
-serves those servers while `R` is open, records each use as a Task when it occurs, and
-closes `R` when the agent returns.
+*principal*, the party that invokes it: for each request of the principal it opens one
+Task `R`, gives the agent it invokes access to the principal's attached servers — by
+signing a UCAN delegation for each server an ATP agent may use, or by issuing a bearer
+token to an agent that is not ATP-compliant — serves those servers while `R` is open,
+records each call it serves as a Task of its own when it occurs, and commits `R` when the
+agent's answer is verified: nothing stays open after it. Every Task carries
+`atp_metadata.context`: `{}`, or `{"invoked_by": {"system_uri", "task_id"}}` naming the
+Task within which its request was made (spec v0.3 §5.1).
 
 ```python
 from datetime import UTC, datetime, timedelta
@@ -321,10 +324,12 @@ verified (§9.4 except the policy step).
 
 **Serve.** Each call is verified (signature, audience, time, nonce, `args` and `cmd`, and
 the chain of §9.4, including `cmd`, `pol`, and `max_depth`); the Construct checks that `R`
-is open, unexpired, and issued the chain's root delegation; claims the chain head with one
-conditional write; forwards; records the call as Task `U_k` with dependencies `[R, U_(k-1)]` (plus
-the linked Task); stores its Proof; commits it with the system signature; and only then
-returns the response context with `responder_task_id: U_k`. A call failing the checks of
+is open, unexpired, and issued the chain's root delegation, noting the call in `R`'s record
+with one conditional write; forwards; records the call as a Task whose context names the
+caller's Task (the signed invocation's `iss` and `meta.atp.caller_task_id`) and whose only
+dependency is the Task of the linked system it forwarded to, if any; stores its Proof;
+commits it with the system signature; and only then returns the response context with
+that Task as `responder_task_id`. A call failing the checks of
 §7.5 is refused with `-32006` (HTTP 401); one whose chain, command, policy, depth, or Task
 state does not permit it, with `-32007` (HTTP 403); a tool the server does not have, with
 `-32602`. A commit the Exchange does not accept is retried for `hold_seconds`, then the
@@ -343,14 +348,15 @@ opened.access  # IssuedToken: token, label, lenient, expires_at, endpoints, leni
 
 The token (256 random bits) is stored only as its hash, bound to `R`, carries the
 permitted `[{cmd, pol}]`, expires at `R`'s deadline, and is invalid as soon as `R`
-closes. The agent presents it as `Authorization: Bearer <token>` on the MCP endpoints;
+is committed. The agent presents it as `Authorization: Bearer <token>` on the MCP endpoints;
 `run_task` sends it, with the endpoints, as `mcp_servers` (`{"type": "url", "name",
 "url", "authorization_token"}`). Each call is checked (cmd, every policy, `R` open,
-expiry) and recorded as a Task, committed, and chained exactly as a signed call is; its
-input records the label and the permitted `cmd`/`pol`, never the token. An unknown,
-expired, or invalidated token is refused with HTTP 401, a call outside the permitted
-`cmd`/`pol` with 403 (both `-32007`). `R` closes with dependencies `[U_last]` and the
-agent's answer as received. An agent that becomes ATP-compliant keeps the same endpoints
+expiry) and recorded as a Task and committed as a signed call is; its input records the
+label and the permitted `cmd`/`pol`, never the token, and its context names `R`, which
+stands for the agent. An unknown, expired, or invalidated token is refused with HTTP 401,
+a call outside the permitted `cmd`/`pol` with 403 (both `-32007`). `R` lists every Task
+recorded for the agent's calls among its dependencies and records the agent's answer as
+received. An agent that becomes ATP-compliant keeps the same endpoints
 and tools, and signs instead.
 
 **Strict and lenient addresses.** The Construct's address refuses handshakes without
@@ -372,18 +378,30 @@ over `http` (signed body digest in `ATP-Invocation`), `mcp` (`tools/call` in the
 binding, request context in `params._meta`), or `a2a` (`message/send`, in the message
 `metadata`). The response context — the body, `_meta["atp/response"]` of the
 `CallToolResult` (beside `_atp_task_id`), or `metadata["atp/response"]` of the reply (§7.5,
-response binding) — is verified against the committed sketch before the result is returned;
-the Construct answers its MCP and A2A callers in the same binding.
+response binding) — is verified against the committed sketch, whose context must name the
+Task recorded for the call, before the result is returned (an answer whose commit cannot be
+read within `Settings.agent_commit_seconds` is recorded as received and its Task listed
+with Integrity `compromised`, §8.2); the Construct answers its MCP and A2A callers in the
+same binding.
 
-**Close.** On an ATP agent's result the Construct verifies its outcome against the
-committed sketch (§8.2), runs the omission check (§9.5: every caller Task named by a Task
-the Construct records for a call must list that Task in its public dependencies, and a caller Task still uncommitted at the end
-of its registered retention window after the use counts as missing; a missing listing is
-reported as Integrity `compromised`. A caller at another Exchange cannot be checked:
-the Construct holds no credential there, so the check is logged as not possible), draws the challenge coin
-(`Settings.challenge_probability`), and commits `R` last with dependencies `[A, U_last]`.
-Scheduled events (`handle_event`) close Tasks whose agent never returns and retry pending
-commits; the events `run_task`, `open_task`, and `close_task` invoke an agent.
+**Close.** On an ATP agent's answer the Construct verifies its outcome against the
+committed sketch, and that its context names `R` (§8.2); an answer whose commit cannot be
+read within `Settings.agent_commit_seconds` (300 at most) is recorded as received, its Task
+listed with Integrity `compromised` and reported, and `R` is committed all the same. It
+runs the omission check (§9.5: the caller Task a call's Task names must list that Task among
+its dependencies, and a caller Task still uncommitted at the end of its registered retention
+window after the call counts as missing; a missing listing is reported as Integrity
+`compromised` by the call's Task, with its Proof, which holds the signed request, as
+evidence. A caller at another Exchange cannot be checked: the Construct holds no credential
+there, so the check is logged as not possible), draws the challenge coin
+(`Settings.challenge_probability`), and commits `R` after the Tasks of its calls, with its
+outcome the agent's answer as received and its dependencies `[R_prev?, A]` (for a token
+agent, `[R_prev?, U_1, …]`). `continues=` (on `open_task`, `run_task`,
+`run_task_stream`) names the earlier Task a request continues, which `R` lists first.
+`stop_task(R)` asks the request under way to stop, from any request or instance.
+Scheduled events (`handle_event`) close Tasks whose agent never returns, retry pending
+commits, recover streams a stopped process left, and check omissions again; the events
+`run_task`, `open_task`, and `close_task` invoke an agent.
 
 **Streams** (§7.8). When a server answers a call with a stream (MCP Streamable HTTP
 `text/event-stream`, A2A `message/stream`, HTTP server-sent events), the Construct records
@@ -616,79 +634,27 @@ uv run --with-requirements deploy/aws/requirements.txt --extra dev python -m pyt
 > policy leaves ML-KEM out of the default groups; there `pq_tls_support()` reports why
 > and https requests raise `TransportSecurityError`.
 
-### Sessions: a Task kept open across invocations
+### One Task per request
 
-A Construct may keep its Task `R` open across the successive requests of one
-conversation (spec v0.3 §8.5, "A Task kept open"). `atp.construct.sessions`
-(`construct.sessions`, with shortcuts on `Construct`) runs such a *session*: each
-request is a *turn*, one invocation of the agent within `R`.
+A conversation is a sequence of requests, each its own Task `R` (spec v0.3 §8.5): the
+next request continues the one before and lists it first among its dependencies. Nothing
+stays open between requests, so there is no idle period and no event scheduled for an
+open Task.
 
 ```python
-from atp.construct import AgentTarget, Grant
-from atp.construct.sessions import SESSION_CLASSIFICATION
-
-info = await construct.open_session(
-    AgentTarget(did="did:web:…:systems:a1b2b3", url="https://agent.example.com/", transport="a2a"),
-    [Grant("/crm", pol=[["like", ".name", "contacts.*"]]), Grant("/kb")],  # R's capability
-    principal="member-42",                   # kept in the session's state, not its record
-    classification=SESSION_CLASSIFICATION,   # "conversational"; the default is unclassified
-)
-turn = await construct.begin_turn(info.task_id, "Summarize our EU accounts")  # refusals raise here
-async for event in turn.events():
-    ...  # turn_opened, message, use_started, use_committed, heartbeat, turn_result
-await construct.stop_turn(info.task_id)      # from any request or instance: a flag in R's record
-closed = await construct.close_session(info.task_id)
-later = await construct.open_session(agent, grants, continues=info.task_id)  # R' lists R first
-history = await construct.session_history(info.task_id)  # index, turns, every Proof verified
+closed = await construct.run_task(agent, "Summarize our EU accounts", grants, deadline=deadline)
+later = await construct.run_task(agent, "And the US?", grants, deadline=deadline,
+                                 continues=closed.task_id)   # R' lists R first
+async for line in construct.run_task_stream(agent, "…", grants, deadline=deadline,
+                                            continues=later.task_id):
+    ...  # {"opened"}, {"message"} for each message of the answer, then the final line
 ```
 
-| Event (`type`) | Members |
-|---|---|
-| `turn_opened` | `session_id`, `seq` (from 1), `deadline`, `started_at` |
-| `message` | `seq`, `message`: the agent's message as forwarded, with `atp/stream` (`T` is `R`, counted from 1 in each turn); uncommitted until `turn_result` |
-| `use_started` | `use_id`, `cmd`, `tool`, `by` (the caller's DID, or a token agent's label), `at` |
-| `use_committed` | `use_id`, `cmd`, `tool`, `request` (as received), `outcome` (as recorded), `status`, `committed`, `commit_pending` |
-| `heartbeat` | nothing for `Settings.stream_heartbeat_seconds` |
-| `turn_result` | `session_id`, `seq`, `state` (`answered`, `failed`, `interrupted`), `response`, `outcome`, `error`, `agent_task` (`{system_uri, task_id, proof_hash}` or `null`), `verification` (`integrity`: `verified`, `compromised`, `pending`; `stream_mismatch`; `omitted`; `omission_pending`), `atp_metadata` (`responder_task_id` `R`, `stream` `{count, chain}`), `uses`, `commit` (`{session: open, turn: recorded}`), `timing` |
-
-Each turn signs fresh UCAN delegations rooted in `R` (or issues a fresh token to an agent
-with token access), within `R`'s capability and expiring with the turn
-(`deadline_seconds`, default `Settings.session_turn_seconds`); no call is served between
-turns. At each turn's end the agent's outcome is verified against its commit (§8.2), a
-streamed answer against its record (§7.8), and the omission check (§9.5) runs over the
-Tasks of the turn's calls; at close it runs once more over every Task of the chain. A session closes on
-`close_session`, or after `idle_seconds` (default `Settings.session_idle_seconds`, 300)
-with no turn under way; `Settings.max_session_turns` (1000) caps the turns of one `R`
-(`SessionFullError`: close it and continue it).
-
-`R` is committed at close with dependencies `[R_prev, A_1, …, A_n, U_last]` and records
-the agent Tasks by id and hash, as aiquilibria-desktop does, so either implementation
-verifies the other's sessions (`check_session_index`; `tests/go/session_index`):
-
-```json
-{"result": {"response": {"tasks": [
-   {"system_uri": "https://exchange.example.com/systems/a1b2b3",
-    "task_id": "4c1f…", "proof_hash": "9f2c…(64 hex)"}]}, "actions": []},
- "status": "success", "error": null}
-```
-
-A `proof_hash` is never null: while an agent Task's commit cannot be read, `R`'s commit
-is held (its commit state is `pending` with `held` naming the Tasks awaited) and retried
-until every hash is known. A turn in which the agent named no Task (unreachable,
-stopped, interrupted) has no entry. For an agent with token access there is no agent
-Task: `R`'s invocation input is `{"label", "permitted", "parts": []}`, its dependencies
-`[R_prev, U_last]` (or fewer), and its `outcome.result.response` is `{"answers":
-[{"request", "permitted", "outcome"}, …]}`, each turn's answer as received with every
-message of a streamed answer in its `outcome.stream`.
-
-The session's state lives only in the key-value store (`task:<R>`, `turn:<R>:<n>`,
-`answer:<R>:<n>`, the register `sessions`) and its Proofs in the object store, so the
-same code runs in a long-lived process and on a per-request host: a turn runs inside
-the request that streams it, a stop from another request sets a flag the running turn
-polls (`Settings.session_poll_seconds`), idle close is a one-time `session_idle` event
-re-armed at each turn's end, and a turn whose process stopped ends as interrupted
-(§7.8, broken streams) when its lease passes (`session_turn` event) or at startup
-(`atp-construct serve` calls `sessions.recover(orphaned=True)`); the session stays open.
+`ClosedTask` carries `task_id`, `agent_task_id`, `dependencies`, `outcome` (the answer as
+received), `calls` (the Tasks recorded for its calls), `continues`, `integrity`,
+`agent_uncommitted`, `commit_pending`, and the omission and stream findings. A request
+whose process stopped is committed as interrupted (§7.8, broken streams) when its lease
+passes, or at startup (`atp-construct serve` calls `recover_streams(orphaned=True)`).
 Stand-in agents for tests and local runs are in `examples/standin_agents`.
 
 **The conversation page.** A hosted Construct also serves a page for its principal's

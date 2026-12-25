@@ -153,8 +153,7 @@ class UseStream:
         self.sink = sink
         self.store = store
         self.lease_until = lease_until
-        # Where the entries are stored: the Task, or one invocation of the agent
-        # within a Task kept open across invocations (``T`` is the Task all the same).
+        # Where the entries are stored (by default, under the Task itself).
         self.store_key = store_key or task_id
         self.entries: list[dict[str, Any]] = []
         self.upstream: list[Any] = []

@@ -5,15 +5,18 @@ The runtime is vendor-neutral: it depends only on these ports, and a backend
 (``atp.construct.local``, ``atp.construct.aws``) supplies them.
 
 ===================  =====================================================================
-``KeyValueStore``    items with versions and conditional writes: the chain head and the
-                     state of each Task the Construct opens, the commit state of each
-                     Task it records, and the nonce cache of signed requests (§7.5, §8.5)
+``KeyValueStore``    items with versions and conditional writes: the state of each Task
+                     the Construct opens (and the calls served within it), the commit
+                     state of each Task it records, and the nonce cache of signed
+                     requests (§7.5, §8.5)
 ``ObjectStore``      create-only objects with a retention lock: the Proofs (§5.1)
 ``SecretStore``      credentials the Construct holds for services that are not
                      ATP-compliant, which it proxies (§4.3)
 ``Signer``           the registered ML-DSA-65 key (``atp.core.keys.Signer``, §4.6)
 ``Scheduler``        optional: one-time events, to close Tasks whose agent never
-                     returns and to commit what the Exchange did not accept in time
+                     returns, to commit what the Exchange did not accept in time, to
+                     recover streams a stopped process left, and to check omissions
+                     again (§7.8, §8.5, §9.5)
 ===================  =====================================================================
 
 Inbound, the platform hands the runtime one ``HttpRequest`` per call and takes back

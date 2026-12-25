@@ -167,7 +167,7 @@ ATP_HOST_ADMIN_TOKEN=… uv run --extra serve atp-construct-host serve \
 | `--console-origins` | `ATP_HOST_CONSOLE_ORIGINS` | Console origins whose pages may upload a credential (CORS) |
 | | `ATP_HOST_ADMIN_TOKEN` | The admin API's bearer token; unset turns the API off |
 | | `ATP_CONSOLE_URL` | The console, passed to each Construct whose unit names none |
-| | `ATP_SESSION_IDLE_SECONDS`, `ATP_SESSION_TURN_SECONDS`, `ATP_SESSION_POLL_SECONDS`, `ATP_MAX_SESSION_TURNS`, `ATP_HOLD_SECONDS`, `ATP_STREAM_LEASE_SECONDS` | Passed to every Construct, as the cloud release's environment |
+| | `ATP_POLL_SECONDS`, `ATP_HOLD_SECONDS`, `ATP_STREAM_LEASE_SECONDS` | Passed to every Construct, as the cloud release's environment |
 
 The process serves plain HTTP: TLS 1.3 with X25519MLKEM768 ends in front of it.
 
@@ -198,7 +198,7 @@ terminator), a member `signing_key`, `runtime_path`, `api_key_secret`
   response, which records the stream as interrupted. The process's control path is not
   reachable through the supervisor.
 - A Construct's process registers (idempotently) and recovers what a stopped process
-  left (`recover_streams`, `sessions.recover(orphaned=True)`) when it starts, as a new
+  left (`recover_streams(orphaned=True)`) when it starts, as a new
   cloud instance does. A process that exits is started again with a backoff (0.5 s
   doubling to 30 s); `restart` restarts one on purpose; a restarted supervisor starts
   every serving Construct again.

@@ -819,8 +819,8 @@ server (`/`), `pol` narrows it, for example `[["==", ".name", "getContact"]]`;
 
 | Event | Answer |
 |---|---|
-| `{"atp_construct": "run_task", "agent", "request", "grants", "deadline_seconds"}` | opens `R`, invokes the agent at its `url`, closes `R` on its answer: `{task_id, agent_task_id, outcome, omitted, commit_pending}` |
-| `{"atp_construct": "open_task", "agent", "request", "grants", "deadline_seconds"}` | opens `R` without invoking the agent: `{task_id, deadline, delegations, access}` |
+| `{"atp_construct": "run_task", "agent", "request", "grants", "deadline_seconds", "continues"}` | opens `R` (continuing the earlier Task `continues`, which it lists first, if given), invokes the agent at its `url`, commits `R` on its answer: `{task_id, agent_task_id, outcome, omitted, commit_pending, calls, continues, dependencies, …}` |
+| `{"atp_construct": "open_task", "agent", "request", "grants", "deadline_seconds", "continues"}` | opens `R` without invoking the agent: `{task_id, deadline, delegations, access}` |
 | `{"atp_construct": "close_task", "task_id", "response"}` (or `"error": {code, message}`) | closes `R` with the agent's answer: as `run_task` |
 | `{"atp_construct": "run_task", "stream": true, …}` | as `run_task`, with the agent's answer streamed (below); invoke with `InvokeWithResponseStream` |
 
@@ -874,20 +874,20 @@ Construct's `LenientHostname`). The token is returned only here and in the reque
 `run_task` sends the agent (`mcp_servers`: `{"type": "url", "name", "url",
 "authorization_token"}` per server); the Construct stores only its SHA-256 hash, under
 `<construct-id>#token:sha256:…` in the shared table. It expires at `R`'s deadline and
-is invalid once `R` closes. Calls with it (`Authorization: Bearer <token>` on the MCP
-endpoints) are recorded as Tasks whose input names the agent by its label and the
-token's permitted `cmd`/`pol`; `R` closes with dependencies `[U_last]` and the agent's
-answer as received. Refusals: an unknown, expired, or invalidated token is HTTP 401
+is invalid once `R` is committed. Calls with it (`Authorization: Bearer <token>` on the
+MCP endpoints) are recorded as Tasks whose input names the agent by its label and the
+token's permitted `cmd`/`pol` and whose context names `R`; `R` lists every one of them
+among its dependencies and records the agent's answer as received (spec v0.3 §8.5). Refusals: an unknown, expired, or invalidated token is HTTP 401
 (`WWW-Authenticate: Bearer error="invalid_token"`), a call outside the permitted
 `cmd`/`pol` HTTP 403, both JSON-RPC `-32007`.
 
-## Sessions (a Task kept open)
+## One Task per request
 
-A conversation with an agent is a *session* (spec v0.3 §8.5, "A Task kept open"):
-the Construct's Task `R` stays open across the agent's invocations (*turns*) and is
-committed when it closes (`atp.construct.sessions`; README, "Sessions"). The hosted
-conversation API is built on it; this section says where its state lives and how the
-two hosting models run it.
+Each request of the principal is one Task `R` of the Construct (spec v0.3 §8.5), opened
+on the request and committed when the agent's answer is verified; nothing stays open
+between requests, so no event is scheduled for an open Task, and there is no idle
+period. The hosted conversation API is built on it; this section says where its state
+lives and how the two hosting models run it.
 
 **Where the state lives.** Only in the organization's own storage, never in the
 platform's: the shared table (each item under `<construct-id>#`, `GetItem` and `PutItem`
@@ -895,44 +895,25 @@ only, every change a conditional write) and the Proof bucket.
 
 | Item (under `<construct-id>#`) | Holds |
 |---|---|
-| `task:<R>` | the session: open or closed, its capability, the turn under way and its lease (the turn's deadline) and owner, the current turn's delegation CIDs or token hash, the Tasks recorded for calls and the chain head, the stop flag, the idle period and last activity, the Task it continues and the one that continues it, the principal |
-| `turn:<R>:<n>` | each turn: state, timing, the Tasks recorded for its calls, the agent Task with its evaluations and `proof_hash` (or the hash of the outcome received while the commit is unreadable), the stream's `{count, chain}`, the omission check's findings |
-| `answer:<R>:<n>` (and `.k` pieces) | an agent with token access: the answer as received, every message of it |
-| `stream:<R>.turn<n>` … | a token agent's answer in progress, each message stored before it is forwarded (§7.8) |
-| `sessions` | the register of open sessions and of held commits |
-| `commit:<R>`, `proof:<R>`, `proofs/<construct-id>/<R>` | `R`'s commit state (`pending` with `held` while an agent Task's commit cannot be read), its Proof's index and the Proof, as for every Task |
+| `task:<R>` | `R`: open or closed, its deadline, its delegation CIDs or token hash, the calls served within it (each noted with a conditional write while `R` is open), the Task it continues, the stop flag, the principal |
+| `stream:<R>` … | the agent's answer in progress, each message stored before it is forwarded (§7.8) |
+| `commit:<R>`, `proof:<R>`, `proofs/<construct-id>/<R>` | `R`'s commit state, its Proof's index and the Proof, as for every Task |
 
-**AWS (per-request Lambda).** No process lives between requests. A turn runs inside the
-request that streams it (API Gateway response streaming; a turn's deadline is at most
+**AWS (per-request Lambda).** No process lives between requests. A request runs inside
+the request that streams it (API Gateway response streaming; its deadline is at most
 `ATP_STREAM_LEASE_SECONDS`, 870). A stop may arrive in another request, on another
-instance: it sets the stop flag in `task:<R>`, which the running turn reads every
-`ATP_SESSION_POLL_SECONDS` (0.25; one strongly consistent `GetItem`), together with the
-Tasks its agent's calls claimed on the chain (served by other requests). Scheduled events are one-time
-EventBridge schedules (`atp-<name>`, the same role and group as the deadline events):
-
-| Event | When | What it does |
-|---|---|---|
-| `{"atp_construct": "session_idle", "task_id"}` | armed at open and at each turn's end, `ATP_SESSION_IDLE_SECONDS` (300) later; cancelled when a turn begins | closes `R` if no turn is under way and it has been idle that long, else re-arms |
-| `{"atp_construct": "session_turn", "task_id", "seq"}` | at a turn's deadline + 1 s | a turn still under way then belongs to an instance that stopped: it ends as interrupted (§7.8); the session stays open |
-| `{"atp_construct": "session_commit", "task_id"}` | after a held close, with backoff | commits `R` once every agent Task's `proof_hash` can be read |
-| `{"atp_construct": "session_recover", "orphaned": false}` | on demand | all of the above for every open session |
-| `{"atp_construct": "session_close", "task_id", "reason"}` | on demand | closes `R` now |
-
-Schedules fire to the minute, so idle close can be up to a minute late. A turn's
-delegations or token expire at its deadline; between turns no call is served.
+instance: it sets the stop flag in `task:<R>`, which the running request reads every
+`ATP_POLL_SECONDS` (0.25; one strongly consistent `GetItem`). The scheduled events are
+those of every Task (EventBridge schedules `atp-<name>`): `R`'s deadline (an `R` whose
+agent never answered is committed with `deadline_exceeded`), the recovery of a stream
+whose process stopped, a held commit's retry, and an omission check's recheck. A call's
+delegations or token expire at `R`'s deadline; once `R` is committed no call is served.
 
 **One computer (the Exchange's local hosting provider).** One long-lived process per
 Construct, with the same stores on SQLite and files: the same code paths, the same
-events (kept by the host's scheduler across restarts). A process that starts again
-recovers: `Construct.recover_streams` also recovers sessions (turns whose lease ended end
-as interrupted, idle events are re-armed, held commits retried), and a host whose process
-alone serves a Construct's state calls `sessions.recover(orphaned=True)` to end at once
-every turn a stopped process left under way (`atp-construct serve` does).
-
-**Why a restart does not close the session.** §8.5 keeps `R` open across invocations and
-§7.8 records a broken stream as an interrupted answer; neither closes `R` because one
-invocation broke off. The Tasks recorded for the interrupted turn's calls stay on `R`'s chain and are checked for
-omission; an agent Task it never named is not in `R`'s index.
+events (kept by the host's scheduler across restarts). A host whose process alone serves
+a Construct's state calls `recover_streams(orphaned=True)` at startup, which commits, as
+interrupted, every request a stopped process left under way (`atp-construct serve` does).
 
 ## Conversations
 
@@ -952,9 +933,9 @@ vendored (below); its contract with the Construct is `conversation_ui/HOSTED.md`
 | `DELETE …/api/session` | ends the page session |
 | `GET …/api/state` | the Construct, its agent, the member's conversations, the console's addresses |
 | `GET …/api/conversations/{id}?known=<version>` | the conversation's view; a long poll of at most 20 s while the version is `known` (`-1`: at once) |
-| `POST …/api/turns` | `{"conversation_id", "text"}`: one turn, answered as `text/event-stream` (`view` events, then `end`) |
-| `POST …/api/conversations/{id}/stop` | stops the turn under way (`202`) |
-| `POST …/api/conversations/{id}/close` | closes the conversation's session and commits `R` (`202`) |
+| `POST …/api/turns` | `{"conversation_id", "text"}`: one request, one Task `R`, answered as `text/event-stream` (`view` events, then `end`) |
+| `POST …/api/conversations/{id}/stop` | stops the request under way (`202`) |
+| `POST …/api/conversations/{id}/close` | `202`, nothing to do: no Task stays open between requests (kept for the page) |
 
 Every page response carries `Content-Security-Policy: default-src 'none'; script-src
 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self';
@@ -962,8 +943,8 @@ base-uri 'none'; form-action 'none'; frame-ancestors 'none'` (the page connects 
 Construct's own address and nothing else),
 `Referrer-Policy: no-referrer`, and `X-Content-Type-Options: nosniff`; every API answer
 `Cache-Control: no-store` too. The API's errors are those of the contract
-(`no_session`, `grant_*`, `not_allowed`, `csrf`, `not_found`, `busy`, `closing`,
-`too_long`, `invalid`, `not_serving`).
+(`no_session`, `grant_*`, `not_allowed`, `csrf`, `not_found`, `busy`, `too_long`,
+`invalid`, `not_serving`; `closing` is no longer sent).
 
 **The grant.** The console opens `<Url>/conversation/#grant=<grant>`; the page hands
 the grant over once. It is `base64url(claims_json) "." base64url(signature)`,
@@ -990,52 +971,50 @@ answered); without a valid page session every call answers `401 no_session` with
 console's addresses. Neither the grant nor the cookie is logged; the API logs no body and
 no query string.
 
-**State.** In the organization's table and bucket, like the sessions':
+**State.** In the organization's table and bucket, like the Tasks':
 
 | Item (under `<construct-id>#`) or object | Holds |
 |---|---|
-| `conversation:<id>` | a conversation: its member, title, sessions `[R_1, R_2, …]`, turns `{n, session, seq}` (the request only while its turn runs), status (`idle`, `working`, `closing`), the answer being written while it runs (display only), the view's `version` |
+| `conversation:<id>` | a conversation: its member, title, requests `{n, task_id, started_at}` (the text of the request only while it runs), status (`idle`, `working`), the answer being written while it runs (display only), the view's `version` |
 | `conversations-of:<member>` | the member's conversations, most recent first |
 | `conversation-turn:<id>:<n>` | the transcript's object key, S3 version, and SHA-256 |
-| `proofs/<construct-id>/conversations/<id>/<n>.json` | the transcript of turn `n`, retained as long as a Proof (Object Lock, the same lifecycle) |
+| `proofs/<construct-id>/conversations/<id>/<n>.json` | the transcript of request `n` (the text sent and `R`'s outcome), retained as long as a Proof (Object Lock, the same lifecycle) |
 | `conversation-page:<hash>`, `conversation-grant:<jti>` | page sessions and used grants (with `expires_at`) |
 
-A conversation is a chain of sessions (above): `R_1`, and, once it is closed (idle,
-full, or by the member), `R_2` continuing it (`R_1` first among its dependencies); the
-view shows a divider between them.
+A conversation is a sequence of requests (above): `R_1`, then `R_2` continuing it (`R_1`
+first among its dependencies), and so on; the view shows no divider.
 
-**Transcripts and history.** For an ATP agent `R` records no conversation content, so
-the Construct stores, per turn, what it sent and received: the request as sent (a token
-left out), the agent's answer with its response context and outcome as received, and
-the Tasks recorded for the turn's calls. Each time it reads a turn back for a view, it verifies it against the Exchange's commits: the object's SHA-256, the agent Task's
-`outcome_hash` and `proof_hash`, the Proof of each Task for a call against its commit, `R`'s Proof and its
-index (`check_session_index`) once committed; for an agent with token access, the answer
-against the one `R` records. A transcript that is gone is read from the agent's own Proof
-by a Challenge (§12.2) and verified the same way. A record that does not match turns the
-turn's integrity red and flags the conversation. Commits, which do not change once made,
-are kept in the instance's memory; the records are read again at every read. The page
-shows the Construct's result: it takes no part in the verification and reads nothing
-from the Exchange.
+**Transcripts and history.** `R` records the agent's answer as received (its outcome);
+since a request sent over HTTP is recorded only by its digest, the Construct also stores,
+per request, the text sent and `R`'s outcome. Each time it reads a request back for a
+view, it verifies it against the Exchange's commits: `R`'s Proof against its commit, the
+transcript against `R`'s outcome, the answer against the agent Task's `outcome_hash`, the
+Integrity `R` records for the agent's Task, and the Proof of each Task for a call against
+its commit; for an agent with token access, the answer `R` records. A record that does not
+match turns the request's integrity red and flags the conversation. Commits, which do not
+change once made, are kept in the instance's memory; the records are read again at every
+read. The page shows the Construct's result: it takes no part in the verification and
+reads nothing from the Exchange.
 
-**A turn the agent did not commit, and a turn with nothing to commit.** An ATP agent
-commits its Task before it answers (spec §8.1). When the commit of an answered turn's
-Task cannot be read for 300 seconds (`Settings.agent_commit_seconds`), `R` records the
-answer as received (spec §8.5, "An agent Task that is not committed"): the view shows
-that turn with `uncommitted: true`, its answer as `R` records it, and a red integrity
-icon (the record is intact, but the agent broke the rule; the conversation is not
-flagged for it). A turn that ended before the agent answered (stopped, unreachable,
-interrupted) has nothing to commit: both icons `none`, a final state. Each turn carries
-`turn`, its number in its session's record as the console's Task tree numbers it, or
-`null` when it has none.
+**A request the agent did not commit, and one with nothing to commit.** An ATP agent
+commits its Task before it answers (spec §8.1). When the commit of the Task an answer
+names cannot be read for 300 seconds (`Settings.agent_commit_seconds`), `R` records the
+answer as received, lists the agent's Task with Integrity `compromised`, files a signed
+assessment, and is committed (spec §8.2): the view shows that request with
+`uncommitted: true`, its answer as `R` records it, and a red integrity icon (the record is
+intact, but the agent broke the rule; the conversation is not flagged for it). A request
+that ended before the agent answered (stopped, unreachable, interrupted) has nothing of
+the agent's to commit: both icons `none`, a final state. Each request carries `turn`, its
+number in the conversation when the agent answered, or `null`.
 
-**Turns, stop, and a principal who leaves.** A turn runs inside the `POST turns` request
-(response streaming); its views are rebuilt from storage, so a `GET` from any instance
-follows it (reading the table at most once a second). A stop from another request sets
-the session's stop flag. Closing the stream does not stop the turn: it runs on in its
-request, and the runtime (`atp.construct.lambda_runtime`) waits for it before taking
-the next invocation (`ConstructApp.settle`); if the instance is ended, the turn's lease
-passes and the `session_turn` event ends it from its journal as interrupted, and the
-next read of the conversation shows it so.
+**Requests, stop, and a principal who leaves.** A request runs inside the `POST turns`
+request (response streaming); its views are rebuilt from storage, so a `GET` from any
+instance follows it (reading the table at most once a second). A stop from another
+request sets `R`'s stop flag. Closing the stream does not stop the request: it runs on in
+its request, and the runtime (`atp.construct.lambda_runtime`) waits for it before taking
+the next invocation (`ConstructApp.settle`); if the instance is ended, `R`'s stream is
+recovered when its lease passes (the `stream` event), `R` is committed as interrupted,
+and the next read of the conversation shows it so.
 
 **Under Lambda.** The paths `/<ConstructId>/conversation/…` reach the function through the
 REST API's `{proxy+}` resource (`ANY`) and the streaming integration, the same as every
@@ -1052,7 +1031,7 @@ stack, each only when set (the two URLs only when https); the owner is `UserId`.
 them (`AgentAccess`; at most 2 KB, which the Exchange enforces when the Construct is
 created): `{"did", "url",
 "transport"}` for an ATP agent, or `{"url", "transport", "token": {"label", "lenient"}}`
-for an agent with token access (a token is issued for each turn; `lenient` is honored
+for an agent with token access (a token is issued for each request; `lenient` is honored
 only when the Construct has a lenient address, else the token is strict), each with an
 optional `"name"` (default: the token's label, else "Agent") and `"grants": [{"cmd",
 "pol"}]` (default `[{"cmd": "/"}]`, every server). An agent without a `url` (a local

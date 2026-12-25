@@ -284,7 +284,7 @@ class ConstructApp:
     async def settle(self) -> None:
         """
         Wait for the work a request started that must end before its instance may be
-        frozen (a conversation's turn whose stream the principal left): a per-request
+        frozen (a conversation's request whose stream the principal left): a per-request
         host (``atp.construct.lambda_runtime``) calls it after each answer.
         """
         if isinstance(self._conversations, Conversations):

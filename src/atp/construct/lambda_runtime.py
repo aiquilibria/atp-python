@@ -153,7 +153,7 @@ async def answer(api: RuntimeApi, invocation: Invocation, app: ConstructApp) -> 
         try:
             await api.stream(invocation.request_id, http_chunks(response), HTTP_INTEGRATION)
         finally:
-            # A conversation's turn runs on after its principal left its stream: it is
+            # A conversation's request runs on after its principal left its stream: it is
             # recorded before the instance may be frozen (the next invocation/next).
             await app.settle()
         return
