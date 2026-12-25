@@ -7,6 +7,9 @@ HTTP client for communicating with the AIquilibria backend.
 import asyncio
 import logging
 import ssl
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit
@@ -77,9 +80,70 @@ from atp.core.signed_requests import (
 )
 from atp.core.streams import verify_stream
 from atp.core.transport import is_loopback, pq_ssl_context, transport_security_error
-from atp.core.verification import check_proof_hashes, compare_with_sketch, verify_outcome
+from atp.core.verification import (
+    check_answer_context,
+    check_proof_hashes,
+    compare_with_sketch,
+    token_call_invoker,
+    verify_outcome,
+)
 
 logger = logging.getLogger(__name__)
+
+# §8.2, "An answer whose commit cannot be read": the longest a caller reads again the
+# commit of the Task an answer names, from the receipt of the answer.
+ANSWER_COMMIT_SECONDS = 300.0
+
+
+@dataclass
+class AnswerCheck:
+    """
+    What a caller learned of an answer (``ATPClient.receive_answer``, spec §8.2):
+
+    - ``verified``: the outcome (and the stream, and the context) match the committed
+      Proof Sketch of the Task the answer names;
+    - ``dependency``: the entry to list in the caller's own Proof (§8.2 step 6), with
+      its Integrity evaluation; ``None`` when the answer names no Task;
+    - ``uncommitted``: the answer named a Task whose commit could not be read within
+      the bound: the dependency carries Integrity ``compromised`` (the one dependency on
+      a Task that is not committed, §8.4), a signed assessment was submitted
+      (``reported``), and the caller records ``answer`` as received in its own Proof;
+    - ``answer``: the answer as received (its recorded ``outcome`` when it carried one,
+      else the response itself), for the caller's Proof;
+    - ``message``: why, in words.
+    """
+
+    verified: bool
+    message: str
+    dependency: Dependency | None
+    uncommitted: bool = False
+    reported: bool = False
+    answer: Any = None
+    names_task: bool = True
+    evaluations: list[str] = field(default_factory=list)
+
+    def received_entry(self) -> dict[str, Any]:
+        """The answer as a caller's Proof records it when its commit could not be read."""
+        entry: dict[str, Any] = {}
+        if self.dependency is not None:
+            entry["system_uri"] = self.dependency.system_uri
+            entry["task_id"] = self.dependency.task_id
+        entry["answer"] = self.answer
+        return entry
+
+
+@dataclass
+class OmissionCheck:
+    """
+    The result of ``ATPClient.check_omission`` (spec §9.5): ``state`` is ``listed``,
+    ``omitted`` (a missing listing, or no commit by the end of the caller's retention
+    window), ``pending`` (not committed yet, the window still open), or ``unreadable``;
+    ``reported``: a finding was filed (only with a signed request as evidence).
+    """
+
+    state: str
+    message: str
+    reported: bool = False
 
 
 def _network_error(message: str, error: httpx.RequestError) -> ATPError:
@@ -965,6 +1029,9 @@ class ATPClient:
     async def verify_response_context(
         self,
         response: dict[str, Any],
+        *,
+        caller_task_id: str | None = None,
+        caller_system_uri: str | None = None,
     ) -> tuple[bool, str, Dependency | None]:
         """
         Inline verification of a delegated Task's response (spec §7.3, §8.2 step 4).
@@ -974,7 +1041,11 @@ class ATPClient:
         body, an MCP ``CallToolResult`` (``_meta["atp/response"]``), or an A2A
         reply (``metadata["atp/response"]``) — fetches the committed Proof
         Sketch, and compares ``outcome_hash`` with the hash of the outcome as
-        received. A full check of every hash uses ``challenge()``.
+        received; in a v0.3 sketch it checks ``context_hash`` and, given the caller's
+        Task (``caller_task_id``; the caller's System URI defaults to this client's),
+        that ``context.invoked_by`` names it (§8.2 step 4). A full check of every hash
+        uses ``challenge()``. ``receive_answer`` adds the bounded wait for a commit that
+        cannot be read yet (§8.2, "An answer whose commit cannot be read").
 
         Returns:
             ``(verified, message, dependency)`` — ``dependency`` is the entry to
@@ -996,6 +1067,12 @@ class ATPClient:
         except ATPError as e:
             return False, f"Failed to verify with ATP Exchange: {e}", None
         verified, message = verify_outcome(response.get("outcome"), commit.proof_sketch)
+        if verified:
+            verified, message = check_answer_context(
+                commit.proof_sketch,
+                caller_system_uri=(caller_system_uri or self.system_uri) if caller_task_id else None,
+                caller_task_id=caller_task_id,
+            )
         dependency = Dependency(
             system_uri=system_uri,
             task_id=task_id,
@@ -1043,6 +1120,242 @@ class ATPClient:
                 if evaluation.evaluation_type == AssessmentDimension.INTEGRITY.value:
                     evaluation.evaluation_result = IntegrityAssessment.COMPROMISED.value
         return False, f"stream: {check.reason}", dependency
+
+    async def receive_answer(
+        self,
+        response: Any,
+        *,
+        caller_task_id: str | None = None,
+        caller_system_uri: str | None = None,
+        received: list[Any] | None = None,
+        binding: str | None = None,
+        wait_seconds: float = ANSWER_COMMIT_SECONDS,
+        report: bool = True,
+        sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+        clock: Callable[[], float] = time.monotonic,
+        retry_initial: float = 0.5,
+    ) -> AnswerCheck:
+        """
+        Receive a complete answer as a caller (spec §8.2), any caller: an agent, a
+        Construct, or any system that made a request within its Task ``caller_task_id``.
+
+        The answer's response context (§7.3) names the Task that answered. Its commit is
+        read; while it cannot be read, or the answer is marked ``commit_pending``
+        (§8.1), it is read again with backoff for at most ``wait_seconds`` (300 by
+        default, never more) from now. Read: the outcome as received is checked against
+        ``outcome_hash`` (§8.2 step 4), a streamed answer (``received`` and ``binding``)
+        against its record (§7.8), and the commitment's context: its ``context_hash``
+        and, when ``caller_task_id`` (and the caller's System URI, by default this
+        client's) are given, that ``context.invoked_by`` names them. Not read within the
+        bound: the answer is uncommitted — the dependency carries Integrity
+        ``compromised``, a signed assessment of the Task is submitted (``report``), and
+        the caller records the answer as received (``AnswerCheck.answer``) and commits
+        its own Task: it never holds its own commit for a callee's beyond the bound.
+
+        An answer that names no Task has no commit to read: it is recorded as received,
+        with no dependency and no assessment (``names_task`` false).
+
+        ``sleep`` and ``clock`` are injectable (tests); ``wait_seconds`` above 300 is
+        taken as 300.
+        """
+        context = response_context_of(response) or {}
+        meta = context.get("atp_metadata") if isinstance(context, dict) else None
+        answer = context.get("outcome") if isinstance(context, dict) else None
+        if answer is None:
+            answer = response
+        system_uri = meta.get("responder_system_uri") if isinstance(meta, dict) else None
+        task_id = meta.get("responder_task_id") if isinstance(meta, dict) else None
+        if not isinstance(system_uri, str) or not isinstance(task_id, str):
+            return AnswerCheck(
+                False, "The answer names no Task: recorded as received", None,
+                answer=answer, names_task=False,
+            )
+        caller_system_uri = caller_system_uri or self.system_uri
+        pending = bool(meta.get("commit_pending")) if isinstance(meta, dict) else False
+        system_id = system_uri.rstrip("/").rsplit("/", 1)[-1]
+        wait = max(0.0, min(float(wait_seconds), ANSWER_COMMIT_SECONDS))
+        until = clock() + wait
+        delay = retry_initial
+        commit: Commit | None = None
+        while True:
+            try:
+                commit = await self.get_commit_by_system_and_task(system_id, task_id)
+            except ATPNotFoundError:
+                commit = None
+            except ATPError as e:
+                logger.warning(f"Reading the commit of {task_id} failed: {e}")
+                commit = None
+            if commit is not None:
+                break
+            now = clock()
+            if now >= until:
+                break
+            await sleep(min(delay, until - now))
+            delay = min(delay * 2, 30.0)
+        if commit is None:
+            dependency = Dependency(
+                system_uri=system_uri,
+                task_id=task_id,
+                evaluations=[
+                    DependencyEvaluation(
+                        evaluation_type=AssessmentDimension.INTEGRITY.value,
+                        evaluation_result=IntegrityAssessment.COMPROMISED.value,
+                        evaluated_at=datetime.now(UTC),
+                    )
+                ],
+            )
+            reported = False
+            if report:
+                try:
+                    reported = (
+                        await self.report_assessment(
+                            assessed_system_id=system_id,
+                            assessed_task_id=task_id,
+                            dimension=AssessmentDimension.INTEGRITY,
+                            assessment=IntegrityAssessment.COMPROMISED.value,
+                            assessed_at=datetime.now(UTC),
+                            assessor_task_id=caller_task_id,
+                            evidence=answer,
+                        )
+                        is not None
+                    )
+                except (ATPError, RuntimeError) as e:
+                    logger.warning(f"Reporting the uncommitted answer of {task_id} failed: {e}")
+            why = "marked commit_pending and " if pending else ""
+            return AnswerCheck(
+                False,
+                f"The answer is {why}without a commit that can be read within {wait:g} s "
+                "(spec §8.2): recorded as received, the Task listed as compromised",
+                dependency,
+                uncommitted=True,
+                reported=reported,
+                answer=answer,
+            )
+        verified, message = verify_outcome(context.get("outcome"), commit.proof_sketch)
+        if verified:
+            verified, message = check_answer_context(
+                commit.proof_sketch,
+                caller_system_uri=caller_system_uri if caller_task_id else None,
+                caller_task_id=caller_task_id,
+            )
+        if verified and received is not None and binding is not None:
+            checked = verify_stream(received, context, binding)
+            if not checked.verified:
+                verified, message = False, f"stream: {checked.reason}"
+        dependency = Dependency(
+            system_uri=system_uri,
+            task_id=task_id,
+            evaluations=[
+                DependencyEvaluation(
+                    evaluation_type=AssessmentDimension.INTEGRITY.value,
+                    evaluation_result=(
+                        IntegrityAssessment.VERIFIED.value
+                        if verified
+                        else IntegrityAssessment.COMPROMISED.value
+                    ),
+                    evaluated_at=datetime.now(UTC),
+                )
+            ],
+        )
+        return AnswerCheck(verified, message, dependency, answer=answer)
+
+    async def check_omission(
+        self,
+        caller_system_uri: str,
+        caller_task_id: str,
+        own_task_id: str,
+        *,
+        evidence: Any = None,
+        signed: bool = False,
+        served_at: datetime | None = None,
+        report: bool = True,
+    ) -> OmissionCheck:
+        """
+        The omission check of spec §9.5, which any system that served a request made
+        within a caller's Task MAY run: once the caller's Task (the ``invoked_by`` of
+        this system's own Task ``own_task_id``) is committed, its commitment lists
+        ``own_task_id`` among its dependencies. A caller Task with no commit by the end
+        of the caller's registered retention window (``proof_ttl_seconds`` after
+        ``served_at``) counts as a missing listing.
+
+        A missing listing is a finding only with the request as evidence: ``signed``
+        true and ``evidence`` the Proof of this system's own Task, which records the
+        signed request (§5.1). Then Integrity ``compromised`` of the caller's Task is
+        submitted through the Assessment API with ``evidence_hash`` the hash of that
+        Proof. An unsigned request is never evidence: anyone could have sent it under
+        the caller's name, so no finding is filed on it (``reported`` stays false).
+
+        Reads the commitment of the caller's Task, to which this system is a party (its
+        own Task names it in its context, §5.2).
+        """
+        system_id = caller_system_uri.rstrip("/").rsplit("/", 1)[-1]
+        try:
+            commit = await self.get_commit_by_system_and_task(system_id, caller_task_id)
+        except ATPNotFoundError:
+            commit = None
+        except ATPError as e:
+            return OmissionCheck("unreadable", f"The caller's commitment cannot be read: {e}")
+        own_uri = self.system_uri
+        if commit is not None:
+            listed = any(
+                d.task_id == own_task_id
+                and (own_uri is None or d.system_uri is None or d.system_uri == own_uri)
+                for d in commit.proof_sketch.dependencies
+            )
+            if listed:
+                return OmissionCheck("listed", "The caller's commitment lists this Task")
+        else:
+            try:
+                system = await self.get_system(system_id)
+                ttl = getattr(system, "proof_ttl_seconds", None)
+            except ATPError:
+                ttl = None
+            start = served_at or datetime.now(UTC)
+            if not isinstance(ttl, int) or datetime.now(UTC) < start + timedelta(seconds=ttl):
+                return OmissionCheck("pending", "The caller's Task is not committed yet")
+        if not (signed and evidence is not None):
+            return OmissionCheck(
+                "omitted",
+                "The caller's commitment omits this Task; the request was not signed, so no "
+                "finding is filed (spec §9.5)",
+            )
+        reported = False
+        if report:
+            try:
+                reported = (
+                    await self.report_assessment(
+                        assessed_system_id=system_id,
+                        assessed_task_id=caller_task_id,
+                        dimension=AssessmentDimension.INTEGRITY,
+                        assessment=IntegrityAssessment.COMPROMISED.value,
+                        assessed_at=datetime.now(UTC),
+                        assessor_task_id=own_task_id,
+                        evidence=evidence,
+                    )
+                    is not None
+                )
+            except (ATPError, RuntimeError) as e:
+                logger.warning(f"Reporting the omission by {caller_task_id} failed: {e}")
+        return OmissionCheck("omitted", "The caller's commitment omits this Task", reported)
+
+    async def check_token_call_listing(self, proof: dict[str, Any]) -> tuple[bool, str]:
+        """
+        §9.2 step 13 for a Construct's Task for a call made with a token: the Construct's
+        Task its context names lists the challenged Task among its dependencies, once
+        committed (a Task not yet committed passes). Any other Proof passes here.
+        """
+        invoker = token_call_invoker(proof)
+        if invoker is None:
+            return True, "Not a Task for a call made with a token"
+        system_id = invoker["system_uri"].rstrip("/").rsplit("/", 1)[-1]
+        task_id = (proof.get("atp_metadata") or {}).get("task_id")
+        try:
+            commit = await self.get_commit_by_system_and_task(system_id, invoker["task_id"])
+        except ATPNotFoundError:
+            return True, "The Construct's Task the context names is not committed yet"
+        if any(d.task_id == task_id for d in commit.proof_sketch.dependencies):
+            return True, "The Construct's Task lists the call"
+        return False, "The Construct's Task the context names does not list the call (§9.2)"
 
     def target_did(self, system_id: str) -> str:
         """The DID of a system registered at this client's Exchange (spec §4.6)."""
@@ -1544,6 +1857,12 @@ class ATPClient:
             return False, f"Failed to verify with ATP Exchange: {e}", False
 
         ok, message = compare_with_sketch(proof, commit.proof_sketch)
+        if not ok:
+            return False, message, True
+        try:
+            ok, message = await self.check_token_call_listing(proof)
+        except ATPError as e:
+            return False, f"Failed to verify with ATP Exchange: {e}", False
         if not ok:
             return False, message, True
 

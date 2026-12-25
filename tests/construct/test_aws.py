@@ -521,13 +521,15 @@ async def test_construct_serves_and_commits_on_aws(
     answer = await aws.handle_lambda_event(event, app)
     assert answer["statusCode"] == 200, answer
     use = json.loads(answer["body"])["atp_metadata"]["responder_task_id"]
-    # Committed with a system signature made by KMS (the fake Exchange verified it).
-    assert exchange.sketch(construct.system_id, use)["dependencies"][0]["task_id"] == opened.task_id
+    # Committed with a system signature made by KMS (the fake Exchange verified it);
+    # its context names the caller's Task, and it lists no dependency (§5.1, §8.5).
+    committed = exchange.sketch(construct.system_id, use)
+    assert committed["dependencies"] == [] and "invoked_by" in committed["atp_metadata"]["context"]
     assert services.crm_calls[-1].headers["authorization"] == f"Bearer {CRM_TOKEN}"
     stored = aws_env["s3"].head_object(Bucket=BUCKET, Key=f"proofs/{use}")
     assert stored["ObjectLockMode"] == "COMPLIANCE"
     assert {s["MessageType"] for s in fake_kms.signs} >= {"RAW"}
-    assert construct.kv.get(f"task:{opened.task_id}").value["head"] == use
+    assert [u["task_id"] for u in construct.kv.get(f"task:{opened.task_id}").value["uses"]] == [use]
 
     closed = await aws.handle_lambda_event(
         {"atp_construct": "deadline", "task_id": opened.task_id}, app
@@ -690,7 +692,8 @@ async def test_hosted_construct_serves_rest_api_events(
     assert answer["statusCode"] == 200, answer
     assert answer["isBase64Encoded"] is False
     use = json.loads(answer["body"])["atp_metadata"]["responder_task_id"]
-    assert exchange.sketch(construct.system_id, use)["dependencies"][0]["task_id"] == opened.task_id
+    assert exchange.sketch(construct.system_id, use) is not None
+    assert [u["task_id"] for u in construct.task_record(opened.task_id)["uses"]] == [use]
 
     # Another Construct's path never reaches this one.
     outside = rest_event("POST", "/crm-eu/x", headers, body)
@@ -1091,17 +1094,13 @@ def test_hosted_construct_refuses_local_servers(aws_env, route):
     assert route["cmd"] in str(raised.value) and "local server" in str(raised.value)
 
 
-def test_session_settings_come_from_the_environment(aws_env):
+def test_poll_setting_comes_from_the_environment(aws_env):
     construct = aws.construct_from_env(
-        hosted_env(
-            ATP_SESSION_IDLE_SECONDS="120",
-            ATP_SESSION_TURN_SECONDS="480",
-            ATP_SESSION_POLL_SECONDS="0.5",
-            ATP_MAX_SESSION_TURNS="50",
-        ),
+        hosted_env(ATP_POLL_SECONDS="0.5"),
         clients=aws_clients(aws_env, FakeKms()),
         function_arn=FUNCTION_ARN,
     )
     settings = construct.settings
-    assert (settings.session_idle_seconds, settings.session_turn_seconds) == (120.0, 480.0)
-    assert (settings.session_poll_seconds, settings.max_session_turns) == (0.5, 50)
+    assert settings.poll_seconds == 0.5
+    # No idle period, no turn deadline, no turn count: nothing stays open (§8.5).
+    assert not any(name.startswith("session") for name in vars(settings))

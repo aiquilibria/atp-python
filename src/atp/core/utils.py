@@ -27,12 +27,12 @@ from atp.core.models import (
 )
 from atp.core.proof import (
     build_error_outcome,
-    build_invocation,
     build_outcome,
     build_proof,
     build_request_context,
     build_response_context,
     new_task_id,
+    record_request,
 )
 from atp.core.signed_requests import (
     MCP_COMMAND,
@@ -82,10 +82,21 @@ class ATPTaskContext:
         query: str,
         config: ATPConfig | None = None,
         classification: Capability | None = None,
+        *,
+        request: Any = None,
+        signed: Any = None,
     ):
         self.client = client
         self.proof_store = proof_store
         self.query = query
+        # The request this Task executes (spec v0.3 §5.1): its ATP request context
+        # (``request``) or its signed invocation (``signed``) identifies the caller,
+        # whose Task the context names (``invoked_by``).
+        self.request = request
+        self.signed = signed
+        # Answers received without a commit that could be read (§8.2): recorded as
+        # received in this Task's outcome (``outcome["received"]``).
+        self._received: list[dict[str, Any]] = []
         self.config = config or client.config
         self.atp_task_id = new_task_id()
         self.response: str | None = None
@@ -177,20 +188,25 @@ class ATPTaskContext:
         system_uri = self.client._system_uris.get(system_id, f"{exchange_url}/systems/{system_id}")
         system_type = self.client._system_types.get(system_id, "agent")
 
+        invocation, context = record_request(
+            self.query, request=self.request, signed=self.signed
+        )
+        outcome = (
+            self._error_outcome if self._error_outcome is not None else build_outcome(self.response)
+        )
+        if self._received:
+            outcome = {**outcome, "received": list(self._received)}
         proof = build_proof(
             system_uri=system_uri,
             system_type=system_type,
             task_id=self.atp_task_id,
-            invocation=build_invocation(self.query),
-            outcome=(
-                self._error_outcome
-                if self._error_outcome is not None
-                else build_outcome(self.response)
-            ),
+            invocation=invocation,
+            outcome=outcome,
             classification=self._classification,
             dependencies=self._dependencies,
             timestamp=now,
             ttl_seconds=self.config.proof_ttl_seconds,
+            context=context,
         )
 
         # Full Proof stays local (challenge-response); only the sketch is committed.
@@ -204,6 +220,25 @@ class ATPTaskContext:
         self.proof = proof
         self.outcome = proof.outcome
         self._committed = True
+
+    async def receive_answer(self, response: Any, **kwargs: Any) -> Any:
+        """
+        Receive the complete answer to a request this Task made (spec §8.2), with
+        ``ATPClient.receive_answer``: its commit is read (again, for at most 300 seconds,
+        while it cannot be read), the outcome and the context are checked, and the
+        entry is added to this Task's dependencies. An answer whose commit could not be
+        read is recorded as received in this Task's outcome (``outcome["received"]``),
+        its Task listed with Integrity ``compromised``, and reported; this Task is
+        committed all the same. Returns the ``AnswerCheck``.
+        """
+        check = await self.client.receive_answer(
+            response, caller_task_id=self.atp_task_id, **kwargs
+        )
+        if check.dependency is not None:
+            self._dependencies.append(check.dependency)
+        if check.uncommitted:
+            self._received.append(check.received_entry())
+        return check
 
     def request_context(
         self,
@@ -310,6 +345,9 @@ async def atp_task(
     query: str,
     config: ATPConfig | None = None,
     classification: Capability | None = None,
+    *,
+    request: Any = None,
+    signed: Any = None,
 ):
     """
     Async context manager for ATP tasks.
@@ -319,6 +357,12 @@ async def atp_task(
         proof_store: Local proof storage backend.
         query: The input query text for this task.
         config: Optional override config (defaults to client.config).
+        request: The request the Task executes (its body or ATP request context,
+            spec §7.2): its ``requester_system_uri`` and ``caller_task_id`` are
+            recorded and the Task's context names them (spec v0.3 §5.1).
+        signed: Or the signed invocation of a signed request (§7.5), recorded as a
+            ``ucan/invocation`` part; the context names its ``iss`` and
+            ``meta.atp.caller_task_id``.
         classification: ATP task classification (ATP v0.2.0+).
             Defaults to ``DEFAULT_CLASSIFICATION`` (``unclassified``) when
             not provided. Supply a real ``Capability`` for accurate tracking::
@@ -346,7 +390,9 @@ async def atp_task(
 
         logger.info(f"ATP Task ID: {task.atp_task_id}")
     """
-    context = ATPTaskContext(client, proof_store, query, config, classification)
+    context = ATPTaskContext(
+        client, proof_store, query, config, classification, request=request, signed=signed
+    )
     async with context:
         yield context
 
@@ -532,6 +578,12 @@ async def challenge_and_verify(
         # Network/exchange errors are ambiguous — no assessment reported
         return stored_proof, False, f"Failed to verify with ATP Exchange: {e}"
     ok, message = compare_with_sketch(stored_proof, commit.proof_sketch)
+    if ok:
+        # §9.2 step 13 for a Construct's Task for a call made with a token.
+        try:
+            ok, message = await client.check_token_call_listing(stored_proof)
+        except Exception as e:
+            return stored_proof, False, f"Failed to verify with ATP Exchange: {e}"
     if not ok:
         await _report(IntegrityAssessment.COMPROMISED)
         return stored_proof, False, message

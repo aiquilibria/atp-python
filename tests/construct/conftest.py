@@ -132,7 +132,10 @@ async def services(router, exchange) -> Services:
         assert invocation.atp_meta["caller_task_id"] == caller
         task_id = new_task_id()
         proof = await toolbox.record(
-            task_id, {"q": body.get("q")}, {"hits": [f"doc about {body.get('q')}"]}
+            task_id,
+            {"q": body.get("q")},
+            {"hits": [f"doc about {body.get('q')}"]},
+            signed=invocation,
         )
         return httpx.Response(
             200,
@@ -162,7 +165,9 @@ async def services(router, exchange) -> Services:
         caller = envelope["atp_metadata"]["caller_task_id"]
         assert verified.caller_task_id == caller
         task_id = new_task_id()
-        proof = await toolbox.record(task_id, args, {"hits": [f"doc about {args.get('q')}"]})
+        proof = await toolbox.record(
+            task_id, args, {"hits": [f"doc about {args.get('q')}"]}, signed=verified.invocation
+        )
         outcome = proof.outcome
         if services.tamper:
             outcome = {**outcome, "result": {"response": {"hits": ["forged"]}}}

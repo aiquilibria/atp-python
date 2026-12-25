@@ -241,6 +241,62 @@ def caller_of_request(request: Any) -> tuple[str | None, str | None]:
     return (uri if isinstance(uri, str) else None, task if isinstance(task, str) else None)
 
 
+def record_request(
+    query: Any,
+    *,
+    request: Any = None,
+    signed: Any = None,
+    method: str = "query",
+    source: str | None = None,
+    parts: list[dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """
+    The ``invocation`` and the ``context`` of a Task that executes a request (spec v0.3
+    §5.1): what identified the caller is recorded, and the context names it.
+
+    - ``signed``: the signed invocation (``atp.core.ucan.Invocation``) of a signed
+      request. It is recorded as the first ``ucan/invocation`` part of
+      ``invocation.input.parts``, and the context's ``invoked_by`` is the System URI
+      whose DID is its ``iss`` with its ``meta.atp.caller_task_id``.
+    - otherwise ``request``: an unsigned request (its body, or its ATP request context,
+      §7.2): its ``requester_system_uri`` and ``caller_task_id`` are recorded as
+      ``invocation.trigger.requester_system_uri`` and ``.caller_task_id``, and named
+      in the context.
+
+    A request that identifies no caller (both are needed) gives the context ``{}``.
+    ``source`` defaults to ``agent`` for a request that identifies a caller, else
+    ``user_api``.
+    """
+    from atp.core.identity import split_did_url, system_uri_from_did
+    from atp.core.parts import invocation_part
+
+    if signed is not None:
+        caller_task_id = signed.atp_meta.get("caller_task_id")
+        system_uri = system_uri_from_did(split_did_url(signed.iss)[0])
+        context = build_context(
+            system_uri, caller_task_id if isinstance(caller_task_id, str) else None
+        )
+        recorded = build_invocation(
+            query,
+            method=method,
+            source=source or ("agent" if context else DEFAULT_TRIGGER_SOURCE),
+            authenticated=True,
+            parts=[invocation_part(signed), *(parts or [])],
+        )
+        return recorded, context
+    requester, caller_task_id = caller_of_request(request)
+    context = build_context(requester, caller_task_id)
+    recorded = build_invocation(
+        query,
+        method=method,
+        source=source or ("agent" if context else DEFAULT_TRIGGER_SOURCE),
+        requester_system_uri=requester,
+        caller_task_id=caller_task_id,
+        parts=parts,
+    )
+    return recorded, context
+
+
 def build_response_context(
     proof: Proof,
     assessments: list[dict[str, Any]] | None = None,

@@ -24,10 +24,10 @@ from atp.core.exceptions import ATPProofNotFoundError
 from atp.core.models import DEFAULT_CLASSIFICATION
 from atp.core.proof import (
     build_error_outcome,
-    build_invocation,
     build_outcome,
     build_proof,
     build_response_context,
+    record_request,
     require_valid_task_id,
 )
 
@@ -239,6 +239,9 @@ class MinimalAdapter(FrameworkAdapter):
         artifacts: dict[str, Any] | None = None,
         classification: Capability | None = None,
         error: dict[str, str] | None = None,
+        request: Any = None,
+        signed: Any = None,
+        dependencies: list[Any] | None = None,
         **kwargs,
     ) -> dict[str, Any]:
         """
@@ -258,6 +261,14 @@ class MinimalAdapter(FrameworkAdapter):
                 is then ``{status: "error", error: {...}}`` with any ``response``
                 and ``artifacts`` as partial results (spec §5.1). See
                 ``on_task_failed``.
+            request: The request the task executed (its body or ATP request context,
+                spec §7.2): its ``requester_system_uri`` and ``caller_task_id`` are
+                recorded, and the Task's context names that Task (spec v0.3 §5.1).
+            signed: Or the signed invocation of a signed request (§7.5): recorded as a
+                ``ucan/invocation`` part, and the context names its ``iss`` and
+                ``meta.atp.caller_task_id``.
+            dependencies: The Tasks this Task relied on (spec §8.4), e.g. the
+                ``AnswerCheck.dependency`` of each answer it received.
             classification: ATP classification for this task. When ``None``,
                 ``ATPClient.create_commit()`` automatically substitutes
                 ``DEFAULT_CLASSIFICATION`` (``unclassified``).
@@ -300,15 +311,18 @@ class MinimalAdapter(FrameworkAdapter):
                 # An extra member, recorded and hashed with the outcome (spec §5.1).
                 outcome["result"]["artifacts"] = artifacts
 
+        invocation, context = record_request(query, request=request, signed=signed)
         proof = build_proof(
             system_uri=system_uri,
             system_type=self.client._system_types.get(self.system_id, "agent"),
             task_id=task_id,
-            invocation=build_invocation(query),
+            invocation=invocation,
             outcome=outcome,
             classification=classification or DEFAULT_CLASSIFICATION,
+            dependencies=list(dependencies or []),
             timestamp=now,
             ttl_seconds=self.config.proof_ttl_seconds,
+            context=context,
         )
 
         # Store locally (full proof with content)

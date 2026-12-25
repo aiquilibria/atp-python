@@ -1,6 +1,7 @@
 """Token access for agents that are not ATP-compliant, and the lenient address (spec v0.3
-§4.3, §7.5): issuance, hash-only storage, checks, recording as uses, invalidation when R
-closes, R's close without an agent Task, and which address serves which caller."""
+§4.3, §7.5, §8.5): issuance, hash-only storage, checks, each call recorded as a Task whose
+context names R, invalidation once R is committed, R listing those Tasks in place of an
+agent Task, and which address serves which caller."""
 
 import hashlib
 import json
@@ -21,6 +22,7 @@ from atp.construct import (
 from atp.construct.local import SQLiteKeyValueStore
 from atp.core.proof import new_task_id
 
+from ._world import Participant
 from .conftest import CONSTRUCT_HOST, agent_target
 from .test_link_and_listing import mcp_call, mcp_post, mcp_request, names
 from .test_runtime import ARGS, CRM, call, deadline, dep_ids, sketch
@@ -184,11 +186,11 @@ async def test_an_atp_agent_gets_delegations_and_no_token(gateway, agent, clock)
 
 
 # ---------------------------------------------------------------------------
-# Calls: checked, recorded, and chained as uses
+# Calls: checked and recorded as Tasks; the token-access shape (§8.5)
 # ---------------------------------------------------------------------------
 
 
-async def test_token_calls_are_checked_recorded_and_chained(
+async def test_token_calls_are_checked_and_recorded_with_r_as_their_invoker(
     lenient_gateway, services, exchange, clock
 ):
     gateway = lenient_gateway
@@ -205,8 +207,14 @@ async def test_token_calls_are_checked_recorded_and_chained(
     u2 = second["result"]["_meta"]["_atp_task_id"]
 
     construct = gateway.construct
-    assert dep_ids(sketch(exchange, construct.system_id, u1)) == [opened.task_id]
-    assert dep_ids(sketch(exchange, construct.system_id, u2))[:2] == [opened.task_id, u1]
+    # §8.5, token access: R stands for the agent; each call's Task names R in its
+    # context and lists nothing but what it forwarded to (no chain).
+    by_r = {"invoked_by": {"system_uri": construct.system_uri, "task_id": opened.task_id}}
+    u1_sketch = sketch(exchange, construct.system_id, u1)
+    assert dep_ids(u1_sketch) == [] and u1_sketch["atp_metadata"]["context"] == by_r
+    u2_sketch = sketch(exchange, construct.system_id, u2)
+    assert opened.task_id not in dep_ids(u2_sketch) and u1 not in dep_ids(u2_sketch)
+    assert u2_sketch["atp_metadata"]["context"] == by_r
     record = construct.task_record(opened.task_id)
     assert [u["task_id"] for u in record["uses"]] == [u1, u2]
     assert record["uses"][0]["token"] == "Support bot" and "caller_task_id" not in record["uses"][0]
@@ -230,6 +238,28 @@ async def test_token_calls_are_checked_recorded_and_chained(
     status, answer = await token_list(gateway, token, "/kb/search")
     assert status == 200 and names(answer) == []
     assert len(construct.task_record(opened.task_id)["uses"]) == 2
+
+    # R lists every Task recorded for the agent's calls, in order, and records the
+    # agent's answer as received; its context is empty (§8.5).
+    answer_received = {"answer": "Ada, EU"}
+    closed = await construct.close_task(opened.task_id, answer_received)
+    r_sketch = sketch(exchange, construct.system_id, opened.task_id)
+    assert dep_ids(r_sketch) == [u1, u2]
+    assert r_sketch["atp_metadata"]["context"] == {}
+    assert closed.outcome["result"]["response"] == answer_received
+    order = [t for sid, t in exchange.commit_order if sid == construct.system_id]
+    assert order.index(u1) < order.index(opened.task_id) and order.index(u2) < order.index(
+        opened.task_id
+    )
+    # A call made with a token passes §9.2 step 13 by R's listing.
+    challenger = await Participant("token-auditor", "agent").register()
+    _, verified, message = await challenger.client.challenge(
+        "https://construct.test/",
+        u1,
+        target_did=construct.did,
+        target_system_id=construct.system_id,
+    )
+    assert verified, message
 
 
 async def test_token_listings_evaluate_policies_on_the_name(lenient_gateway, clock):
@@ -317,7 +347,7 @@ async def test_a_token_is_invalid_once_r_closes_and_r_closes_without_an_agent_ta
     assert dep_ids(sketch(exchange, gateway.construct.system_id, opened.task_id)) == [use]
 
     status, answer = await token_call(gateway, token)
-    assert status == 401 and "closed" in answer["error"]["message"]
+    assert status == 401 and "committed" in answer["error"]["message"]
     status, _ = await token_list(gateway, token)
     assert status == 401
 
@@ -342,7 +372,7 @@ async def test_a_token_is_bound_to_its_task(lenient_gateway, clock):
 
 async def test_run_task_with_a_token_agent(lenient_gateway, router, exchange, clock):
     """The Construct invokes an agent that is not ATP-compliant; the agent calls back with
-    its token and answers plainly; R closes with dependencies [U_last]."""
+    its token and answers plainly; R lists the Task recorded for its call (§8.5)."""
     seen: list[dict[str, Any]] = []
 
     async def support_bot(request: httpx.Request) -> httpx.Response:

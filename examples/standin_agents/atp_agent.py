@@ -1,6 +1,6 @@
 """
-A stand-in ATP agent (no model): for tests and local end-to-end runs of a Construct's
-sessions (spec v0.3 §8.5).
+A stand-in ATP agent (no model): for tests and local end-to-end runs of a hosted
+Construct (spec v0.3 §8.5).
 
 For each request from a Construct (A2A ``message/send``/``message/stream``, or a JSON
 body over HTTP, with ``caller_task_id`` the Construct's Task ``R`` and UCAN delegations
@@ -11,11 +11,16 @@ in ``metadata["atp/proofs"]`` or the ``ATP-Proofs`` header) it:
 2. with ``--tool CMD:TOOL``, calls that tool at the Construct's MCP endpoint
    (``{Construct url}/mcp{CMD}``, the url from the Construct's registration or
    ``--construct-url``) with a signed ``tools/call`` under the delegation for ``CMD``,
-   verifies the use's response against its commit (§8.2), and streams the result;
+   receives the answer as any caller does (§8.2: verified against its commit, read
+   again for at most 300 seconds while it cannot be read), and streams the result;
 3. streams its answer (``Echo: <text>``) in ``--chunks`` messages, ``--delay`` apart;
-4. records ``A`` with dependencies ``[A_(i-1), U_1, …]`` — the Task it answered last
-   for the same ``R`` (§8.5, "A Task kept open") and the uses it caused —, commits it,
-   and only then sends the final message with the response context (§7.3);
+4. records ``A`` with the context ``invoked_by`` ``R`` (the request's
+   ``requester_system_uri`` and ``caller_task_id``, recorded in its trigger, §5.1) and
+   the Tasks the Construct recorded for its calls as dependencies (an answer whose
+   commit could not be read is listed with Integrity ``compromised`` and recorded as
+   received in ``outcome["received"]``), commits it, and only then sends the final
+   message with the response context (§7.3). It lists no earlier Task of its own: it did
+   not rely on one;
 5. answers Challenges (``atp.challenge``, §12.2) from its Proofs.
 
 A request whose text contains ``[slow]`` waits ten times ``--delay`` between messages
@@ -43,16 +48,18 @@ if __package__ in (None, ""):
 
 from atp.construct.ports import HttpRequest, HttpResponse
 from atp.core.challenge import ChallengeHandler
-from atp.core.client import ATPClient
+from atp.core.client import ANSWER_COMMIT_SECONDS, AnswerCheck, ATPClient
 from atp.core.config import ATPConfig
 from atp.core.identity import ExchangeResolver
 from atp.core.keys import SigningKey
 from atp.core.models import Dependency
 from atp.core.parts import a2a_message_part, http_request_part
 from atp.core.proof import (
+    build_context,
     build_outcome,
     build_proof,
     build_request_context,
+    caller_of_request,
     new_task_id,
 )
 from atp.core.signed_requests import (
@@ -106,7 +113,8 @@ class StandinAtpAgent:
         self.delay = delay
         self.challenges = ChallengeHandler(store, client)
         self.resolver = ExchangeResolver(client)
-        self.last: dict[str, str] = {}  # R -> the agent's Task answered last for it
+        # §8.2: how long the commit of a call's answer is read again (tests: shorter).
+        self.answer_commit_seconds = ANSWER_COMMIT_SECONDS
         self.tasks: list[str] = []
         self.uncommitted: list[str] = []  # Tasks answered without a commit ([nocommit])
         self.gate: asyncio.Event | None = None  # tests: hold the answer until set
@@ -196,7 +204,7 @@ class StandinAtpAgent:
 
     async def _use_tool(
         self, task_id: str, text: str, delegations: list[Delegation]
-    ) -> tuple[Dependency | None, str]:
+    ) -> tuple[AnswerCheck | None, str]:
         """Call the tool through the Construct with the delegation for its command."""
         assert self.tool is not None
         chain = next((d for d in delegations if command_covers(d.cmd, self.tool.cmd)), None)
@@ -229,12 +237,14 @@ class StandinAtpAgent:
         result = answer.get("result")
         if not isinstance(result, dict):
             return None, f"the tool call failed: {answer.get('error')}"
-        verified, message, dependency = await self.client.verify_response_context(result)
-        if not verified:
-            logger.warning(f"The use's response does not match its commit: {message}")
+        check = await self.client.receive_answer(
+            result, caller_task_id=task_id, wait_seconds=self.answer_commit_seconds
+        )
+        if not check.verified:
+            logger.warning(f"The call's answer: {check.message}")
         content = result.get("content") or []
         shown = " ".join(str(c.get("text", "")) for c in content if isinstance(c, dict))
-        return dependency, shown
+        return check, shown
 
     async def answer(self, read: AgentRequest) -> AsyncIterator[tuple[str, Any]]:
         """``("message", m)`` for each message as sent (stamped when streamed), then
@@ -243,8 +253,7 @@ class StandinAtpAgent:
         meta = read.metadata.get("atp_metadata") or {}
         root = str(meta.get("caller_task_id") or "")
         dependencies: list[Dependency] = []
-        if root and root in self.last:
-            dependencies.append(Dependency(system_uri=self.system_uri, task_id=self.last[root]))
+        received: list[dict[str, Any]] = []
         binding = read.binding
         h = chain_start(task_id)
         entries: list[dict[str, Any]] = []
@@ -267,11 +276,11 @@ class StandinAtpAgent:
             if sent is not None:
                 yield "message", sent
             if self.tool is not None:
-                dependency, shown = await self._use_tool(
-                    task_id, read.text, self._delegations(read)
-                )
-                if dependency is not None:
-                    dependencies.append(dependency)
+                check, shown = await self._use_tool(task_id, read.text, self._delegations(read))
+                if check is not None and check.dependency is not None:
+                    dependencies.append(check.dependency)
+                if check is not None and check.uncommitted:
+                    received.append(check.received_entry())
                 sent = emitted({"status": f"{self.tool.cmd} {self.tool.name}: {shown}"})
                 if sent is not None:
                     yield "message", sent
@@ -299,14 +308,14 @@ class StandinAtpAgent:
             else:
                 reply = {"text": full}
             outcome = build_outcome(reply)
+            if received:
+                outcome["received"] = received
             if read.stream:
                 outcome["stream"] = entries
             await self._record(
                 task_id, read, outcome, dependencies, commit="[nocommit]" not in read.text
             )
             completed = True
-            if root:
-                self.last[root] = task_id
             context: dict[str, Any] = {
                 "atp_metadata": {
                     "responder_system_uri": self.system_uri,
@@ -351,9 +360,15 @@ class StandinAtpAgent:
                 "POST", "/", {"content-type": "application/json"}, json.dumps(read.message).encode()
             )
         meta = read.metadata.get("atp_metadata") or {}
+        # §5.1: the request is unsigned (a Construct invokes its agent with delegations
+        # and its request context); its requester_system_uri and caller_task_id identify
+        # the caller's Task, recorded in the trigger and named in the context.
+        requester, caller_task_id = caller_of_request({"atp_metadata": meta})
         trigger: dict[str, Any] = {"source": "construct", "authenticated": False}
-        if isinstance(meta.get("requester_system_uri"), str):
-            trigger["requester_system_uri"] = meta["requester_system_uri"]
+        if requester is not None:
+            trigger["requester_system_uri"] = requester
+        if caller_task_id is not None:
+            trigger["caller_task_id"] = caller_task_id
         proof = build_proof(
             system_uri=self.system_uri,
             task_id=task_id,
@@ -362,6 +377,7 @@ class StandinAtpAgent:
             ttl_seconds=int(self.client.config.proof_ttl_seconds),
             system_type="agent",
             dependencies=dependencies,
+            context=build_context(requester, caller_task_id),
         )
         await self.store.save(proof)
         assert self.client.system_id is not None

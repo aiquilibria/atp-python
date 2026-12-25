@@ -39,7 +39,13 @@ from atp.core.identity import (
 )
 from atp.core.keys import SigningKey, VerifyingKey, b64url_decode, b64url_encode
 from atp.core.models import Dependency, Proof, check_classification
-from atp.core.proof import build_invocation, build_outcome, build_proof, new_task_id
+from atp.core.proof import (
+    build_invocation,
+    build_outcome,
+    build_proof,
+    new_task_id,
+    record_request,
+)
 from atp.core.signed_requests import SignedEnvelopes, http_headers, invoke
 from atp.core.storage import ProofStore
 from atp.core.ucan import Delegation
@@ -518,19 +524,32 @@ class Participant:
         *,
         source: str = "agent",
         context: dict[str, Any] | None = None,
+        request: Any = None,
+        signed: Any = None,
     ) -> Proof:
-        """Record and commit a Task (§8.1)."""
-        invoked_by = (context or {}).get("invoked_by") or {}
-        proof = build_proof(
-            system_uri=self.system_uri,
-            task_id=task_id,
-            context=context,
-            invocation=build_invocation(
+        """
+        Record and commit a Task (§8.1). Its context (§5.1) names the caller its request
+        identifies: ``signed`` (a signed invocation, recorded as a part), ``request`` (an
+        unsigned request or its ATP request context), or ``context`` itself (recorded
+        as an unsigned request's requester_system_uri and caller_task_id).
+        """
+        if signed is not None or request is not None:
+            invocation, context = record_request(
+                query, request=request, signed=signed, source=source
+            )
+        else:
+            invoked_by = (context or {}).get("invoked_by") or {}
+            invocation = build_invocation(
                 query,
                 source=source,
                 requester_system_uri=invoked_by.get("system_uri"),
                 caller_task_id=invoked_by.get("task_id"),
-            ),
+            )
+        proof = build_proof(
+            system_uri=self.system_uri,
+            task_id=task_id,
+            context=context,
+            invocation=invocation,
             outcome=build_outcome(response),
             ttl_seconds=3600,
             system_type=self.system_type,

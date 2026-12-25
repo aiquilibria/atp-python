@@ -157,7 +157,7 @@ def _recorded_signed_request(proof: dict[str, Any]) -> Any:
     for part in parts:
         if isinstance(part, dict) and part.get("type") == UCAN_INVOCATION:
             try:
-                return decode_invocation(part.get("data"))
+                return decode_invocation(part["data"])
             except Exception:
                 return None
     return None
@@ -232,9 +232,9 @@ def check_recorded_context(proof: dict[str, Any]) -> tuple[bool, str]:
     context that names a Task not yet committed passes.
     """
     meta = proof.get("atp_metadata")
-    context = meta.get("context") if isinstance(meta, dict) else None
-    if not isinstance(context, dict):
+    if not isinstance(meta, dict) or not isinstance(meta.get("context"), dict):
         return False, "The Proof carries no context (spec §5.1)"
+    context = meta["context"]
     if is_token_call_record(proof):
         invoked_by = context.get("invoked_by")
         if not isinstance(invoked_by, dict) or not _same_did(

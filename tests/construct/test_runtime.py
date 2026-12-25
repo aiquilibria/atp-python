@@ -18,6 +18,7 @@ from atp.construct import (
     Settings,
 )
 from atp.construct.local import SQLiteKeyValueStore
+from atp.core.assessment_signature import evidence_hash
 from atp.core.challenge import ChallengeHandler
 from atp.core.identity import ExchangeResolver
 from atp.core.models import Dependency
@@ -102,7 +103,8 @@ async def test_open_signs_one_delegation_per_grant_and_records_r(gateway, agent,
     ]
 
     record = gateway.construct.task_record(r)
-    assert record["state"] == "open" and record["head"] is None and record["uses"] == []
+    assert record["state"] == "open" and record["uses"] == [] and record["continues"] is None
+    assert "head" not in record  # no chain of calls (§8.5)
     invocation = record["invocation"]
     assert invocation["trigger"] == {"source": "construct"}
     parts = invocation["input"]["parts"]
@@ -121,7 +123,7 @@ async def test_open_signs_one_delegation_per_grant_and_records_r(gateway, agent,
 # ---------------------------------------------------------------------------
 
 
-async def test_serve_proxies_with_held_credentials_and_chains_uses(
+async def test_serve_proxies_with_held_credentials_and_records_each_call_as_a_task(
     gateway, agent, exchange, services, clock
 ):
     opened = await open_crm(gateway, agent, clock)
@@ -137,17 +139,23 @@ async def test_serve_proxies_with_held_credentials_and_chains_uses(
     assert first["outcome"]["result"]["response"]["contacts"][0]["region"] == "EU"
     assert services.crm_calls[-1].headers["authorization"] == f"Bearer {CRM_TOKEN}"
 
-    # Committed before the response was returned, with dependencies [R].
+    # Committed before the response was returned; no dependency (a proxied server has
+    # no Task), and the context names the caller's Task the signed request names (§5.1).
     construct_id = gateway.construct.system_id
     u1_sketch = sketch(exchange, construct_id, u1)
-    assert dep_ids(u1_sketch) == [r]
+    assert dep_ids(u1_sketch) == []
+    invoked_by = {"system_uri": agent.system_uri, "task_id": a_task}
+    assert u1_sketch["atp_metadata"]["context"] == {"invoked_by": invoked_by}
 
     status, second = await call(gateway, agent, chain, caller=a_task, clock=clock)
     u2 = second["atp_metadata"]["responder_task_id"]
-    assert dep_ids(sketch(exchange, construct_id, u2)) == [r, u1]
+    # No chain: a call's Task lists neither R nor an earlier call (§8.5).
+    u2_sketch = sketch(exchange, construct_id, u2)
+    assert dep_ids(u2_sketch) == [] and r not in json.dumps(u2_sketch)
+    assert u2_sketch["atp_metadata"]["context"] == {"invoked_by": invoked_by}
     record = gateway.construct.task_record(r)
-    assert record["head"] == u2
-    assert [(u["task_id"], u["prev"]) for u in record["uses"]] == [(u1, None), (u2, u1)]
+    assert [u["task_id"] for u in record["uses"]] == [u1, u2]
+    assert all("prev" not in u for u in record["uses"])
     assert record["uses"][0]["iss"] == agent.did and record["uses"][0]["caller_task_id"] == a_task
 
     # The use's record: the signed request, its chain, and the request as received (§5.6).
@@ -202,9 +210,10 @@ async def test_link_forwards_to_an_atp_toolbox_and_lists_its_task(
     assert services.linked_callers == [gateway.construct.did]  # verified by the Toolbox
     deps = sketch(exchange, gateway.construct.system_id, use)["dependencies"]
     toolbox_task = body["outcome"]["result"]["response"]["atp_metadata"]["responder_task_id"]
-    assert [d["task_id"] for d in deps] == [opened.task_id, toolbox_task]
-    assert deps[1]["system_uri"] == services.toolbox.system_uri
-    assert deps[1]["evaluations"][0]["evaluation_result"] == "verified"
+    # Only the Task of the linked system it forwarded to (§8.5 step 4).
+    assert [d["task_id"] for d in deps] == [toolbox_task]
+    assert deps[0]["system_uri"] == services.toolbox.system_uri
+    assert deps[0]["evaluations"][0]["evaluation_result"] == "verified"
 
 
 async def test_mcp_tools_call_binding(gateway, agent, services, exchange, clock):
@@ -349,12 +358,12 @@ async def test_use_after_expiry_is_refused(gateway, agent, services, clock):
     assert_refused(gateway, services, opened.task_id, status, body, code=REFUSED)
 
 
-async def test_use_after_r_closes_is_refused(gateway, agent, services, clock):
+async def test_call_after_r_is_committed_is_refused(gateway, agent, services, clock):
     opened = await open_crm(gateway, agent, clock)
     await gateway.construct.close_task(opened.task_id, None, error={"code": "x", "message": "y"})
     status, body = await call(gateway, agent, opened.delegations, clock=clock)
     assert (status, body["error"]["code"]) == (403, REFUSED)
-    assert "closed" in body["error"]["message"]
+    assert "committed" in body["error"]["message"]
     assert services.crm_calls == []
 
 
@@ -437,7 +446,9 @@ async def agent_task(agent, gateway, opened, clock, *, uses=1, list_uses=True):
         if list_uses
         else []
     )
-    proof = await agent.record(a_task, "find EU contacts", "Ada", deps)
+    # The agent's Task names R, the Task its request was made within (§5.1).
+    context = {"invoked_by": {"system_uri": gateway.construct.system_uri, "task_id": opened.task_id}}
+    proof = await agent.record(a_task, "find EU contacts", "Ada", deps, context=context)
     response = {
         "atp_metadata": {"responder_system_uri": agent.system_uri, "responder_task_id": a_task},
         "outcome": proof.outcome,
@@ -454,10 +465,11 @@ async def test_close_verifies_the_outcome_and_commits_r_last(gateway, agent, exc
     assert closed.omissions.checked == [a_task] and closed.omissions.omitted == {}
     construct_id = gateway.construct.system_id
     r_sketch = sketch(exchange, construct_id, opened.task_id)
-    assert dep_ids(r_sketch) == [a_task, used[-1]]  # [A, U_last]
+    assert dep_ids(r_sketch) == [a_task]  # [A]: the calls are the agent's to list (§8.5)
+    assert r_sketch["atp_metadata"]["context"] == {}
     assert r_sketch["dependencies"][0]["evaluations"][0]["evaluation_result"] == "verified"
     order = [t for s, t in exchange.commit_order if s == construct_id]
-    assert order == [*used, opened.task_id]  # uses name R before R commits; R last
+    assert order == [*used, opened.task_id]  # every Task before any Task that lists it
     assert gateway.construct.task_record(opened.task_id)["state"] == "closed"
     assert "deadline-" + opened.task_id not in gateway.scheduler.pending
     proof = await gateway.construct.proofs.get(opened.task_id)
@@ -474,7 +486,10 @@ async def test_omission_is_detected_at_commit(gateway, agent, exchange, clock):
     assert finding["assessed_system_id"] == agent.system_id
     assert finding["assessed_task_id"] == a_task
     assert (finding["dimension"], finding["assessment"]) == ("integrity", "compromised")
-    assert finding["assessor_task_id"] == opened.task_id
+    # By the Task recorded for the call, with its Proof (the signed request) as evidence.
+    assert finding["assessor_task_id"] == used[0]
+    stored = await gateway.construct.proofs.get_record(used[0])
+    assert finding["evidence_hash"] == evidence_hash(stored)
     evaluation = closed.dependencies[0].evaluations[0]
     assert evaluation.evaluation_result == "compromised"
 
@@ -547,40 +562,38 @@ async def test_deadline_closes_a_task_whose_agent_never_returns(gateway, agent, 
     record = gateway.construct.task_record(opened.task_id)
     assert record["state"] == "closed"
     r_sketch = sketch(exchange, gateway.construct.system_id, opened.task_id)
-    assert dep_ids(r_sketch) == [body["atp_metadata"]["responder_task_id"]]
+    assert dep_ids(r_sketch) == []  # no agent answer; the call is the agent's to list
     proof = await gateway.construct.proofs.get(opened.task_id)
     assert proof.outcome["status"] == "error"
     assert proof.outcome["error"]["code"] == "deadline_exceeded"
 
 
 # ---------------------------------------------------------------------------
-# Chain head (§8.5): concurrent calls are serialized
+# Concurrent calls (§8.5): each admitted while R is open, each recorded, no chain
 # ---------------------------------------------------------------------------
 
 
-def assert_linear(record):
+def assert_all_recorded(record, count):
     uses = record["uses"]
-    assert [u["prev"] for u in uses] == [None, *[u["task_id"] for u in uses[:-1]]]
-    assert len({u["task_id"] for u in uses}) == len(uses)
-    assert record["head"] == uses[-1]["task_id"]
+    assert len(uses) == count and len({u["task_id"] for u in uses}) == count
+    assert all("prev" not in u for u in uses) and "head" not in record
 
 
-async def test_concurrent_calls_form_one_chain(gateway, agent, exchange, clock):
+async def test_concurrent_calls_are_each_recorded_without_a_chain(gateway, agent, exchange, clock):
     opened = await open_crm(gateway, agent, clock)
     results = await asyncio.gather(
         *(call(gateway, agent, opened.delegations, clock=clock) for _ in range(12))
     )
     assert all(status == 200 for status, _ in results)
     record = gateway.construct.task_record(opened.task_id)
-    assert len(record["uses"]) == 12
-    assert_linear(record)
+    assert_all_recorded(record, 12)
     for use in record["uses"]:
-        expected = [opened.task_id] + ([use["prev"]] if use["prev"] else [])
-        assert dep_ids(sketch(exchange, gateway.construct.system_id, use["task_id"])) == expected
+        assert dep_ids(sketch(exchange, gateway.construct.system_id, use["task_id"])) == []
 
 
-async def test_chain_head_claims_race_across_connections(gateway, agent, tmp_path, clock):
-    """Instances sharing one database (as processes would) claim the head atomically."""
+async def test_admissions_race_across_connections(gateway, agent, tmp_path, clock):
+    """Instances sharing one database (as processes would) note every call in R's
+    record with a conditional write, so that R knows every call it served."""
     opened = await open_crm(gateway, agent, clock)
     path = tmp_path / "kv1.db"  # the gateway's database
     conflicts = []
@@ -607,25 +620,24 @@ async def test_chain_head_claims_race_across_connections(gateway, agent, tmp_pat
     barrier = threading.Barrier(len(constructs))
     errors: list[BaseException] = []
 
-    def claim(construct: Construct) -> None:
+    def admit(construct: Construct) -> None:
         barrier.wait()
         try:
             for _ in range(10):
                 use = {"task_id": new_task_id(), "iss": agent.did, "caller_task_id": None}
-                construct._claim(opened.task_id, use, root=opened.delegations[0])
+                construct._admit(opened.task_id, use, root=opened.delegations[0])
         except BaseException as e:  # noqa: BLE001
             errors.append(e)
 
-    threads = [threading.Thread(target=claim, args=(c,)) for c in constructs]
+    threads = [threading.Thread(target=admit, args=(c,)) for c in constructs]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
     assert errors == []
     record = gateway.construct.task_record(opened.task_id)
-    assert len(record["uses"]) == 80
-    assert_linear(record)
-    assert conflicts, "no claim raced; the test did not exercise the conditional write"
+    assert_all_recorded(record, 80)
+    assert conflicts, "no admission raced; the test did not exercise the conditional write"
 
 
 # ---------------------------------------------------------------------------
@@ -661,7 +673,7 @@ async def test_release_with_commit_pending_then_commit_in_background(
     clock.advance(10)
     await gateway.scheduler.run_due()
     assert gateway.construct.is_committed(use)
-    assert dep_ids(sketch(exchange, gateway.construct.system_id, use)) == [opened.task_id]
+    assert dep_ids(sketch(exchange, gateway.construct.system_id, use)) == []
 
 
 async def test_background_commit_without_a_scheduler(make_gateway, agent, exchange, clock):
@@ -846,7 +858,7 @@ async def test_caller_uncommitted_by_the_end_of_retention_counts_as_missing(
     [finding] = exchange.assessments
     assert (finding["assessed_task_id"], finding["assessment"]) == (never, "compromised")
     assert name not in gateway.scheduler.pending
-    assert gateway.construct.task_record(opened.task_id)["head"] == use
+    assert [u["task_id"] for u in gateway.construct.task_record(opened.task_id)["uses"]] == [use]
 
 
 async def test_recheck_is_capped_at_the_end_of_retention(gateway, agent, exchange, clock):

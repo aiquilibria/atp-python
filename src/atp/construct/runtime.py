@@ -1,29 +1,38 @@
 """
 The Construct runtime — spec v0.3 §4.3, §5.6, §7.5, §7.6, §8.5, §9.5
 
-A Construct acts for its principal, the party that invokes it. It opens a Task ``R``,
-gives the agent it invokes access to its attached servers, serves those servers to the
-agent (and to the holders of a valid chain) while ``R`` is open, records each use as a
-Task, and closes ``R`` when the agent returns:
+A Construct acts for its principal, the party that invokes it. For each request of its
+principal it opens one Task ``R``, gives the agent it invokes access to its attached
+servers, serves those servers to the agent (and to the holders of a valid chain) while
+``R`` is open, records each call it serves as a Task of its own, and commits ``R`` when
+the agent's answer is verified: nothing stays open after it.
 
 ========  ========================================================================
-Open      start ``R``; for an ATP agent (identified by its DID), sign one UCAN
-          delegation per server the agent may use (``root_task_id`` and
+Open      start ``R`` (with ``continues``, the earlier Task of the same conversation
+          that it relies on); for an ATP agent (identified by its DID), sign one
+          UCAN delegation per server the agent may use (``root_task_id`` and
           ``issuer_task_id`` ``R``, optional ``max_depth``, ``exp`` no later than
           the deadline); for an agent that is not ATP-compliant and has token
           access, issue one bearer token instead (below); invoke the agent with
           ``caller_task_id: R`` (``open_task``, ``run_task``)
 Serve     verify the signed request and its chain (§7.5, §9.4) or the token,
-          check that ``R`` is open and unexpired and that the chain or token is
-          ``R``'s, claim the chain head with a conditional write, forward (proxy
-          or link, §4.3), record the use ``U_k`` with dependencies
-          ``[R, U_(k-1)]``, store its Proof, commit it, and only then return the
-          response with ``responder_task_id: U_k`` (``serve``, ``serve_token``)
-Close     on the agent's result: for an ATP agent, verify its outcome against the
-          committed sketch (§8.2), run the omission check (§9.5), and draw the
-          challenge coin; commit ``R`` last with dependencies ``[A, U_last]``
-          (``[U_last]`` for an agent with token access, whose answer ``R``'s
-          outcome records as received) (``close_task``)
+          check with a conditional write on ``R``'s record that ``R`` is open and
+          unexpired and that the chain or token is ``R``'s, and note the call there;
+          forward (proxy or link, §4.3); record the call as a Task whose context
+          names the caller's Task (``invoked_by``: the signed invocation's ``iss``
+          and ``meta.atp.caller_task_id``; for a token call, ``R``) and whose only
+          dependency is the Task of the linked system it forwarded to, if any;
+          store its Proof, commit it, and only then return the response with its
+          ``responder_task_id`` (``serve``, ``serve_token``)
+Close     on the agent's answer: for an ATP agent, verify it against the committed
+          sketch, its context included (§8.2), run the omission check (§9.5), and
+          draw the challenge coin; an answer whose commit cannot be read within
+          ``Settings.agent_commit_seconds`` (300) is recorded as received and the
+          agent's Task listed with Integrity ``compromised`` (§8.2); commit ``R`` with
+          its context ``{}``, its outcome the agent's answer as received, and its
+          dependencies ``[R_prev?, A]`` — for an agent with token access, which has no
+          Task, ``[R_prev?, U_1, …]``: every Task recorded for its calls, whose
+          context names ``R`` (§8.5) (``close_task``)
 ========  ========================================================================
 
 **Servers.** Each ``Route`` is one attached server at one command (``/crm``), served
@@ -37,12 +46,13 @@ issued a token. For an agent that is not ATP-compliant, the principal may choose
 access (``AgentTarget(token=TokenAccess(label, lenient))``): ``open_task`` issues an
 opaque bearer token of 256 random bits, stored only as its hash (``TokenStore``), bound
 to ``R``, carrying the permitted ``[{cmd, pol}]`` (the shape of the UCAN delegations
-it replaces), expiring at ``R``'s deadline and invalid as soon as ``R`` closes. The agent
+it replaces), expiring at ``R``'s deadline and invalid as soon as ``R`` is committed. The agent
 presents it as ``Authorization: Bearer <token>`` on the MCP endpoints. Each call is
-checked (cmd, every policy, ``R`` open, expiry) and recorded, committed, and chained as
-a use exactly as a signed call, except that it carries no signed invocation: the use's
-input records the agent's label and the permitted ``cmd``/``pol``, never the token. The
-§9.4 chain checks and the §9.5 omission check do not apply (there is no caller Task).
+checked (cmd, every policy, ``R`` open, expiry), recorded, and committed as a signed
+call is, except that it carries no signed invocation: its input records the agent's
+label and the permitted ``cmd``/``pol``, never the token, and its context names ``R``,
+which stands for the agent and lists it among its dependencies. The §9.4 chain checks
+and the §9.5 omission check do not apply (there is no caller Task).
 
 **Lenient address** (§7.5). A Construct may be reached on a second hostname that also
 accepts classical key exchange (``Settings.lenient_hosts``). There it serves only token
@@ -54,9 +64,10 @@ accepts this per invocation. Records are unaffected: signatures and commits rema
 ML-DSA, and the strict address is unchanged.
 
 ``R``'s record in the key-value store holds its state, deadline, the CIDs of its UCAN
-delegations (or its token's hash), the use chain and its head. Every change to it is a
-conditional write, so concurrent calls are serialized (the atomic chain head of §8.5)
-and no use is served once ``R`` is closed. A commit the Exchange does not accept is
+delegations (or its token's hash), the Task it continues, and the calls it served.
+Every change to it is a conditional write, so that no call is served once ``R`` is
+closed and ``R`` knows every call it served before it commits. A commit the Exchange
+does not accept is
 retried for ``hold_seconds``; then the response is released with
 ``atp_metadata.commit_pending: true`` and the commit is retried in the background until
 the Exchange accepts it.
@@ -66,20 +77,20 @@ a child process, one per Task ``R`` and route, with only the environment configu
 it, and ends with its whole process group when ``R`` closes (``atp.construct.stdio``).
 
 **Store, then commit.** With a ``ProofArchive`` (``Construct(archive=…)``,
-``atp.construct.archive``), every Proof — each use's and ``R``'s — is uploaded to the
+``atp.construct.archive``), every Proof — each call's and ``R``'s — is uploaded to the
 archive after it is written to the Construct's own store and before its Proof Sketch is
 committed, so that no committed Task lacks an archived Proof. An upload is retried for
 ``hold_seconds``; if it still fails, nothing is committed, the call fails with
-``ProofNotArchivedError`` (JSON-RPC ``-32603``, HTTP 503; a use's result is not
+``ProofNotArchivedError`` (JSON-RPC ``-32603``, HTTP 503; a call's result is not
 returned), and the upload and then the commit are retried in the background, as a
 pending commit is. ``close_task`` may be called again for an ``R`` left that way.
 
 The Construct's Tasks use the methods of §5.4: ``R``'s invocation has
 ``trigger.source: "construct"`` and carries the UCAN delegations (or the token's label
-and permitted ``cmd``/``pol``) and the request to the agent as content parts; each use
+and permitted ``cmd``/``pol``) and the request to the agent as content parts; each call
 has ``trigger.source: "agent"`` and carries the signed request, the delegations of its
 chain, and the request as received; its outcome records the response returned to the
-caller (§5.6).
+caller (§5.6). Every Task carries ``atp_metadata.context`` (§5.1).
 """
 
 import asyncio
@@ -90,7 +101,7 @@ import random
 import time
 import uuid
 from asyncio import FIRST_COMPLETED
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncGenerator, AsyncIterator, Iterable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -173,10 +184,12 @@ from atp.core.parts import (
 )
 from atp.core.policy import PolicyError, evaluate, evaluate_name, validate_policy
 from atp.core.proof import (
+    build_context,
     build_outcome,
     build_proof,
     build_request_context,
     new_task_id,
+    require_valid_task_id,
     response_context_of,
 )
 from atp.core.signed_requests import (
@@ -197,7 +210,7 @@ from atp.core.ucan import (
     decode_delegation,
     validate_command,
 )
-from atp.core.verification import verify_outcome
+from atp.core.verification import check_answer_context, verify_outcome
 
 logger = logging.getLogger(__name__)
 
@@ -447,13 +460,17 @@ def normalize_host(host: str | None) -> str:
     return host.rsplit(":", 1)[0].rstrip(".") if ":" in host else host.rstrip(".")
 
 
-# The longest a Construct reads again the commit of an ATP agent's answered Task (§8.5,
-# "An agent Task that is not committed"): the lifetime of a signed request (§7.5) and the
-# Exchange's tolerance for a commit's timestamp (§11.5).
+# The longest a Construct reads again the commit of an ATP agent's answered Task (§8.2,
+# "An answer whose commit cannot be read"): the lifetime of a signed request (§7.5) and
+# the Exchange's tolerance for a commit's timestamp (§11.5).
 AGENT_COMMIT_SECONDS = 300.0
 
 # What the Construct reports when an ATP agent answered without committing its Task.
 ANSWERED_WITHOUT_COMMIT = "an answer without a commit"
+
+# The error of an ``R`` whose answer the principal stopped (``stop_task``).
+STOPPED = "stopped"
+STOPPED_MESSAGE = "stopped by the principal"
 
 
 @dataclass
@@ -463,17 +480,18 @@ class Settings:
         challenge_probability: Chance of challenging the agent's Task when its
             result arrives (a full §9.2 check, beyond the outcome check of §8.2).
         hold_seconds: How long a commit is retried before the response is released
-            with ``commit_pending``, and how long ``R`` waits for uses in flight.
+            with ``commit_pending``, and how long ``R`` waits for the calls it served to
+            be committed.
         retry_initial, retry_max: Backoff of commit retries, in seconds.
-        claim_attempts: Conditional writes tried when calls race for the chain head.
+        claim_attempts: Conditional writes tried when calls race to update ``R``'s record.
         omission_recheck_seconds: When a caller's Task is not yet committed at close,
             the first interval before checking again; it doubles with each check, up
-            to the end of the caller's registered retention window after the use, when
-            a Task still uncommitted counts as omitting the use (§9.5).
+            to the end of the caller's registered retention window after the call, when
+            a Task still uncommitted counts as omitting the call (§9.5).
         classification: The classification of the Construct's own Task ``R``
-            (default: ``unclassified``), and, when set, of its uses too (a more
-            specific identifier than ``tool-use``).
-        use_classification: The classification of the uses the Construct records
+            (default: ``unclassified``), and, when set, of the Tasks for its calls too (a
+            more specific identifier than ``tool-use``).
+        use_classification: The classification of the Tasks for calls the Construct records
             (spec §6.2): a route's own ``classification`` first, else this, else
             ``classification`` when set, else ``TOOL_USE_CLASSIFICATION``
             (``tool-use``, ontology v0.3.0). Finer classes of delegated work are on
@@ -486,7 +504,7 @@ class Settings:
             that arrives on one of them is served only to a token issued with
             ``lenient=True``; issuing such a token needs at least one.
         stream_lease_seconds: The longest a stream forwarded to a caller may run
-            (§7.8); then it is interrupted and its use committed. A stream left open
+            (§7.8); then it is interrupted and its Task committed. A stream left open
             longer belongs to a Construct that stopped: ``recover_streams`` commits
             it. Hosted: below the platform's limit on a streamed response.
         stream_heartbeat_seconds: After this many seconds without a message, a
@@ -498,20 +516,11 @@ class Settings:
             refused (``LocalServerLimitError``).
         local_server_grace_seconds: How long a local server's process group is given
             after ``SIGTERM`` before it is sent ``SIGKILL``.
-        session_idle_seconds: How long a session (a Task kept open across
-            invocations, ``atp.construct.sessions``) stays open with no invocation of
-            its agent under way before it is closed and committed (default 300).
-        session_turn_seconds: The default deadline of one invocation within a
-            session; its delegations or token expire then (at most
-            ``stream_lease_seconds``).
-        session_poll_seconds: How often a running invocation reads the session's
-            record for uses and a stop asked from another request or instance.
-        max_session_turns: The most invocations one session records (as
-            aiquilibria-desktop's ``MaxSessionTurns``); then it is closed and a new
-            session continues it.
+        poll_seconds: How often a request under way reads ``R``'s record for a stop
+            asked from another request or instance (``stop_task``).
         agent_commit_seconds: How long, from the receipt of an ATP agent's complete
             answer, the commit of the Task it names is read again while it cannot be
-            read (§8.5, "An agent Task that is not committed"): 300 by default, never
+            read (§8.2, "An answer whose commit cannot be read"): 300 by default, never
             more (a larger value is taken as 300). Then ``R`` records the answer as
             received, lists the Task with Integrity ``compromised``, reports it, and
             is committed all the same.
@@ -531,10 +540,7 @@ class Settings:
     stream_heartbeat_seconds: float = 30.0
     max_local_servers: int = 8
     local_server_grace_seconds: float = 5.0
-    session_idle_seconds: float = 300.0
-    session_turn_seconds: float = 600.0
-    session_poll_seconds: float = 0.25
-    max_session_turns: int = 1000
+    poll_seconds: float = 0.25
     agent_commit_seconds: float = AGENT_COMMIT_SECONDS
 
     def __post_init__(self) -> None:
@@ -561,7 +567,7 @@ class ServeDeniedError(ServeError):
 
 
 class ServeBusyError(ServeError):
-    """The chain head stayed contended for every attempt."""
+    """``R``'s record stayed contended for every attempt."""
 
     code = BUSY
     http_status = 503
@@ -571,7 +577,7 @@ class LocalServerLimitError(ServeBusyError):
     """
     A call or listing that would start one local server more than
     ``Settings.max_local_servers``; nothing is recorded, and it may be tried again
-    when a Task has closed.
+    when a Task has been committed.
     """
 
 
@@ -654,10 +660,10 @@ class OpenedTask:
 
 @dataclass
 class ServedUse:
-    """A served call: its use Task, the recorded outcome, and the response context."""
+    """A served call: the Task recorded for it, the recorded outcome, and the response
+    context. (The class keeps its name, ``ServedUse``, for compatibility.)"""
 
     task_id: str
-    previous: str | None
     outcome: dict[str, Any]
     context: dict[str, Any]
 
@@ -669,8 +675,8 @@ class ServedUse:
 @dataclass
 class OmissionReport:
     """
-    The omission check of §9.5: per caller Task, the uses its committed
-    dependencies omit; and the caller Tasks not yet committed.
+    The omission check of §9.5: per caller Task, the Tasks recorded for its calls
+    that its committed dependencies omit; and the caller Tasks not yet committed.
     """
 
     checked: list[str] = field(default_factory=list)
@@ -680,7 +686,8 @@ class OmissionReport:
 
 @dataclass
 class ClosedTask:
-    """A closed Task ``R``: the agent's Task, ``R``'s dependencies and outcome, findings."""
+    """A Task ``R`` closed and committed (or its commit pending): the agent's Task,
+    ``R``'s dependencies and outcome, findings, and the Tasks recorded for its calls."""
 
     task_id: str
     agent_task_id: str | None
@@ -692,8 +699,16 @@ class ClosedTask:
     stream: dict[str, Any] | None = None
     stream_mismatch: str | None = None
     # The agent answered and its Task's commit could not be read within
-    # ``Settings.agent_commit_seconds``: ``R`` records the answer as received (§8.5).
+    # ``Settings.agent_commit_seconds``: ``R`` lists it with Integrity compromised (§8.2).
     agent_uncommitted: bool = False
+    # The Tasks recorded for the calls served within ``R``, in the order served.
+    calls: list[str] = field(default_factory=list)
+    # The agent's answer as received (``None`` when it gave none).
+    response: Any = None
+    # The Task ``R`` continues (its first dependency), if any.
+    continues: str | None = None
+    # The agent's Integrity, as ``R`` records it: "verified", "compromised", or None.
+    integrity: str | None = None
 
 
 def response_context(response: Any) -> dict[str, Any] | None:
@@ -743,6 +758,16 @@ def _same_system(a: str | None, b: str | None) -> bool:
         return same_principal(did_from_system_uri(a), did_from_system_uri(b))
     except ValueError:
         return False
+
+
+def _integrity_of(dependency: Dependency | None) -> str | None:
+    """The Integrity evaluation a dependency entry carries, if any."""
+    if dependency is None:
+        return None
+    for evaluation in dependency.evaluations:
+        if evaluation.evaluation_type == AssessmentDimension.INTEGRITY.value:
+            return evaluation.evaluation_result
+    return None
 
 
 def _set_integrity(dependency: Dependency, result: IntegrityAssessment) -> None:
@@ -832,9 +857,6 @@ class Construct:
         self._background: set[asyncio.Task[Any]] = set()
         self._cache: dict[Any, tuple[float, Any]] = {}
         self._listeners: dict[str, set[asyncio.Event]] = {}
-        from atp.construct.sessions import Sessions
-
-        self.sessions = Sessions(self)
         bind = getattr(scheduler, "bind", None)
         if callable(bind):
             bind(self.handle_event)
@@ -1070,16 +1092,36 @@ class Construct:
         grants: Iterable[Grant],
         *,
         deadline: datetime,
+        continues: str | None = None,
+        classification: Capability | None = None,
+        principal: str | None = None,
     ) -> OpenedTask:
         """
-        Open ``R`` and build the request to the agent (§8.5 step 1): for an ATP agent,
-        sign one UCAN delegation per ``Grant``; for an agent with token access, issue
-        its token (``OpenedTask.access``, returned only here). Record ``R``'s
-        invocation, and send the request with ``invoke_agent``.
+        Open ``R`` for one request of the principal and build the request to the agent
+        (§8.5 step 1): for an ATP agent, sign one UCAN delegation per ``Grant``; for an
+        agent with token access, issue its token (``OpenedTask.access``, returned only
+        here). Record ``R``'s invocation, and send the request with ``invoke_agent``.
+
+        ``continues``: the earlier Task of this Construct that this request continues
+        (the previous request of a conversation, §8.5): ``R`` relies on it and lists it
+        first among its dependencies. It must be a Task this Construct opened and has
+        closed. ``classification``: ``R``'s (default ``Settings.classification``).
+        ``principal``: who made the request (kept in ``R``'s record, not in the Proof).
 
         Raises:
-            ValueError: a lenient token without a lenient address configured.
+            ValueError: a lenient token without a lenient address configured, a
+                ``continues`` that is not a closed Task of this Construct, or a
+                classification that is not valid.
         """
+        if continues is not None:
+            require_valid_task_id(continues)
+            earlier = self.task_record(continues)
+            if earlier is None or earlier.get("state") != CLOSED:
+                raise ValueError(f"{continues} is not a closed Task of this Construct")
+        if classification is not None:
+            valid, reason = check_classification(classification)
+            if not valid:
+                raise ValueError(f"the classification is not valid: {reason}")
         task_id = new_task_id()
         exp = int(deadline.timestamp())
         grants = list(grants)
@@ -1127,7 +1169,12 @@ class Construct:
             "token": digest,
             "invocation": invocation,
             "uses": [],
-            "head": None,
+            "continues": continues,
+            "classification": (
+                classification.model_dump(mode="json") if classification is not None else None
+            ),
+            "principal": principal,
+            "stop": False,
         }
         self.kv.put(TASK_PREFIX + task_id, record, expect=None)
         if self.scheduler is not None:
@@ -1261,9 +1308,17 @@ class Construct:
         grants: Iterable[Grant],
         *,
         deadline: datetime,
+        continues: str | None = None,
+        classification: Capability | None = None,
     ) -> ClosedTask:
-        """Open ``R``, invoke the agent, and close ``R`` on its result."""
-        opened = await self.open_task(agent, request, grants, deadline=deadline)
+        """
+        One request of the principal (§8.5): open ``R`` (continuing ``continues``, if
+        given), invoke the agent, and close and commit ``R`` on its answer.
+        """
+        opened = await self.open_task(
+            agent, request, grants, deadline=deadline, continues=continues,
+            classification=classification,
+        )
         stream = UseStream(opened.task_id)
         try:
             response = await self.invoke_agent(opened, stream=stream)
@@ -1287,7 +1342,11 @@ class Construct:
         grants: Iterable[Grant],
         *,
         deadline: datetime,
-    ) -> AsyncIterator[dict[str, Any]]:
+        continues: str | None = None,
+        classification: Capability | None = None,
+        principal: str | None = None,
+        on_open: Any = None,
+    ) -> AsyncGenerator[dict[str, Any]]:
         """
         ``run_task`` with the agent's answer streamed to the principal (§7.8): yields
         ``{"opened": {"task_id", "deadline"}}``, then ``{"message": m}`` for each
@@ -1298,26 +1357,47 @@ class Construct:
         "task_id", "agent_task_id", "omitted", "commit_pending", "stream_mismatch"}``
         (``stream_mismatch``: why the agent's stream does not match its record, or
         ``null``). Closing the iterator early (the principal went away) interrupts the
-        answer; ``R`` is committed with what was received.
+        answer; ``R`` is committed with what was received. A stop asked with
+        ``stop_task`` (from any request or instance: ``R``'s record is read every
+        ``Settings.poll_seconds``) ends the answer the same way, with the error code
+        ``stopped``. ``on_open(opened)`` is called once ``R`` is open, before the agent is
+        invoked.
         """
-        opened = await self.open_task(agent, request, grants, deadline=deadline)
+        opened = await self.open_task(
+            agent, request, grants, deadline=deadline, continues=continues,
+            classification=classification, principal=principal,
+        )
+        if on_open is not None:
+            on_open(opened)
         task_id = opened.task_id
         sink = StreamSink("a2a" if agent.transport == "a2a" else "http")
         lease_until = opened.deadline.timestamp()
         stream = UseStream(task_id, sink=sink, store=self.streams, lease_until=lease_until)
         self._begin_stream(task_id, {"kind": "task", "task_id": task_id}, lease_until)
 
+        async def watch_stop() -> None:
+            while True:
+                await asyncio.sleep(self.settings.poll_seconds)
+                record = self.task_record(task_id)
+                if record is None or record.get("stop"):
+                    return
+
         async def answer() -> ClosedTask:
             invoked = asyncio.ensure_future(self.invoke_agent(opened, stream=stream))
             aborted = asyncio.ensure_future(sink.aborted.wait())
+            stopped = asyncio.ensure_future(watch_stop())
             try:
-                await asyncio.wait({invoked, aborted}, return_when=FIRST_COMPLETED)
+                await asyncio.wait({invoked, aborted, stopped}, return_when=FIRST_COMPLETED)
             finally:
                 aborted.cancel()
+                stopped.cancel()
             if not invoked.done():
                 invoked.cancel()
                 await asyncio.gather(invoked, return_exceptions=True)
-                error = {"code": STREAM_INTERRUPTED, "message": sink.abort_reason}
+                if sink.aborted.is_set():
+                    error = {"code": STREAM_INTERRUPTED, "message": sink.abort_reason}
+                else:
+                    error = {"code": STOPPED, "message": STOPPED_MESSAGE}
                 return await self.close_task(task_id, None, error=error, stream=stream)
             try:
                 response = invoked.result()
@@ -1359,41 +1439,49 @@ class Construct:
         """The attached server whose command is ``cmd``."""
         return next((r for r in self.routes if r.cmd == cmd), None)
 
-    def _claim(
+    def _admit(
         self,
         task_id: str,
-        use: dict[str, Any],
+        call: dict[str, Any],
         *,
         root: Delegation | None = None,
         token: str | None = None,
-    ) -> str | None:
+    ) -> None:
         """
-        Claim the chain head of ``R`` for a use (§8.5): one conditional write that
-        checks ``R`` is open, unexpired, and issued the chain's root delegation (or the
-        token with hash ``token``), and appends the use. Returns the previous head.
+        Admit a call within ``R`` (§8.5 step 3): one conditional write that checks
+        ``R`` is open (not yet committed), unexpired, and issued the chain's root
+        delegation (or the token with hash ``token``), and notes the call in ``R``'s
+        record, so that ``R`` waits for it and, for a token agent, lists it.
         """
         now = self._clock()
         refused: type[ServeError] = TokenInvalidError if token is not None else ServeDeniedError
 
         def change(record: dict[str, Any]) -> dict[str, Any]:
             if record["state"] != OPEN:
-                raise refused(f"Task {task_id} is closed")
-            if record.get("session") and record.get("turn") is None:
-                # A Task kept open serves no call between invocations (§8.5).
-                raise refused(f"no invocation of the agent is under way in Task {task_id}")
+                raise refused(f"Task {task_id} is committed")
             if now >= record["deadline"]:
                 raise refused(f"Task {task_id} is past its deadline")
             if root is not None and str(root.cid) not in record["grants"]:
                 raise ServeDeniedError("the chain is not rooted in a UCAN delegation of this Task")
             if token is not None and record.get("token") != token:
                 raise TokenInvalidError("the token was not issued for this Task")
-            claimed = {**use, "prev": record["head"]}
-            return {**record, "head": use["task_id"], "uses": [*record["uses"], claimed]}
+            return {**record, "uses": [*record["uses"], call]}
 
-        before, _ = self._update_task(task_id, change)
-        previous: str | None = before["head"]
+        self._update_task(task_id, change)
         self.notify(task_id)
-        return previous
+
+    def _caller_system_uri(self, did: str) -> str:
+        """
+        The System URI of a caller's DID (§5.1): as this Construct's Exchange names its
+        own systems (``{base}/systems/{id}``), else the URL the did:web DID names.
+        """
+        try:
+            system_id, here = self.resolver.locate(did)
+        except ATPError:
+            here = False
+        if here:
+            return f"{self.client.exchange_base_uri()}/systems/{system_id}"
+        return system_uri_from_did(did)
 
     @staticmethod
     def _tool_call(route: Route, args: dict[str, Any], *, mcp: bool) -> tuple[str, dict[str, Any]]:
@@ -1464,9 +1552,10 @@ class Construct:
             raise ServeDeniedError(f"{invocation.cmd} is not served by this Construct")
         tool, arguments = self._tool_call(served, _forward_args(args, body), mcp=route is not None)
         use_id = new_task_id()
+        iss = split_did_url(invocation.iss)[0]
         caller = {
             "task_id": use_id,
-            "iss": split_did_url(invocation.iss)[0],
+            "iss": iss,
             "caller_task_id": verified.caller_task_id,
             "used_at": self._clock(),
             "cmd": served.cmd,
@@ -1474,7 +1563,9 @@ class Construct:
         }
         task_id = verified.root_task_id or ""
         self.local_session(task_id, served.cmd)  # a local server: within the limit
-        previous = self._claim(task_id, caller, root=chain[0])
+        self._admit(task_id, caller, root=chain[0])
+        # §5.1: the Task names the caller's Task the signed invocation identifies.
+        task_context = build_context(self._caller_system_uri(iss), verified.caller_task_id)
         recorded_invocation = {
             "method": "query",
             "trigger": {
@@ -1502,7 +1593,7 @@ class Construct:
             progress_token=progress_token,
             root_task_id=task_id,
         )
-        return await self._use(task_id, previous, served, context, recorded_invocation, sink)
+        return await self._use(task_id, served, context, recorded_invocation, task_context, sink)
 
     def _token(self, token: str, *, lenient: bool) -> tuple[str, dict[str, Any]]:
         """
@@ -1517,9 +1608,7 @@ class Construct:
         if task is None or task.get("token") != digest:
             raise TokenInvalidError("unknown or expired token")
         if task["state"] != OPEN or self._clock() >= task["deadline"]:
-            raise TokenInvalidError(f"Task {record['task_id']} is closed")
-        if task.get("session") and task.get("turn") is None:
-            raise TokenInvalidError("no invocation of the agent is under way")
+            raise TokenInvalidError(f"Task {record['task_id']} is committed")
         if lenient and not record.get("lenient"):
             raise LenientAddressError(
                 "this address serves only tokens issued for it; use the standard address"
@@ -1586,7 +1675,9 @@ class Construct:
         }
         task_id = record["task_id"]
         self.local_session(task_id, route.cmd)  # a local server: within the limit
-        previous = self._claim(task_id, use, token=digest)
+        self._admit(task_id, use, token=digest)
+        # §8.5: R stands for the agent, which has no Task; R lists this Task.
+        task_context = build_context(self.system_uri, task_id)
         recorded_invocation = {
             "method": "query",
             "trigger": {"source": "agent", "authenticated": True},
@@ -1605,26 +1696,32 @@ class Construct:
             progress_token=progress_token,
             root_task_id=task_id,
         )
-        return await self._use(task_id, previous, route, context, recorded_invocation, sink)
+        return await self._use(task_id, route, context, recorded_invocation, task_context, sink)
 
     async def _use(
         self,
         task_id: str,
-        previous: str | None,
         route: Route,
         context: ForwardContext,
         recorded_invocation: dict[str, Any],
+        task_context: dict[str, Any],
         sink: StreamSink | None = None,
     ) -> ServedUse:
         """
-        Forward a claimed use, record it with ``[R, U_(k-1)]``, and commit it. With a
-        ``sink``, the use's stream is stored message by message and forwarded (§7.8);
-        the caller going away or the stream lease ending interrupts it, and the use is
-        committed with what was received.
+        Forward an admitted call and record it as a Task (§8.5 step 4): its context
+        ``task_context`` names the caller's Task, its dependencies are only the Task of
+        the linked system it forwarded to, if any; commit it. With a ``sink``, the
+        call's stream is stored message by message and forwarded (§7.8); the caller
+        going away or the stream lease ending interrupts it, and the Task is committed
+        with what was received.
         """
         use_id = context.use_task_id
         classification = self.use_classification(route)
+        # A call is served only while R is open (§8.5): its stream ends by R's deadline.
         lease_until = self._clock() + self.settings.stream_lease_seconds
+        record = self.task_record(task_id)
+        if record is not None:
+            lease_until = min(lease_until, float(record["deadline"]))
         if sink is not None:
             context.stream = UseStream(
                 use_id, sink=sink, store=self.streams, lease_until=lease_until
@@ -1634,8 +1731,8 @@ class Construct:
                 {
                     "kind": "use",
                     "task_id": task_id,
-                    "previous": previous,
                     "invocation": recorded_invocation,
+                    "context": task_context,
                     "cmd": route.cmd,
                 },
                 lease_until,
@@ -1646,16 +1743,16 @@ class Construct:
             )
         else:
             forwarded = await self._forward(route, context)
-        dependencies = [Dependency(system_uri=self.system_uri, task_id=task_id)]
-        if previous is not None:
-            dependencies.append(Dependency(system_uri=self.system_uri, task_id=previous))
-        dependencies.extend(forwarded.dependencies)
+        dependencies = list(forwarded.dependencies)
         outcome = context.recorder.outcome(
             build_outcome(forwarded.response, status=forwarded.status, error=forwarded.error)
         )
         if forwarded.session is not None:
             outcome = {**outcome, "session": forwarded.session}
-        proof = self._build(use_id, recorded_invocation, outcome, dependencies, classification)
+        proof = self._build(
+            use_id, recorded_invocation, outcome, dependencies, classification,
+            context=task_context,
+        )
         try:
             committed = await self._store_and_commit(proof)
         except ProofNotArchivedError:
@@ -1674,7 +1771,7 @@ class Construct:
         if sink is not None:
             meta["stream"] = context.recorder.meta()
             self._finish_stream(use_id)
-        return ServedUse(use_id, previous, proof.outcome, meta)
+        return ServedUse(use_id, proof.outcome, meta)
 
     async def _forward(self, route: Route, context: ForwardContext) -> Forwarded:
         """Forward a call; a failure is the use's error outcome."""
@@ -1736,23 +1833,21 @@ class Construct:
         except Exception as e:  # the stream's Task is committed; recovery finds it so
             logger.warning(f"Closing the stored stream of {task_id} failed: {e}")
 
-    async def recover_streams(self) -> list[str]:
+    async def recover_streams(self, *, orphaned: bool = False) -> list[str]:
         """
         Commit the Tasks whose streams a Construct that stopped left open (§7.8,
         broken streams): each whose lease has ended is committed with
-        ``stream_interrupted`` and its stored entries (a use with ``[R, U_(k-1)]``;
-        ``R`` closed with the agent's answer as far as it was received). A stream
-        whose lease has not ended may still be running; with a scheduler its
-        recovery is scheduled. Sessions are recovered first (``Sessions.recover``:
-        turns whose lease ended end as interrupted, idle events are re-armed, held
-        commits retried). Returns the Tasks committed.
+        ``stream_interrupted`` and its stored entries (a call's Task with the context
+        it was given; ``R`` closed with the agent's answer as far as it was received).
+        A stream whose lease has not ended may still be running; with a scheduler its
+        recovery is scheduled. ``orphaned``: this process alone serves the Construct's
+        state (a local host at startup), so every stream still open was left by a
+        process that stopped, and is committed now. Returns the Tasks committed.
         """
         recovered = []
         now = self._clock()
-        # Sessions too: turns whose lease ended, idle events re-armed, held commits.
-        await self.sessions.recover()
         for task_id, lease_until in self.streams.open().items():
-            if lease_until < now:
+            if lease_until < now or orphaned:
                 if await self.recover_stream(task_id):
                     recovered.append(task_id)
             elif self.scheduler is not None:
@@ -1771,12 +1866,6 @@ class Construct:
         if header is None:
             self.streams.finish(task_id)
             return False
-        if header.get("kind") == "turn":
-            # An invocation of an agent within a Task kept open across invocations:
-            # the invocation ends as interrupted, and the Task stays open.
-            await self.sessions.recover_turn(str(header["session"]), int(header["seq"]))
-            self._finish_stream(task_id)
-            return True
         stream = UseStream.restored(task_id, self.streams.entries(task_id))
         error = {
             "code": STREAM_INTERRUPTED,
@@ -1795,18 +1884,15 @@ class Construct:
             if await self.proofs.get(task_id) is not None:
                 await self.retry_commit(task_id)
             else:
-                dependencies = [Dependency(system_uri=self.system_uri, task_id=header["task_id"])]
-                if header.get("previous") is not None:
-                    dependencies.append(
-                        Dependency(system_uri=self.system_uri, task_id=header["previous"])
-                    )
+                # What it forwarded to answered nothing whole: no dependency (§8.5).
                 route = next((r for r in self.routes if r.cmd == header.get("cmd")), None)
                 proof = self._build(
                     task_id,
                     header["invocation"],
                     stream.outcome(build_outcome(None, status="error", error=error)),
-                    dependencies,
+                    [],
                     self.use_classification(route),
+                    context=header.get("context") or {},
                 )
                 try:
                     await self._store_and_commit(proof)
@@ -1968,13 +2054,16 @@ class Construct:
         stream: UseStream | None = None,
     ) -> ClosedTask:
         """
-        Close ``R`` on the agent's result (§8.5 step 6), or with ``error`` when the
-        agent failed or never returned: no use is served afterward (a token issued for
-        ``R`` is invalid from now on); for an ATP agent, the agent's outcome is verified
-        (§8.2), the omission check runs (§9.5), and the challenge coin is drawn; ``R``
-        is committed after its uses with ``[A, U_last]``. For an agent with token
-        access there is no agent Task: ``R``'s dependencies are ``[U_last]`` and its
-        outcome records the agent's answer as received.
+        Close ``R`` on the agent's answer (§8.5 step 6), or with ``error`` when the
+        agent failed or never returned: no call is served afterward (a token issued for
+        ``R`` is invalid from now on); for an ATP agent, the answer is verified against
+        its commit, its context included (§8.2 step 4), the omission check runs
+        (§9.5), and the challenge coin is drawn; an answer whose commit cannot be read
+        within ``Settings.agent_commit_seconds`` is listed with Integrity
+        ``compromised`` and reported (§8.2). ``R``'s outcome records the answer as
+        received; ``R`` is committed after the Tasks of its calls, with dependencies
+        ``[R_prev?, A]``. For an agent with token access there is no agent Task: ``R``
+        lists ``[R_prev?, U_1, …]``, every Task recorded for its calls.
 
         ``stream`` holds the messages of an answer the agent streamed (§7.8), recorded
         in ``R``'s ``outcome.stream`` (after a restart, the stored ones); an ATP
@@ -2011,12 +2100,7 @@ class Construct:
         (so not committed): upload and commit it. ``None`` for any other Task.
         """
         record = self.task_record(task_id)
-        if (
-            self.archive is None
-            or record is None
-            or record["state"] != CLOSED
-            or record.get("session")
-        ):
+        if self.archive is None or record is None or record["state"] != CLOSED:
             return None
         if self.is_committed(task_id) or self._is_archived(task_id):
             return None
@@ -2036,6 +2120,9 @@ class Construct:
             OmissionReport(),
             False,
             not committed,
+            calls=[u["task_id"] for u in record.get("uses") or []],
+            response=(proof.outcome.get("result") or {}).get("response"),
+            continues=record.get("continues"),
         )
 
     async def _close_task(
@@ -2052,16 +2139,12 @@ class Construct:
         mismatch: str | None = None
 
         def change(record: dict[str, Any]) -> dict[str, Any]:
-            if record.get("session"):
-                raise ServeDeniedError(
-                    f"Task {task_id} is kept open across invocations: close it with "
-                    "Sessions.close"
-                )
             if record["state"] != OPEN:
                 raise ServeDeniedError(f"Task {task_id} is already closed")
             return {**record, "state": CLOSED, "closed_at": closed_at}
 
         _, record = self._update_task(task_id, change)
+        self.notify(task_id)
         if self.scheduler is not None:
             self.scheduler.cancel(f"deadline-{task_id}")
         agent = AgentTarget(**record["agent"])
@@ -2075,12 +2158,12 @@ class Construct:
                 error = {"code": "no_response_context", "message": "the agent named no Task"}
             else:
                 verified, message, agent_dependency = await self.client.verify_response_context(
-                    context
+                    context, caller_task_id=task_id, caller_system_uri=self.system_uri
                 )
                 meta = context["atp_metadata"]
                 if agent_dependency is None and isinstance(meta.get("responder_task_id"), str):
-                    # The commit cannot be read: read again for a bounded time (§8.5, "An
-                    # agent Task that is not committed"); A is declared either way (§8.4).
+                    # The commit cannot be read: read again for a bounded time (§8.2, "An
+                    # answer whose commit cannot be read").
                     logger.warning(f"Task {task_id}: agent outcome not checked yet: {message}")
                     agent_dependency = Dependency(
                         system_uri=meta.get("responder_system_uri"),
@@ -2095,6 +2178,12 @@ class Construct:
                         verified, message = verify_outcome(
                             context.get("outcome"), commit.proof_sketch
                         )
+                        if verified:
+                            verified, message = check_answer_context(
+                                commit.proof_sketch,
+                                caller_system_uri=self.system_uri,
+                                caller_task_id=task_id,
+                            )
                         _set_integrity(
                             agent_dependency,
                             IntegrityAssessment.VERIFIED
@@ -2103,7 +2192,7 @@ class Construct:
                         )
                     else:
                         # R records the answer as received (its outcome, below), lists
-                        # A with Integrity compromised, and reports it.
+                        # A with Integrity compromised, and reports it (§8.2).
                         uncommitted, verified = True, True
                         logger.warning(
                             f"Task {task_id}: the agent answered without committing "
@@ -2118,6 +2207,7 @@ class Construct:
                                 agent_dependency.task_id,
                                 task_id,
                                 ANSWERED_WITHOUT_COMMIT,
+                                evidence=context.get("outcome"),
                             )
                 if agent_dependency is not None and not same_principal(
                     did_from_system_uri(agent_dependency.system_uri or ""), agent.did
@@ -2146,27 +2236,57 @@ class Construct:
         if (
             agent_dependency is not None
             and agent.did is not None
+            and not uncommitted
             and self._rng.random() < self.settings.challenge_probability
         ):
             challenged = await self._challenge(agent.did, agent_dependency, task_id)
 
+        # Each Task is committed before any Task that lists it (§8.5): R waits, bounded,
+        # for the Tasks of its calls; a commit still held is retried until accepted, and
+        # R's own commit with it (the Exchange refuses a dependency on an uncommitted Task).
+        # A call whose stream outlived its lease (its process stopped) is committed as
+        # interrupted first, from what was stored.
+        open_streams = self.streams.open()
+        for use in record["uses"]:
+            use_id = use["task_id"]
+            if (
+                not self.is_committed(use_id)
+                and use_id in open_streams
+                and open_streams[use_id] <= self._clock()
+            ):
+                await self.recover_stream(use_id)
         await self._await_uses_committed(record["uses"])
         await self._end_local_servers(task_id)
-        dependencies = [agent_dependency] if agent_dependency is not None else []
-        if record["head"] is not None:
-            dependencies.append(Dependency(system_uri=self.system_uri, task_id=record["head"]))
+        dependencies: list[Dependency] = []
+        if record.get("continues"):
+            dependencies.append(Dependency(system_uri=self.system_uri, task_id=record["continues"]))
+        if agent_dependency is not None:
+            dependencies.append(agent_dependency)
+        if agent.token is not None:
+            # §8.5: R stands for an agent with token access and lists every Task
+            # recorded for its calls.
+            dependencies.extend(
+                Dependency(system_uri=self.system_uri, task_id=u["task_id"])
+                for u in record["uses"]
+            )
         if error is None:
             outcome = build_outcome(response)
         else:
             outcome = build_outcome(response, status="error", error=error)
         if stream is not None:
             outcome = stream.outcome(outcome)
-        proof = self._build(task_id, record["invocation"], outcome, dependencies)
+        classification = (
+            Capability.model_validate(record["classification"])
+            if record.get("classification")
+            else None
+        )
+        proof = self._build(task_id, record["invocation"], outcome, dependencies, classification)
         try:
             committed = await self._store_and_commit(proof)
         finally:
             if task_id in self.streams.open():
                 self._finish_stream(task_id)
+        self.notify(task_id)
         return ClosedTask(
             task_id,
             agent_dependency.task_id if agent_dependency is not None else None,
@@ -2178,6 +2298,10 @@ class Construct:
             stream.meta() if stream is not None else None,
             mismatch,
             uncommitted,
+            calls=[u["task_id"] for u in record["uses"]],
+            response=response,
+            continues=record.get("continues"),
+            integrity=_integrity_of(agent_dependency),
         )
 
     async def read_agent_commit(self, system_uri: str, task_id: str, *, until: float) -> Any:
@@ -2254,13 +2378,18 @@ class Construct:
         name: str | None = None,
     ) -> OmissionReport:
         """
-        The omission check (§9.5): for each caller Task named by a use of ``R``, once
-        its Proof Sketch is committed, check that its public dependencies list every
-        use it caused. A caller Task with no commit by the end of the caller's
-        registered retention window (``proof_ttl_seconds`` after the use) counts as
-        omitting it. A missing listing is reported as Integrity ``compromised``
-        through the Assessment API. Caller Tasks not yet committed are checked again
-        by the scheduler, at doubling intervals up to that end.
+        The omission check (§9.5), which a Construct runs for every call it serves under
+        a UCAN delegation: for each caller Task a call within ``R`` names (the
+        ``invoked_by`` of the Task recorded for the call), once it is committed, check
+        that its dependencies list every Task recorded for the calls it made. A caller
+        Task with no commit by the end of the caller's registered retention window
+        (``proof_ttl_seconds`` after the call) counts as omitting them. A missing
+        listing is a finding backed by the signed request: it is reported as Integrity
+        ``compromised`` through the Assessment API, by the Task recorded for the call,
+        with ``evidence_hash`` the hash of that Task's Proof, which records the signed
+        request (§5.1). Calls made with a token name no caller Task and are not
+        checked (``R`` lists them itself). Caller Tasks not yet committed are checked
+        again by the scheduler, at doubling intervals up to that end.
 
         Callers registered at another Exchange cannot be checked: this Construct holds
         no credential for that Exchange and reads only its own (spec v0.3 §16), so the check is not
@@ -2310,8 +2439,8 @@ class Construct:
             report.checked.append(caller_task_id)
             if missing:
                 report.omitted[caller_task_id] = missing
-                logger.warning(f"Task {caller_task_id} of {iss} omits uses {missing} (§9.5)")
-                await self._report_omission(iss, caller_task_id, task_id)
+                logger.warning(f"Task {caller_task_id} of {iss} omits {missing} (§9.5)")
+                await self._report_omission(iss, caller_task_id, missing[0])
         if next_check is not None and self.scheduler is not None:
             name = name or f"omission-{task_id}"
             self.scheduler.schedule(
@@ -2327,16 +2456,39 @@ class Construct:
             )
         return report
 
-    async def _report_omission(self, iss: str, caller_task_id: str, task_id: str) -> None:
-        await self.report_compromised(iss, caller_task_id, task_id)
+    async def _report_omission(self, iss: str, caller_task_id: str, call_task_id: str) -> None:
+        """
+        A finding of §9.5, by the Task recorded for the call, with its Proof (which
+        holds the signed request) as evidence. Without that Proof there is no
+        evidence, and no finding is filed.
+        """
+        evidence = await self.proofs.get_record(call_task_id)
+        if evidence is None:
+            logger.warning(
+                f"Omission by {caller_task_id}: the Proof of {call_task_id} is not stored; "
+                "without the signed request as evidence, no finding is filed (§9.5)"
+            )
+            return
+        await self.report_compromised(
+            iss, caller_task_id, call_task_id, "an omission", evidence=evidence
+        )
 
     async def report_compromised(
-        self, iss: str, assessed_task_id: str, task_id: str, what: str = "an omission"
+        self,
+        iss: str,
+        assessed_task_id: str,
+        task_id: str,
+        what: str = "an omission",
+        *,
+        evidence: Any = None,
     ) -> None:
         """
         Submit a signed assessment, Integrity ``compromised``, of the Task
         ``assessed_task_id`` of ``iss`` (§9.3), by the Construct's Task ``task_id``:
-        for an omission (§9.5) or a stream that does not match its record (§7.8).
+        for an omission (§9.5, by the Task recorded for the call, ``evidence`` its
+        Proof), an answer without a commit (§8.2, ``evidence`` the answer as received),
+        or a stream that does not match its record (§7.8). ``evidence``, when given, is
+        sent as ``evidence_hash``.
         """
         caller_task_id = assessed_task_id
         try:
@@ -2357,6 +2509,7 @@ class Construct:
                 assessment=IntegrityAssessment.COMPROMISED,
                 assessed_at=self._now(),
                 assessor_task_id=task_id,
+                evidence=evidence,
             )
         except ATPError as e:
             logger.error(f"Reporting {what} by {caller_task_id} failed: {e}")
@@ -2394,7 +2547,7 @@ class Construct:
         return True
 
     async def _await_uses_committed(self, uses: list[dict[str, Any]]) -> None:
-        """Wait, bounded, until every use of ``R`` is committed, so ``R`` commits last."""
+        """Wait, bounded, until every Task recorded for a call within ``R`` is committed."""
         until = self._clock() + self.settings.hold_seconds
         while True:
             waiting = [u["task_id"] for u in uses if not self.is_committed(u["task_id"])]
@@ -2414,13 +2567,17 @@ class Construct:
         outcome: dict[str, Any],
         dependencies: list[Dependency],
         classification: Capability | None = None,
+        *,
+        context: dict[str, Any] | None = None,
     ) -> Proof:
         """
-        A Proof of the Construct: of a use with ``classification`` (``use_classification``),
-        of its own Task ``R`` with ``None`` (``Settings.classification``, else
-        ``unclassified``).
+        A Proof of the Construct: of a call's Task with ``classification``
+        (``use_classification``) and ``context`` naming its caller's Task, of its own
+        Task ``R`` with ``None`` (``Settings.classification``, else ``unclassified``)
+        and the empty context: nothing ATP can name invoked it (§5.1).
         """
         return build_proof(
+            context=context or {},
             system_uri=self.system_uri,
             task_id=task_id,
             invocation=invocation,
@@ -2614,72 +2771,27 @@ class Construct:
             self._schedule_commit(task_id, delay)
             return False
 
-    # -- sessions (a Task kept open across invocations, atp.construct.sessions) --
+    # -- stop ---------------------------------------------------------------
 
-    async def open_session(
-        self,
-        agent: AgentTarget,
-        grants: Iterable[Grant],
-        *,
-        continues: str | None = None,
-        principal: str | None = None,
-        idle_seconds: float | None = None,
-        classification: Capability | None = None,
-    ) -> Any:
-        """``Sessions.open``: open a Task kept open across invocations (§8.5)."""
-        return await self.sessions.open(
-            agent,
-            grants,
-            continues=continues,
-            principal=principal,
-            idle_seconds=idle_seconds,
-            classification=classification,
-        )
+    def stop_task(self, task_id: str) -> bool:
+        """
+        Ask the request under way in ``R`` to stop (from any request or instance): the
+        flag is set in ``R``'s record, which ``run_task_stream`` reads every
+        ``Settings.poll_seconds``; the answer is then ended and ``R`` committed with
+        the error code ``stopped``. ``False`` when ``R`` is not open.
+        """
 
-    async def begin_turn(
-        self,
-        session_id: str,
-        request: Any,
-        *,
-        grants: Iterable[Grant] | None = None,
-        deadline_seconds: float | None = None,
-    ) -> Any:
-        """``Sessions.begin_turn``: begin one invocation of the agent (run its
-        ``events()``)."""
-        return await self.sessions.begin_turn(
-            session_id, request, grants=grants, deadline_seconds=deadline_seconds
-        )
+        def change(record: dict[str, Any]) -> dict[str, Any]:
+            if record["state"] != OPEN:
+                raise ServeDeniedError(f"Task {task_id} is committed")
+            return {**record, "stop": True}
 
-    def session_turn(
-        self,
-        session_id: str,
-        request: Any,
-        *,
-        grants: Iterable[Grant] | None = None,
-        deadline_seconds: float | None = None,
-    ) -> AsyncIterator[dict[str, Any]]:
-        """``Sessions.turn``: one invocation of the agent, as events."""
-        return self.sessions.turn(
-            session_id, request, grants=grants, deadline_seconds=deadline_seconds
-        )
-
-    async def stop_turn(self, session_id: str, seq: int | None = None) -> bool:
-        """``Sessions.stop``: stop the invocation under way."""
-        return await self.sessions.stop(session_id, seq)
-
-    async def close_session(self, session_id: str, *, reason: str = "closed") -> Any:
-        """``Sessions.close``: close the session and commit its Task."""
-        return await self.sessions.close(session_id, reason=reason)
-
-    def session_info(self, session_id: str) -> Any:
-        """``Sessions.info``: the state of a session."""
-        return self.sessions.info(session_id)
-
-    async def session_history(
-        self, session_id: str, *, proofs: bool = True, verify: bool = True
-    ) -> dict[str, Any]:
-        """``Sessions.history``: a session read back, with its Proofs."""
-        return await self.sessions.history(session_id, proofs=proofs, verify=verify)
+        try:
+            self._update_task(task_id, change)
+        except ServeError:
+            return False
+        self.notify(task_id)
+        return True
 
     # -- scheduled events -------------------------------------------------
 
@@ -2694,14 +2806,11 @@ class Construct:
         ``close_task`` (close ``R`` with the agent's ``response``, or an ``error``).
         ``agent`` is ``{"did", "url", "transport"}`` or ``{"token": {"label",
         "lenient"}, "url", "transport"}``; ``grants`` is a list of ``{"cmd", "pol",
-        "max_depth", "exp"}``; ``deadline_seconds`` defaults to 300. The events of
-        sessions (``session_idle``, ``session_turn``, ``session_commit``,
-        ``session_recover``, ``session_close``) go to ``Sessions.handle_event``.
+        "max_depth", "exp"}``; ``deadline_seconds`` defaults to 300; ``continues``
+        names the earlier Task the request continues (``run_task``, ``open_task``).
         """
         kind = event.get(EVENT)
         task_id = str(event.get("task_id", ""))
-        if isinstance(kind, str) and kind.startswith("session"):
-            return await self.sessions.handle_event(event)
         if kind == "deadline":
             record = self.task_record(task_id)
             if record is None or record["state"] != OPEN:
@@ -2740,9 +2849,11 @@ class Construct:
             return {"omitted": report.omitted, "pending": report.pending}
         if kind in ("run_task", "open_task"):
             agent, grants, deadline = self._invocation(event)
+            continues = event.get("continues")
+            continues = continues if isinstance(continues, str) else None
             if kind == "open_task":
                 opened = await self.open_task(
-                    agent, event.get("request"), grants, deadline=deadline
+                    agent, event.get("request"), grants, deadline=deadline, continues=continues
                 )
                 return {
                     "task_id": opened.task_id,
@@ -2750,7 +2861,9 @@ class Construct:
                     "delegations": [d.to_base64url() for d in opened.delegations],
                     "access": opened.access.to_json() if opened.access is not None else None,
                 }
-            closed = await self.run_task(agent, event.get("request"), grants, deadline=deadline)
+            closed = await self.run_task(
+                agent, event.get("request"), grants, deadline=deadline, continues=continues
+            )
             return _closed_summary(closed)
         if kind == "close_task":
             error = event.get("error")
@@ -2779,7 +2892,14 @@ class Construct:
         if event.get(EVENT) != "run_task" or event.get("stream") is not True:
             return None
         agent, grants, deadline = self._invocation(event)
-        return self.run_task_stream(agent, event.get("request"), grants, deadline=deadline)
+        continues = event.get("continues")
+        return self.run_task_stream(
+            agent,
+            event.get("request"),
+            grants,
+            deadline=deadline,
+            continues=continues if isinstance(continues, str) else None,
+        )
 
 
 def _closed_summary(closed: ClosedTask) -> dict[str, Any]:
@@ -2791,6 +2911,9 @@ def _closed_summary(closed: ClosedTask) -> dict[str, Any]:
         "commit_pending": closed.commit_pending,
         "stream_mismatch": closed.stream_mismatch,
         "agent_uncommitted": closed.agent_uncommitted,
+        "calls": list(closed.calls),
+        "continues": closed.continues,
+        "dependencies": [d.to_proof_entry() for d in closed.dependencies],
     }
 
 

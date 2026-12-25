@@ -32,10 +32,9 @@ from atp.construct.local import FileObjectStore, LocalScheduler, SQLiteKeyValueS
 from atp.construct.runtime import Construct, Settings
 from atp.core.client import ATPClient
 from atp.core.config import ATPConfig
-from atp.core.hashing import canonical_json, compute_proof_hash
+from atp.core.hashing import canonical_json
 from atp.core.identity import parse_key_list
 from atp.core.keys import SigningKey, b64url_encode
-from atp.core.models import ProofSketch
 
 from ._world import EXCHANGE, MemoryStore
 from .conftest import CONSTRUCT_HOST, StaticSecrets, make_routes
@@ -153,7 +152,9 @@ async def build(
         secrets=StaticSecrets({}),
         scheduler=scheduler,
         routes=agents.routes,
-        settings=Settings(hold_seconds=0.3, retry_initial=0.02, session_poll_seconds=0.05),
+        settings=Settings(
+            hold_seconds=0.3, retry_initial=0.02, poll_seconds=0.05, agent_commit_seconds=0.3
+        ),
         clock=clock,
         proof_prefix=f"proofs/{CID}/",
     )
@@ -592,19 +593,23 @@ async def test_a_conversation_of_several_turns_with_a_tool(world, clock, platfor
     # Only the tool's arguments: never the request context the use records (ids).
     assert "requester_system_uri" not in tool["request"] and "caller_task_id" not in tool["request"]
     assert "_meta" not in tool["request"]
-    # Nothing of the protocol on the page: no hash, no Task id.
-    session = world.construct.sessions.registry()["open"]
-    text = json.dumps(view)
-    assert not any(s in text for s in session) or done["record_url"]
+    # Nothing of the protocol on the page: no hash, no Task id (but in the record link).
+    record = world.kv.get(conv.CONVERSATION_KEY + conversation_id).value
+    r1 = record["requests"][0]["task_id"]
+    text = json.dumps({k: v for k, v in view.items() if k != "record_url"})
+    assert r1 not in text.replace(done["record_url"], "")
     assert "sha256:" not in text
-    # A second turn in the same conversation, the same session.
+    # A second request in the same conversation: a Task of its own, continuing the first.
     _, events = await page.turn("and again", conversation_id)
     view = last_view(events)
     assert [t["answer"] for t in turns_of(view)] == ["Echo: hello there", "Echo: and again"]
+    assert [i["kind"] for i in view["items"]] == ["turn", "turn"]  # no divider
     record = world.kv.get(conv.CONVERSATION_KEY + conversation_id).value
-    assert len(record["sessions"]) == 1 and len(record["turns"]) == 2
-    # The request is not kept in the conversation's record once the turn is recorded.
-    assert all("request" not in t for t in record["turns"])
+    assert len(record["requests"]) == 2 and "sessions" not in record
+    r2 = record["requests"][1]["task_id"]
+    assert r2 != r1 and world.construct.is_committed(r1) and world.construct.is_committed(r2)
+    # The request is not kept in the conversation's record once it is recorded.
+    assert all("request" not in t for t in record["requests"])
     status, state = await page.json("GET", "state")
     assert [(c["id"], c["title"], c["working"]) for c in state["conversations"]] == [
         (conversation_id, "hello there", False)
@@ -716,54 +721,82 @@ async def test_leaving_the_stream_does_not_stop_the_turn(world, clock, standin):
     assert turn["integrity"] == "green"
 
 
-async def test_close_commits_the_session_and_numbers_its_turns(world, clock, platform, standin):
+async def test_one_task_per_request_committed_when_the_answer_is_verified(
+    world, clock, platform, standin
+):
+    """§8.5: each request of the principal is one Task R, opened on the request and
+    committed when the agent's answer is verified; nothing stays open between requests,
+    close has nothing to do, and the next R lists the one before as a dependency."""
     page = await opened(world, clock)
     _, events = await page.turn("note this")
     conversation_id = last_view(events)["id"]
     record = world.kv.get(conv.CONVERSATION_KEY + conversation_id).value
-    session_id = record["sessions"][0]
+    r1 = record["requests"][0]["task_id"]
+    # Committed already: no close, no idle period.
+    assert world.construct.task_record(r1)["state"] == "closed"
+    assert world.construct.is_committed(r1)
     # No records are served to the page: the Construct verifies them.
     response = await page.call("GET", f"conversations/{conversation_id}/turns/1/records")
     assert response.status == 404
-    assert await page.json("POST", f"conversations/{conversation_id}/close", {}) == (202, {})
-    assert world.construct.is_committed(session_id)
     status, view = await page.json("GET", f"conversations/{conversation_id}", query="known=-1")
     (turn,) = turns_of(view)
     assert view["status"] == "idle" and turn["integrity"] == "green" and turn["turn"] == 1
-    assert not turn["uncommitted"]
-    proof = await world.construct.proofs.get_record(session_id)
-    (entry,) = proof["outcome"]["result"]["response"]["tasks"]
-    agent_sketch = platform.sketch(standin.client.system_id, entry["task_id"])
-    assert entry["proof_hash"] == compute_proof_hash(ProofSketch.model_validate(agent_sketch))
-    # The next turn opens a session continuing the one closed: a divider between.
-    _, events = await page.turn("after the close", conversation_id)
+    assert turn["commit"] == "green" and not turn["uncommitted"]
+    # R records the agent's answer as received and lists the agent's Task (§8.5).
+    proof = await world.construct.proofs.get_record(r1)
+    r1_sketch = platform.sketch(world.construct.system_id, r1)
+    [agent_dep] = r1_sketch["dependencies"]
+    assert agent_dep["system_uri"] == standin.system_uri
+    assert agent_dep["evaluations"][0]["evaluation_result"] == "verified"
+    assert r1_sketch["atp_metadata"]["context"] == {}
+    response_received = proof["outcome"]["result"]["response"]
+    assert response_received["atp_metadata"]["responder_task_id"] == agent_dep["task_id"]
+    # The agent's Task names R, lists the Task recorded for its call, and no earlier Task.
+    agent_sketch = platform.sketch(standin.client.system_id, agent_dep["task_id"])
+    assert agent_sketch["atp_metadata"]["context"] == {
+        "invoked_by": {"system_uri": world.construct.system_uri, "task_id": r1}
+    }
+    [call_task] = [u["task_id"] for u in world.construct.task_record(r1)["uses"]]
+    assert [d["task_id"] for d in agent_sketch["dependencies"]] == [call_task]
+    # Close: nothing to close (kept for the page).
+    assert await page.json("POST", f"conversations/{conversation_id}/close", {}) == (202, {})
+    # The next request: a new R continuing r1, which it lists first (§8.5).
+    _, events = await page.turn("after that", conversation_id)
     view = last_view(events)
-    assert [i["kind"] for i in view["items"]] == ["turn", "divider", "turn"]
+    assert [i["kind"] for i in view["items"]] == ["turn", "turn"]
+    assert [t["turn"] for t in turns_of(view)] == [1, 2]
     record = world.kv.get(conv.CONVERSATION_KEY + conversation_id).value
-    assert record["sessions"][0] == session_id and len(record["sessions"]) == 2
-    assert world.construct.task_record(record["sessions"][1])["continues"] == session_id
+    r2 = record["requests"][1]["task_id"]
+    assert world.construct.task_record(r2)["continues"] == r1
+    r2_sketch = platform.sketch(world.construct.system_id, r2)
+    assert [d["task_id"] for d in r2_sketch["dependencies"]][0] == r1
+    assert len(r2_sketch["dependencies"]) == 2  # [R_1, A_2]
+    # The second agent Task does not list the first (§8.5).
+    second_agent = r2_sketch["dependencies"][1]["task_id"]
+    assert agent_dep["task_id"] not in [
+        d["task_id"]
+        for d in platform.sketch(standin.client.system_id, second_agent)["dependencies"]
+    ]
 
 
-async def test_an_idle_session_closes_and_the_next_turn_continues_it(world, clock, platform):
+async def test_no_idle_close_and_no_scheduled_event_between_requests(world, clock, platform):
     page = await opened(world, clock)
     _, events = await page.turn("before the pause")
     conversation_id = last_view(events)["id"]
-    first = world.kv.get(conv.CONVERSATION_KEY + conversation_id).value["sessions"][0]
+    first = world.kv.get(conv.CONVERSATION_KEY + conversation_id).value["requests"][0]["task_id"]
+    # Nothing is scheduled for a request once its Task is committed.
+    assert not [name for name in world.scheduler.pending if first in name]
+    assert not [n for n in world.scheduler.pending if n.startswith("session")]
     clock.advance(301)
-    await world.scheduler.run_due()
-    assert world.construct.session_info(first).state == "closed"
-    assert world.construct.is_committed(first)
+    assert await world.scheduler.run_due() == 0
     _, events = await page.turn("after the pause", conversation_id)
     view = last_view(events)
-    assert [i["kind"] for i in view["items"]] == ["turn", "divider", "turn"]
     assert [t["answer"] for t in turns_of(view)] == [
         "Echo: before the pause",
         "Echo: after the pause",
     ]
-    second = world.kv.get(conv.CONVERSATION_KEY + conversation_id).value["sessions"][1]
-    assert await page.json("POST", f"conversations/{conversation_id}/close", {}) == (202, {})
+    second = world.kv.get(conv.CONVERSATION_KEY + conversation_id).value["requests"][1]["task_id"]
     sketch = platform.sketch(world.construct.system_id, second)
-    # The new R lists the earlier one first (spec §8.5, "Continuing an earlier Task").
     assert sketch["dependencies"][0]["task_id"] == first
 
 
@@ -793,8 +826,8 @@ async def test_a_restart_mid_turn_and_the_conversation_continues(
         tmp_path, clock, agents, kv=old.kv, objects=old.objects, key=old.construct.signer
     )
     router.mount_asgi(CONSTRUCT_HOST, asgi(new.app))
-    done = await new.construct.sessions.recover(orphaned=True)
-    assert len(done["interrupted"]) == 1
+    done = await new.construct.recover_streams(orphaned=True)
+    assert len(done) == 1  # the request's R, committed as interrupted
     page.world = new
     status, state = await page.json("GET", "state")  # the page session survives the restart
     assert status == 200
@@ -803,20 +836,26 @@ async def test_a_restart_mid_turn_and_the_conversation_continues(
     (turn,) = turns_of(view)
     assert view["status"] == "idle" and not turn["working"]
     assert turn["error"] == "The turn was interrupted before the agent answered."
-    # Nothing to commit: a final state, and no number in the session's record.
+    # Nothing of the agent's to commit: a final state, and no number.
     assert turn["commit"] == turn["integrity"] == "none" and turn["turn"] is None
+    record = new.kv.get(conv.CONVERSATION_KEY + conversation_id).value
+    r1 = record["requests"][0]["task_id"]
+    assert new.construct.is_committed(r1)  # every R is committed
+    proof = await new.construct.proofs.get_record(r1)
+    assert proof["outcome"]["error"]["code"] == "stream_interrupted"
     standin.gate = None
     _, events = await page.turn("after the restart", conversation_id)
     view = last_view(events)
     assert turns_of(view)[1]["answer"] == "Echo: after the restart"
     record = new.kv.get(conv.CONVERSATION_KEY + conversation_id).value
-    assert len(record["sessions"]) == 1  # the same session: a restart closes nothing
-    # The old instance's turn, released, finds its turn already ended.
+    assert len(record["requests"]) == 2
+    assert new.construct.task_record(record["requests"][1]["task_id"])["continues"] == r1
+    # The old instance's request, released, finds its R already committed.
     gate.set()
     await asyncio.wait_for(old.app.settle(), 10)
     streaming.cancel()
     await asyncio.gather(streaming, return_exceptions=True)
-    assert new.construct.sessions.turn_record(record["sessions"][0], 1)["state"] == "interrupted"
+    assert new.construct.task_record(r1)["state"] == "closed"
 
 
 async def test_history_is_verified_each_time_it_is_read(world, clock, tmp_path):
@@ -850,7 +889,7 @@ async def test_history_is_verified_each_time_it_is_read(world, clock, tmp_path):
     status, view = await page.json("GET", f"conversations/{conversation_id}", query="known=-1")
     (turn,) = turns_of(view)
     assert view["flagged"] and turn["integrity"] == "red"
-    assert turn["answer"] == "Echo: forget this!!"  # shown, and flagged
+    assert turn["answer"] == "Echo: remember this"  # R's record is shown, and flagged
     # Put back: verified again.
     world.kv.put(
         f"{conv.TRANSCRIPT_KEY}{conversation_id}:1",
@@ -860,9 +899,24 @@ async def test_history_is_verified_each_time_it_is_read(world, clock, tmp_path):
     rewrite(original)
     status, view = await page.json("GET", f"conversations/{conversation_id}", query="known=-1")
     assert not view["flagged"] and turns_of(view)[0]["integrity"] == "green"
+    # R's own Proof changed in the Construct's store: it no longer matches its commit.
+    task_id = world.kv.get(conv.CONVERSATION_KEY + conversation_id).value["requests"][0]["task_id"]
+    stored = await world.construct.proofs.get_record(task_id)
+    forged_proof = json.loads(json.dumps(stored))
+    forged_proof["outcome"]["result"]["response"]["text"] = "Echo: forget this!!"
+    original_get = world.construct.proofs.get_record
+
+    async def forged_get(tid):
+        return forged_proof if tid == task_id else await original_get(tid)
+
+    world.construct.proofs.get_record = forged_get  # type: ignore[method-assign]
+    world.conversations._commits.clear()
+    status, view = await page.json("GET", f"conversations/{conversation_id}", query="known=-1")
+    assert view["flagged"] and turns_of(view)[0]["integrity"] == "red"
+    world.construct.proofs.get_record = original_get  # type: ignore[method-assign]
 
 
-async def test_a_transcript_gone_is_read_from_the_agent_by_a_challenge(world, clock):
+async def test_a_transcript_gone_the_answer_is_read_from_rs_record(world, clock):
     page = await opened(world, clock)
     _, events = await page.turn("from the agent")
     conversation_id = last_view(events)["id"]
@@ -877,20 +931,16 @@ async def test_a_transcript_gone_is_read_from_the_agent_by_a_challenge(world, cl
 async def test_a_turn_the_agent_did_not_commit_shows_the_answer_r_records(
     world, clock, platform, standin
 ):
-    """§8.5: the agent answers without committing; after the bound the turn shows the
-    answer R records, red (the agent broke the rule), not flagged, numbered as R lists
-    it; R is committed."""
+    """§8.2: the agent answers without committing; after the bound (0.3 s here) R records
+    the answer as received, lists the agent's Task with Integrity compromised, reports
+    it, and is committed: the request shows the answer, red, not flagged."""
     page = await opened(world, clock)
     _, events = await page.turn("one")
     conversation_id = last_view(events)["id"]
     _, events = await page.turn("two [nocommit]", conversation_id)
-    (first, second) = turns_of(last_view(events))
-    assert second["integrity"] == "amber" and not second["uncommitted"]
-    assert await page.json("POST", f"conversations/{conversation_id}/close", {}) == (202, {})
-    clock.advance(world.construct.settings.agent_commit_seconds + 1)
-    await world.scheduler.run_due()
-    session_id = world.kv.get(conv.CONVERSATION_KEY + conversation_id).value["sessions"][0]
-    assert world.construct.is_committed(session_id)
+    record = world.kv.get(conv.CONVERSATION_KEY + conversation_id).value
+    r2 = record["requests"][1]["task_id"]
+    assert world.construct.is_committed(r2)  # every R is committed, without a close
     status, view = await page.json("GET", f"conversations/{conversation_id}", query="known=-1")
     (first, second) = turns_of(view)
     assert first["integrity"] == "green" and first["turn"] == 1
@@ -898,6 +948,14 @@ async def test_a_turn_the_agent_did_not_commit_shows_the_answer_r_records(
     assert second["commit"] == "green" and second["turn"] == 2
     assert second["answer"] == "Echo: two [nocommit]"
     assert not view["flagged"]
+    [uncommitted] = standin.uncommitted
+    r2_sketch = platform.sketch(world.construct.system_id, r2)
+    entry = next(d for d in r2_sketch["dependencies"] if d["task_id"] == uncommitted)
+    assert entry["evaluations"][0]["evaluation_result"] == "compromised"
+    assert any(
+        a["assessed_task_id"] == uncommitted and a["assessment"] == "compromised"
+        for a in platform.assessments
+    )
 
 
 async def test_a_conversation_with_an_agent_with_token_access(
@@ -916,12 +974,16 @@ async def test_a_conversation_with_an_agent_with_token_access(
     view = last_view(events)
     (turn,) = turns_of(view)
     assert turn["answer"] == "Echo: hello bot" and turn["tools"][0]["state"] == "committed"
-    assert turn["commit"] == "amber"  # R records the answer: committed at close
-    token = bot.requests[-1].metadata["mcp_servers"][0]["authorization_token"]
-    assert await page.json("POST", f"conversations/{view['id']}/close", {}) == (202, {})
-    status, view = await page.json("GET", f"conversations/{view['id']}", query="known=-1")
-    (turn,) = turns_of(view)
+    # R records the answer and is committed when the request ends (no close).
     assert turn["commit"] == "green" and turn["integrity"] == "green"
+    token = bot.requests[-1].metadata["mcp_servers"][0]["authorization_token"]
+    # The token-access shape (§8.5): the call's Task names R; R lists it.
+    task_id = world.kv.get(conv.CONVERSATION_KEY + view["id"]).value["requests"][0]["task_id"]
+    [call_task] = [u["task_id"] for u in world.construct.task_record(task_id)["uses"]]
+    r_sketch = platform.sketch(world.construct.system_id, task_id)
+    assert [d["task_id"] for d in r_sketch["dependencies"]] == [call_task]
+    call_sketch = platform.sketch(world.construct.system_id, call_task)
+    assert call_sketch["atp_metadata"]["context"]["invoked_by"]["task_id"] == task_id
     # The token is in no transcript, no record, no view.
     index = world.kv.get(f"{conv.TRANSCRIPT_KEY}{view['id']}:1").value
     stored = (Path(world.objects.root) / index["key"]).read_text()

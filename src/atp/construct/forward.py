@@ -664,9 +664,29 @@ class Link:
         received, context, error = self._received(body)
         if error is not None:
             return Forwarded(received, "error", error)
-        verified, message, dependency = await construct.client.verify_response_context(
-            context or {}
+        # §8.2: the Construct, as the caller within the Task for this call, reads the
+        # commit of the Task the answer names (again, for at most
+        # Settings.agent_commit_seconds, while it cannot be read) and checks the outcome
+        # and that the commitment's context names this call's Task.
+        check = await construct.client.receive_answer(
+            context or {},
+            caller_task_id=ctx.use_task_id,
+            caller_system_uri=construct.system_uri,
+            wait_seconds=construct.settings.agent_commit_seconds,
+            retry_initial=construct.settings.retry_initial,
         )
+        verified, message, dependency = check.verified, check.message, check.dependency
+        if not check.names_task:
+            dependency = None
+        if check.uncommitted:
+            # Recorded as received, its Task listed with Integrity compromised and
+            # reported; the answer is not returned as verified.
+            return Forwarded(
+                received,
+                "error",
+                {"code": "dependency_uncommitted", "message": message},
+                [dependency] if dependency is not None else [],
+            )
         if dependency is not None and not same_principal(
             did_from_system_uri(dependency.system_uri or ""), self.did
         ):

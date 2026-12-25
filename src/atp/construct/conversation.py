@@ -21,11 +21,12 @@ grant, below) and holds the commits.
                                             the console's addresses
 ``GET …/api/conversations/{id}?known=v``    the view; a long poll (20 s) while its
                                             ``version`` is ``v``
-``POST …/api/turns``                        ``{"conversation_id", "text"}``: one turn,
-                                            streamed as ``text/event-stream`` views and
-                                            ``end``
-``POST …/api/conversations/{id}/stop``      stops the turn under way (202)
-``POST …/api/conversations/{id}/close``     closes and commits the session (202)
+``POST …/api/turns``                        ``{"conversation_id", "text"}``: one request
+                                            (one Task ``R``), streamed as
+                                            ``text/event-stream`` views and ``end``
+``POST …/api/conversations/{id}/stop``      stops the request under way (202)
+``POST …/api/conversations/{id}/close``     202, nothing to do: no Task stays open
+                                            between requests (kept for the page)
 ==========================================  ==============================================
 
 The page connects to nothing but the Construct's own address: the Construct verifies
@@ -45,35 +46,34 @@ for at most 8 hours and 1 hour idle. Every API call needs that cookie and the he
 without a page session every call answers 401 (fail closed). Neither the grant nor the
 cookie is ever logged.
 
-**A conversation** is a chain of sessions (``atp.construct.sessions``, spec §8.5) of one
-principal with the Construct's agent: ``R_1``, then, once ``R_1`` is closed (idle, full,
-or by the principal), ``R_2`` continuing it (``R_1`` first among its dependencies). Its
-record (``conversation:<id>``), the principal's list (``conversations-of:<sub>``), and
-the view's version live in the key-value store; a turn runs inside the ``POST turns``
+**A conversation** is a sequence of requests of one principal to the Construct's agent:
+each request is one Task ``R`` of the Construct (spec v0.3 §8.5), opened on the request
+and committed once the agent's answer is verified; nothing stays open between requests.
+The Task of each request after the first relies on the one before it and lists it first
+among its dependencies (``continues``). The conversation's record
+(``conversation:<id>``), the principal's list (``conversations-of:<sub>``), and the
+view's version live in the key-value store; a request runs inside the ``POST turns``
 request that streams it, and nothing is kept in memory between requests: any request
-rebuilds the view from storage.
+rebuilds the view from storage. A stop asked from another request (or instance) is
+noted in ``R``'s record, which the running request reads (``Construct.stop_task``).
 
-**The transcript.** ``R`` records no conversation content for an ATP agent. So that the
-page can show what was said, the Construct stores, per turn, what it sent and received
-— the request as sent, the agent's answer with its response context and outcome as
-received, and the uses of the turn — as an object in the organization's own object
-store beside its Proofs (``<proof prefix>conversations/<id>/<n>.json``, retained as long
-as a Proof), with its SHA-256 in the key-value store. Each time it reads a turn back,
-it verifies it: the object's hash, the agent Task's ``outcome_hash`` and ``proof_hash``
-at the Exchange, each use's Proof against its commit, and ``R``'s index once committed;
-a turn whose object is gone is read from the agent by a Challenge (§12.2) and verified
-the same way. A record that does not match turns the turn's integrity red and flags the
-conversation.
+**What the page shows.** ``R`` records the agent's answer as received (its outcome);
+the Construct also stores, per request, the text the principal sent and ``R``'s outcome
+as an object in the organization's own object store beside its Proofs (``<proof
+prefix>conversations/<id>/<n>.json``, retained as long as a Proof), with its SHA-256 in
+the key-value store, since a request sent over HTTP is recorded only by its digest. Each
+time it reads a request back, it verifies it: ``R``'s Proof against its commit, the
+answer against the agent Task's ``outcome_hash`` (an ATP agent), the Integrity ``R``
+records for the agent's Task, and each call's Proof against its commit. A record that
+does not match turns the request's integrity red and flags the conversation.
 
-**A turn's icons and number.** A turn in which the agent answered without committing its
-Task (§8.5, "An agent Task that is not committed": ``R`` records its answer) has
-``uncommitted: true`` and a red integrity icon (the agent broke the rule of §8.1; ``R``'s
-record of the answer is checked as any record, and the conversation is flagged only if a
-record does not match). A turn that ended before the agent answered, with no agent Task
-and nothing recorded, has nothing to commit: both icons ``none``, final. ``turn`` is the
-turn's number in its session's record (the position of its agent Task among those ``R``
-lists, as the console's Task tree numbers them; for an agent with token access, of its
-answer among those ``R`` records), or ``null`` for a turn that has none.
+**A request's icons and number.** A request in which the agent answered without
+committing its Task (§8.2: ``R`` records the answer and lists the Task with Integrity
+``compromised``) has ``uncommitted: true`` and a red integrity icon (the conversation is
+not flagged for it). A request that ended before the agent answered has nothing of the
+agent's to commit: both icons ``none``, final. ``turn`` is the request's number in the
+conversation when the agent answered, else ``null``. The view's ``status`` is ``idle`` or
+``working``; there are no dividers (no Task spans requests).
 """
 
 import asyncio
@@ -93,24 +93,24 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlsplit
 
 from atp.construct.ports import ConditionFailedError, HttpRequest, HttpResponse
-from atp.construct.runtime import COMMITTED, PENDING, AgentTarget, Grant, TokenAccess
-from atp.construct.sessions import (
-    ANSWERED,
-    INTERRUPTED,
-    RUNNING,
-    SESSION_CLASSIFICATION,
+from atp.construct.runtime import (
+    CLOSED,
+    COMMITTED,
+    OPEN,
+    PENDING,
     STOPPED,
-    SessionBusyError,
-    SessionClosedError,
-    SessionError,
-    SessionFullError,
-    SessionNotFoundError,
-    check_session_index,
+    AgentTarget,
+    Grant,
+    ServeBusyError,
+    ServeError,
+    TokenAccess,
+    response_context,
 )
 from atp.core.exceptions import ATPCredentialRequiredError, ATPError
-from atp.core.hashing import canonical_json, compute_proof_hash, hash_with_prefix, parse_json
-from atp.core.identity import RegisteredKey, parse_key_list, system_uri_from_did
+from atp.core.hashing import canonical_json, hash_with_prefix, parse_json
+from atp.core.identity import RegisteredKey, parse_key_list
 from atp.core.keys import b64url_decode
+from atp.core.models import classification_of
 from atp.core.verification import verify_proof
 
 if TYPE_CHECKING:
@@ -178,11 +178,19 @@ MESSAGES = {
     "csrf": "This request was refused.",
     "not_found": "There is no such conversation.",
     "busy": "The agent is working on this turn. Wait for its answer, or stop it.",
-    "closing": "The conversation is being closed.",
     "too_long": "The request is too long.",
     "agent_unreachable": "The agent could not be reached.",
     "not_serving": "The Construct is not serving now.",
 }
+# How long after its deadline (or, before its Task was opened, after its start) a
+# request left by a stopped process is ended by another request's reconcile.
+RECOVERY_GRACE_SECONDS = 30.0
+
+# The classification a conversation application gives the Construct's Task of each
+# request (as aiquilibria-desktop does). Not a default: the SDK defaults to
+# ``unclassified`` (spec §6.2).
+CONVERSATION_CLASSIFICATION = classification_of(["conversational"])
+
 TURN_STOPPED = "The turn was stopped."
 TURN_INTERRUPTED = "The turn was interrupted before the agent answered."
 TURN_UNREACHABLE = "The agent could not be reached."
@@ -198,7 +206,7 @@ TURN_NOT_KEPT = "This turn's content is no longer kept; only its record remains.
 @dataclass(frozen=True)
 class ConversationAgent:
     """The agent a conversation is held with, as the principal knows it (``name``),
-    and the capability each session gives it (``grants``)."""
+    and the capability each request gives it (``grants``)."""
 
     name: str
     target: AgentTarget
@@ -270,6 +278,8 @@ class ConversationConfig:
         console_url: The web console's base URL (its addresses on the page).
         agents: The agents conversations are held with (the first is offered).
         name: The Construct's name on the page; ``organization_name`` optional.
+        request_seconds: The deadline of one request (its delegations or token expire
+            then; at most ``Settings.stream_lease_seconds``).
     """
 
     address: str
@@ -282,7 +292,7 @@ class ConversationConfig:
     agents: tuple[ConversationAgent, ...] = ()
     name: str = ""
     organization_name: str = ""
-    idle_seconds: float | None = None
+    request_seconds: float = 600.0
 
     @property
     def cookie_path(self) -> str:
@@ -530,26 +540,6 @@ def _delta(message: Any) -> str:
     return _text_of(message) or ""
 
 
-def _index_entry(construct: Any, session_id: str, turn: dict[str, Any]) -> dict[str, Any]:
-    """A turn as ``R``'s index records it (``check_session_index``)."""
-    task = turn.get("agent_task") or {}
-    if turn.get("uncommitted"):
-        answer = construct.sessions.answer(session_id, int(turn["seq"])) or {}
-        entry: dict[str, Any] = {
-            "system_uri": task.get("system_uri")
-            or system_uri_from_did(construct.sessions._record(session_id)["agent"]["did"]),
-            "outcome": answer.get("outcome"),
-        }
-        if task.get("task_id"):
-            entry["task_id"] = task["task_id"]
-        return entry
-    return {
-        "system_uri": task["system_uri"],
-        "task_id": task["task_id"],
-        "proof_hash": turn.get("proof_hash"),
-    }
-
-
 def _answer_of(outcome: Any) -> str | None:
     """The answer shown for a recorded outcome: its ``result.response`` when that is a
     string (the page compares them), else its text, else its JSON."""
@@ -743,12 +733,12 @@ class Conversations:
             "construct": page,
         }
 
-    def _record_url(self, session_id: str | None) -> str | None:
+    def _record_url(self, task_id: str | None) -> str | None:
         base = self.config.console_url
-        if not base or not session_id:
+        if not base or not task_id:
             return None
         try:
-            return f"{base}/constructs/{self.construct.system_id}/tasks/{session_id}"
+            return f"{base}/constructs/{self.construct.system_id}/tasks/{task_id}"
         except RuntimeError:
             return None
 
@@ -819,7 +809,7 @@ class Conversations:
             if segments == ["state"] and method == "GET":
                 return self._json(200, await self._state(principal))
             if segments == ["turns"] and method == "POST":
-                return await self._turn(principal, self._body(request))
+                return await self._request(principal, self._body(request))
             if len(segments) >= 2 and segments[0] == "conversations":
                 conversation_id = segments[1]
                 if not ID_PATTERN.match(conversation_id):
@@ -833,7 +823,8 @@ class Conversations:
                     await self._stop(conversation_id)
                     return self._json(202, {})
                 if segments[2:] == ["close"] and method == "POST":
-                    return await self._close(conversation_id)
+                    # Nothing stays open between requests (§8.5): nothing to close.
+                    return self._json(202, {})
         except _TooLongError:
             return self._error(413, "too_long")
         except _InvalidError:
@@ -949,7 +940,7 @@ class Conversations:
         for _ in range(self.construct.settings.claim_attempts):
             item = self.kv.get(key)
             if item is None:
-                raise SessionNotFoundError(f"no conversation {conversation_id}")
+                raise ConversationNotFoundError(f"no conversation {conversation_id}")
             updated = change(dict(item.value))
             updated["version"] = int(item.value.get("version", 0)) + 1
             updated["updated_at"] = self._now()
@@ -959,7 +950,7 @@ class Conversations:
                 continue
             self.construct.notify(key)
             return updated
-        raise SessionBusyError(f"the record of conversation {conversation_id} stayed contended")
+        raise ServeBusyError(f"the record of conversation {conversation_id} stayed contended")
 
     def _list(self, principal: str) -> list[dict[str, Any]]:
         item = self.kv.get(LIST_KEY + principal)
@@ -1028,50 +1019,36 @@ class Conversations:
         self, conversation_id: str, *, cache: dict[Any, Any] | None = None
     ) -> dict[str, Any]:
         """
-        The conversation's view (HOSTED.md, "The view"), built from storage. Each turn
-        that is complete is read back from the transcript and verified (``cache``, within
-        one stream, keeps what was verified for the turns that no longer change).
+        The conversation's view (HOSTED.md, "The view"), built from storage. Each request
+        that is complete is read back from ``R``'s Proof (and the stored transcript) and
+        verified (``cache``, within one stream, keeps what was verified for the requests
+        that no longer change).
         """
         cache = cache if cache is not None else {}
         conversation = self._conversation(conversation_id)
         if conversation is None:
-            raise SessionNotFoundError(conversation_id)
-        construct = self.construct
+            raise ConversationNotFoundError(conversation_id)
         items: list[dict[str, Any]] = []
         flagged = False
         kept_any = False
         missing_all = True
-        sessions = list(conversation.get("sessions") or [])
-        by_session: dict[str, list[dict[str, Any]]] = {}
-        for entry in conversation.get("turns") or []:
-            by_session.setdefault(entry["session"], []).append(entry)
-        for i, session_id in enumerate(sessions):
-            record = construct.task_record(session_id) or {}
-            if i > 0:
-                previous = construct.task_record(sessions[i - 1]) or {}
-                at = previous.get("closed_at") or record.get("opened_at")
-                items.append({"kind": "divider", "at": _rfc3339(at)})
-            number = 0
-            for entry in by_session.get(session_id, []):
-                item, content = await self._turn_item(conversation, entry, record, cache)
-                recorded = item.pop("_recorded", False)
-                if recorded:
-                    number += 1
-                item["turn"] = number if recorded else None
-                flagged = flagged or (item["integrity"] == "red" and not item["uncommitted"])
-                if not item["working"]:
-                    kept_any = kept_any or content
-                    missing_all = missing_all and not content
-                items.append(item)
-        latest = sessions[-1] if sessions else None
-        status = conversation.get("status") or "idle"
-        complete = [i for i in items if i["kind"] == "turn" and not i["working"]]
+        entries = list(conversation.get("requests") or [])
+        for i, entry in enumerate(entries):
+            last = i == len(entries) - 1
+            item, content = await self._item(conversation, entry, last=last, cache=cache)
+            flagged = flagged or (item["integrity"] == "red" and not item["uncommitted"])
+            if not item["working"]:
+                kept_any = kept_any or content
+                missing_all = missing_all and not content
+            items.append(item)
+        latest = next((e.get("task_id") for e in reversed(entries) if e.get("task_id")), None)
+        complete = [i for i in items if not i["working"]]
         return {
             "id": conversation_id,
             "construct_id": self.config.construct_id,
             "version": int(conversation.get("version", 0)),
             "title": conversation.get("title") or "",
-            "status": status,
+            "status": "working" if conversation.get("status") == "working" else "idle",
             "flagged": flagged,
             "record_only": bool(complete) and missing_all and not kept_any,
             "notice": None,
@@ -1080,25 +1057,27 @@ class Conversations:
             "items": items,
         }
 
-    async def _turn_item(
+    async def _item(
         self,
         conversation: dict[str, Any],
         entry: dict[str, Any],
-        record: dict[str, Any],
+        *,
+        last: bool,
         cache: dict[Any, Any],
     ) -> tuple[dict[str, Any], bool]:
+        """One request of the conversation as the page shows it (a ``turn`` item)."""
         construct = self.construct
-        session_id, seq, n = entry["session"], int(entry["seq"]), int(entry["n"])
-        turn = construct.sessions.turn_record(session_id, seq) or {
-            "seq": seq,
-            "state": RUNNING,
-            "started_at": entry.get("started_at"),
-            "uses_from": len(record.get("uses") or []),
-        }
-        working = turn.get("state") == RUNNING
+        n = int(entry["n"])
+        task_id = entry.get("task_id")
+        record = construct.task_record(task_id) if task_id else None
+        working = (
+            last
+            and conversation.get("status") == "working"
+            and (record is None or record.get("state") == OPEN)
+        )
         live = conversation.get("live") or {}
-        started = float(turn.get("started_at") or entry.get("started_at") or 0)
-        ended = turn.get("ended_at")
+        started = float(entry.get("started_at") or 0)
+        ended = (record or {}).get("closed_at")
         item: dict[str, Any] = {
             "kind": "turn",
             "n": n,
@@ -1115,21 +1094,23 @@ class Conversations:
             "integrity": "amber",
             "uncommitted": False,
             "turn": None,
-            "record_url": self._record_url(session_id),
+            "record_url": self._record_url(task_id),
         }
-        uses = record.get("uses") or []
+        uses = (record or {}).get("uses") or []
         if working:
-            use_entries = uses[int(turn.get("uses_from", 0)) :]
-            item["tools"] = [await self._tool(u, verify=False) for u in use_entries]
+            item["tools"] = [await self._tool(u, verify=False) for u in uses]
             return item, True
-        key = ("turn", session_id, seq, construct.is_committed(session_id))
+        if record is None or record.get("state") == OPEN:
+            # The request ended before its Task was opened (or was recovered elsewhere).
+            item["error"] = TURN_INTERRUPTED
+            item["commit"] = item["integrity"] = "none"
+            return item, False
+        key = ("request", task_id, construct.is_committed(str(task_id)))
         if key in cache:
             cached = cache[key]
             return {**item, **cached[0]}, cached[1]
-        ids = list(turn.get("uses") or [])
-        by_id = {u["task_id"]: u for u in uses}
-        tools = [await self._tool(by_id.get(u, {"task_id": u}), verify=True) for u in ids]
-        checked = await self._checked_turn(conversation, entry, record, turn)
+        tools = [await self._tool(u, verify=True) for u in uses]
+        checked = await self._checked(conversation, entry, record)
         problems = checked["problems"] + [t.pop("_problem") for t in tools if t.get("_problem")]
         for t in tools:
             t.pop("_problem", None)
@@ -1137,33 +1118,21 @@ class Conversations:
             "tools": tools,
             "request": checked["request"] if checked["request"] is not None else item["request"],
             "answer": checked["answer"],
-            "error": _turn_error(turn) if checked["answer"] is None else None,
+            "error": checked["error"] if checked["answer"] is None else None,
             "commit": "green" if checked["committed"] else "amber",
+            "uncommitted": checked["uncommitted"],
+            "turn": n if checked["answered"] else None,
         }
-        if checked["answer"] is None and not checked["content"] and turn.get("state") == ANSWERED:
+        if checked["answered"] and checked["answer"] is None and not checked["content"]:
             done["error"] = TURN_NOT_KEPT
-        token = record.get("agent", {}).get("token") is not None
-        if token:
-            done["_recorded"] = construct.sessions.answer(session_id, seq) is not None
-        else:
-            done["_recorded"] = bool(turn.get("agent_task"))
-        nothing = (
-            not token
-            and not turn.get("agent_task")
-            and not turn.get("uncommitted")
-            and turn.get("state") != ANSWERED
-        )
-        if turn.get("uncommitted"):
-            # The agent answered without committing its Task; R records the answer.
-            done["uncommitted"] = True
-        if nothing and not problems:
-            # The turn ended before the agent answered: nothing to commit, final.
+        if not checked["answered"] and not problems:
+            # The request ended before the agent answered: nothing of the agent's to commit.
             done["commit"] = done["integrity"] = "none"
         elif problems:
             done["integrity"] = "red"
             for p in problems:
-                logger.warning(f"Conversation turn {n}: {p}")
-        elif turn.get("uncommitted"):
+                logger.warning(f"Conversation request {n}: {p}")
+        elif checked["uncommitted"]:
             done["integrity"] = "red"
         elif checked["verified"]:
             done["integrity"] = "green"
@@ -1226,7 +1195,7 @@ class Conversations:
         key = (system_uri, task_id)
         if key in self._commits:
             return self._commits[key]
-        commit = await self.construct.sessions._agent_commit(system_uri, task_id, wait=0)
+        commit = await self.construct.read_agent_commit(system_uri, task_id, until=0)
         if commit is not None:
             if len(self._commits) > 10_000:
                 self._commits.clear()
@@ -1255,7 +1224,7 @@ class Conversations:
         try:
             version = self.construct.objects.put(key, data, retain_until=until)
         except ConditionFailedError:
-            logger.warning(f"The transcript of turn {n} exists already; kept as it is")
+            logger.warning(f"The transcript of request {n} exists already; kept as it is")
             return
         try:
             self.kv.put(
@@ -1275,7 +1244,7 @@ class Conversations:
     def _read_transcript(
         self, conversation_id: str, n: int
     ) -> tuple[dict[str, Any] | None, str | None]:
-        """The stored transcript of a turn and why it cannot be trusted (or ``None``)."""
+        """The stored transcript of a request and why it cannot be trusted (or ``None``)."""
         item = self.kv.get(f"{TRANSCRIPT_KEY}{conversation_id}:{n}")
         if item is None:
             return None, None
@@ -1283,7 +1252,7 @@ class Conversations:
         try:
             stored = self.construct.objects.read(index["key"], version=index.get("version"))
         except Exception as e:  # noqa: BLE001 - an object that cannot be read is missing
-            logger.warning(f"The transcript of turn {n} cannot be read: {type(e).__name__}")
+            logger.warning(f"The transcript of request {n} cannot be read: {type(e).__name__}")
             return None, None
         if stored is None:
             return None, None
@@ -1295,194 +1264,90 @@ class Conversations:
             return None, "the stored transcript is not JSON"
         return (value if isinstance(value, dict) else None), None
 
-    async def _checked_turn(
+    async def _checked(
         self,
         conversation: dict[str, Any],
         entry: dict[str, Any],
         record: dict[str, Any],
-        turn: dict[str, Any],
     ) -> dict[str, Any]:
         """
-        A complete turn read back and verified (the Construct as verifier of record):
-        its transcript against the commits, or the agent's Proof by a Challenge when
-        the transcript is gone. Returns ``{request, answer, outcome, committed,
-        verified, problems, content}``.
+        A complete request read back and verified (the Construct as verifier of record):
+        ``R``'s Proof against its commit; the agent's answer, which ``R``'s outcome
+        records as received, against the agent Task's commit (an ATP agent); the
+        integrity ``R`` records for the agent's Task. Returns ``{request, answer,
+        answered, committed, verified, uncommitted, error, problems, content}``.
         """
         construct = self.construct
-        n, session_id = int(entry["n"]), entry["session"]
+        n, task_id = int(entry["n"]), str(entry["task_id"])
         agent = AgentTarget(**record["agent"]) if record.get("agent") else None
         transcript, problem = self._read_transcript(conversation["id"], n)
         result: dict[str, Any] = {
             "request": transcript.get("text") if transcript else None,
             "answer": None,
-            "outcome": None,
-            "invocation": None,
+            "answered": False,
             "committed": False,
             "verified": False,
+            "uncommitted": False,
+            "error": None,
             "problems": [problem] if problem else [],
             "content": transcript is not None,
         }
-        session_proof = None
-        if construct.is_committed(session_id):
-            session_proof = await construct.proofs.get_record(session_id)
-            if session_proof is not None:
-                problem = await self._verify_own(session_id, session_proof)
-                if problem:
-                    result["problems"].append(f"the session's record: {problem}")
-        if agent is not None and agent.did is not None and turn.get("uncommitted"):
-            return self._checked_uncommitted(session_id, turn, session_proof, result)
-        if agent is not None and agent.did is not None:
-            task = turn.get("agent_task")
-            if not task:
-                return result
-            outcome = transcript.get("outcome") if transcript else None
-            if transcript is not None and transcript.get("agent_task", {}).get(
-                "task_id"
-            ) != task.get("task_id"):
-                result["problems"].append("the transcript is of another agent Task")
-            commit = await self._commit_of(task["system_uri"], task["task_id"])
-            if outcome is None and not result["problems"]:
-                # The transcript is gone: the agent's own Proof, by a Challenge.
-                try:
-                    proof = await construct.sessions._challenge(
-                        agent.did, task["task_id"], session_id
-                    )
-                    if commit is not None:
-                        ok, message = verify_proof(proof, commit.proof_sketch)
-                        if not ok:
-                            result["problems"].append(f"the agent's Proof: {message}")
-                    outcome = proof.get("outcome")
-                    result["invocation"] = proof.get("invocation")
-                    result["content"] = True
-                except (ATPError, ValueError, KeyError, OSError) as e:
-                    logger.warning(
-                        f"The agent's Proof of turn {n} cannot be read: {type(e).__name__}"
-                    )
-                except Exception as e:  # noqa: BLE001 - httpx errors and the like
-                    logger.warning(
-                        f"The agent's Proof of turn {n} cannot be read: {type(e).__name__}"
-                    )
-            result["outcome"] = outcome
-            if outcome is not None:
-                result["answer"] = _answer_of(outcome)
-            if commit is None:
-                return result
-            result["committed"] = True
-            sketch = commit.proof_sketch
-            proof_hash = compute_proof_hash(sketch)
-            if outcome is not None:
-                try:
-                    if hash_with_prefix(outcome) != sketch.cryptography.outcome_hash:
-                        result["problems"].append("the answer does not match the agent's commit")
-                except Exception:  # noqa: BLE001 - no canonical form: cannot match
-                    result["problems"].append("the answer has no canonical form")
-            if turn.get("proof_hash") is not None and turn["proof_hash"] != proof_hash:
-                result["problems"].append("the agent's commit is not the one recorded at the turn")
-            if session_proof is not None:
-                index = (session_proof.get("outcome") or {}).get("result", {}).get("response", {})
-                tasks = index.get("tasks") if isinstance(index, dict) else None
-                entry_found = next(
-                    (
-                        t
-                        for t in tasks or []
-                        if isinstance(t, dict) and t.get("task_id") == task["task_id"]
-                    ),
-                    None,
-                )
-                if entry_found is None or entry_found.get("proof_hash") != proof_hash:
-                    result["problems"].append(
-                        "the session's record does not name this turn's commit"
-                    )
-                elif construct.sessions.turns(session_id):
-                    turns = [
-                        _index_entry(construct, session_id, t)
-                        for t in construct.sessions.turns(session_id)
-                        if t.get("uncommitted") or (t.get("agent_task") and t.get("proof_hash"))
-                    ]
-                    why = check_session_index(session_proof, turns)
-                    if why:
-                        result["problems"].append(f"the session's index: {why}")
-            integrity = (turn.get("verification") or {}).get("integrity")
-            if integrity == "compromised":
-                result["problems"].append("the Construct found the agent's answer compromised")
-            result["verified"] = (
-                not result["problems"] and outcome is not None and integrity in ("verified", None)
-            )
+        proof = await construct.proofs.get_record(task_id)
+        if proof is None and transcript is None:
             return result
-        # An agent with token access: R records its answers, committed at close.
-        outcome = transcript.get("outcome") if transcript else None
-        result["outcome"] = outcome
-        if outcome is not None:
-            result["answer"] = _answer_of(outcome)
-        if session_proof is not None and construct.is_committed(session_id):
-            result["committed"] = True
-            answers = (
-                ((session_proof.get("outcome") or {}).get("result") or {})
-                .get("response", {})
-                .get("answers")
-            )
-            recorded = None
-            if isinstance(answers, list):
-                index = _answer_index(construct, session_id, int(entry["seq"]))
-                if index is not None and index < len(answers):
-                    recorded = answers[index].get("outcome")
-            if outcome is None and recorded is not None:
-                outcome = recorded
-                result["outcome"] = outcome
-                result["answer"] = _answer_of(outcome)
-                result["content"] = True
-            if recorded is None:
-                result["problems"].append("the session's record does not hold this answer")
-            elif outcome is not None and hash_with_prefix(outcome) != hash_with_prefix(recorded):
-                result["problems"].append("the answer is not the one the session recorded")
-            result["verified"] = not result["problems"]
-        return result
-
-    def _checked_uncommitted(
-        self,
-        session_id: str,
-        turn: dict[str, Any],
-        session_proof: dict[str, Any] | None,
-        result: dict[str, Any],
-    ) -> dict[str, Any]:
-        """
-        A turn whose agent did not commit its Task (§8.5): its answer as ``R`` records
-        it, checked against ``R``'s committed record once ``R`` is committed.
-        """
-        construct = self.construct
-        recorded = (construct.sessions.answer(session_id, int(turn["seq"])) or {}).get("outcome")
-        if isinstance(recorded, dict):
-            result["outcome"] = recorded
-            result["answer"] = _answer_of(recorded)
+        if proof is not None:
             result["content"] = True
-        if session_proof is None or not construct.is_committed(session_id):
+            if construct.is_committed(task_id):
+                problem = await self._verify_own(task_id, proof)
+                if problem:
+                    result["problems"].append(f"the record of the request: {problem}")
+        outcome = (proof or {}).get("outcome") or {}
+        if transcript is not None and proof is not None:
+            kept = transcript.get("outcome")
+            if kept is not None and hash_with_prefix(kept) != hash_with_prefix(outcome):
+                result["problems"].append("the transcript is not the answer the record holds")
+        if proof is None:
+            outcome = transcript.get("outcome") if transcript else {}
+            outcome = outcome or {}
+        response = (outcome.get("result") or {}).get("response")
+        error = outcome.get("error") if outcome.get("status") == "error" else None
+        result["error"] = _request_error(error) if error else None
+        if response is None:
+            return result
+        result["answered"] = True
+        context = response_context(response)
+        answered_outcome = context.get("outcome") if isinstance(context, dict) else None
+        result["answer"] = _answer_of(answered_outcome) or _answer_of(outcome)
+        dependencies = [d for d in (proof or {}).get("dependencies") or []]
+        if agent is None or agent.did is None:
+            # An agent with token access: R records its answer; committed with R.
+            result["committed"] = construct.is_committed(task_id)
+            result["verified"] = result["committed"] and not result["problems"]
+            return result
+        meta = (context or {}).get("atp_metadata") or {}
+        agent_task = meta.get("responder_task_id")
+        found = next((d for d in dependencies if d.get("task_id") == agent_task), None)
+        integrity = _integrity(found)
+        if found is None:
+            result["problems"].append("the record of the request does not list the agent's Task")
+            return result
+        commit = await self._commit_of(str(found.get("system_uri")), str(agent_task))
+        if commit is None:
+            if integrity == "compromised":
+                # The agent answered without committing its Task (§8.2); R lists it as
+                # compromised and records the answer, committed with R.
+                result["uncommitted"] = True
+                result["committed"] = construct.is_committed(task_id)
             return result
         result["committed"] = True
-        index = (session_proof.get("outcome") or {}).get("result", {}).get("response", {})
-        tasks = index.get("tasks") if isinstance(index, dict) else None
-        task_id = (turn.get("agent_task") or {}).get("task_id")
-        entry = None
-        if isinstance(tasks, list):
-            if task_id:
-                entry = next(
-                    (t for t in tasks if isinstance(t, dict) and t.get("task_id") == task_id),
-                    None,
-                )
-            else:
-                position = sum(
-                    1
-                    for t in construct.sessions.turns(session_id)
-                    if int(t["seq"]) < int(turn["seq"])
-                    and (t.get("agent_task") or t.get("uncommitted"))
-                )
-                entry = tasks[position] if position < len(tasks) else None
-        if not isinstance(entry, dict) or "outcome" not in entry:
-            result["problems"].append("the session's record does not hold this answer")
-        elif recorded is not None and hash_with_prefix(entry["outcome"]) != hash_with_prefix(
-            recorded
-        ):
-            result["problems"].append("the answer is not the one the session recorded")
-        result["verified"] = not result["problems"]
+        try:
+            if hash_with_prefix(answered_outcome) != commit.proof_sketch.cryptography.outcome_hash:
+                result["problems"].append("the answer does not match the agent's commit")
+        except Exception:  # noqa: BLE001 - no canonical form: cannot match
+            result["problems"].append("the answer has no canonical form")
+        if integrity == "compromised":
+            result["problems"].append("the Construct found the agent's answer compromised")
+        result["verified"] = not result["problems"] and integrity == "verified"
         return result
 
     # -- long poll ---------------------------------------------------------
@@ -1526,80 +1391,59 @@ class Conversations:
     async def _reconcile_all(self, principal: str) -> None:
         for entry in self._list(principal)[:LIST_LIMIT]:
             record = self._conversation(entry["id"])
-            if record is not None and record.get("status") in ("working", "closing"):
+            if record is not None and record.get("status") == "working":
                 await self._reconcile(entry["id"])
 
     async def _reconcile(self, conversation_id: str) -> None:
         """
-        A conversation whose turn's request ended elsewhere (an instance stopped; the
-        turn was ended from its journal as interrupted): its state follows the session's.
-        A close asked while a turn ran is done once no turn runs.
+        A conversation whose request ended elsewhere (an instance stopped): once its
+        Task ``R`` is committed (by the recovery of its stream or its deadline event), or
+        the request ended before ``R`` was opened, the conversation is idle again. An
+        ``R`` left open past its deadline by a process that stopped is closed here, as
+        interrupted.
         """
         conversation = self._conversation(conversation_id)
-        if conversation is None or conversation.get("status") not in ("working", "closing"):
+        if conversation is None or conversation.get("status") != "working":
             return
-        sessions = conversation.get("sessions") or []
-        if not sessions:
-            return
-        session_id = sessions[-1]
-        record = self.construct.task_record(session_id) or {}
-        running = record.get("turn")
-        if running is not None:
-            lease = float(running.get("lease_until") or 0)
-            if self._now() > lease:
-                try:
-                    await self.construct.sessions.recover_turn(session_id, int(running["seq"]))
-                except SessionError:
-                    return
-            else:
-                return
         if any(t.get_name() == f"conversation-{conversation_id}" for t in self.running):
-            return  # this process runs the turn: it records its end itself
-        if conversation.get("status") == "working":
-            self._update(
-                conversation_id,
-                lambda c: {
-                    **c,
-                    "status": "closing" if c.get("close_requested") else "idle",
-                    "live": None,
-                },
+            return  # this process runs the request: it records its end itself
+        entries = conversation.get("requests") or []
+        entry = entries[-1] if entries else {}
+        task_id = entry.get("task_id")
+        now = self._now()
+        if task_id:
+            record = self.construct.task_record(task_id) or {}
+            if record.get("state") == OPEN:
+                if now <= float(record.get("deadline") or 0) + RECOVERY_GRACE_SECONDS:
+                    return
+                await self._recover(task_id)
+        elif now <= float(entry.get("started_at") or 0) + self._request_seconds() + (
+            RECOVERY_GRACE_SECONDS
+        ):
+            return  # the request may still be opening its Task
+        self._update(conversation_id, lambda c: {**c, "status": "idle", "live": None})
+
+    async def _recover(self, task_id: str) -> None:
+        """Commit an ``R`` a stopped process left open, as interrupted (§7.8)."""
+        try:
+            if await self.construct.recover_stream(task_id):
+                return
+            await self.construct.close_task(
+                task_id,
+                None,
+                error={"code": "stream_interrupted", "message": "the Construct stopped"},
             )
-        if (self._conversation(conversation_id) or {}).get("close_requested"):
-            await self._close_now(conversation_id)
+        except (ServeError, ATPError) as e:
+            logger.warning(f"Recovering request {task_id} failed: {e}")
 
-    # -- turns -------------------------------------------------------------
+    # -- requests ----------------------------------------------------------
 
-    async def _session_for(
-        self, conversation: dict[str, Any], agent: ConversationAgent, principal: str
-    ) -> str:
-        """The conversation's open session: the last, or a new one continuing it."""
-        sessions = list(conversation.get("sessions") or [])
-        if sessions:
-            info = self.construct.session_info(sessions[-1])
-            if info.state == "open":
-                return str(sessions[-1])
-        return await self._new_session(
-            conversation["id"], agent, principal, sessions[-1] if sessions else None
-        )
+    def _request_seconds(self) -> float:
+        """The deadline of one request: at most the stream lease (§7.8)."""
+        return min(self.config.request_seconds, self.construct.settings.stream_lease_seconds)
 
-    async def _new_session(
-        self, conversation_id: str, agent: ConversationAgent, principal: str, continues: str | None
-    ) -> str:
-        info = await self.construct.open_session(
-            agent.target,
-            list(agent.grants),
-            continues=continues,
-            principal=principal,
-            idle_seconds=self.config.idle_seconds,
-            classification=SESSION_CLASSIFICATION,
-        )
-        self._update(
-            conversation_id,
-            lambda c: {**c, "sessions": [*(c.get("sessions") or []), info.task_id]},
-        )
-        return str(info.task_id)
-
-    async def _turn(self, principal: str, body: Any) -> HttpResponse:
+    async def _request(self, principal: str, body: Any) -> HttpResponse:
+        """``POST turns``: one request of the principal, one Task ``R`` (§8.5)."""
         if not isinstance(body, dict) or not isinstance(body.get("text"), str):
             raise _InvalidError()
         text = body["text"]
@@ -1627,10 +1471,8 @@ class Conversations:
                     "updated_at": now,
                     "version": 1,
                     "status": "idle",
-                    "sessions": [],
-                    "turns": [],
+                    "requests": [],
                     "live": None,
-                    "close_requested": False,
                 },
                 expect=None,
             )
@@ -1644,50 +1486,46 @@ class Conversations:
                 return self._error(404, "not_found")
             if conversation.get("status") == "working":
                 return self._error(409, "busy")
-            if conversation.get("status") == "closing":
-                return self._error(409, "closing")
             agent = self._agent(conversation)
             if agent is None:
                 return self._error(503, "not_serving")
-        conversation = self._conversation(conversation_id) or {}
-        session_id = await self._session_for(conversation, agent, principal)
-        turn = None
-        for _ in range(3):
-            try:
-                turn = await self.construct.begin_turn(session_id, text)
-                break
-            except SessionBusyError:
-                return self._error(409, "busy")
-            except SessionFullError:
-                await self.construct.close_session(session_id, reason="full")
-                session_id = await self._new_session(conversation_id, agent, principal, session_id)
-            except SessionClosedError:  # closed meanwhile (idle): continue it
-                session_id = await self._new_session(conversation_id, agent, principal, session_id)
-        if turn is None:
-            return self._error(409, "busy")
-        started = turn.started_at
-        n = len(conversation.get("turns") or []) + 1
-        seq = turn.seq
+        started = self._now()
+        busy = False
 
         def begin(c: dict[str, Any]) -> dict[str, Any]:
-            turns = [*(c.get("turns") or [])]
-            n_here = len(turns) + 1
-            turns.append(
-                {
-                    "n": n_here,
-                    "session": session_id,
-                    "seq": seq,
-                    "started_at": started,
-                    "request": text,
-                }
+            nonlocal busy
+            if c.get("status") == "working":
+                busy = True
+                return c
+            entries = [*(c.get("requests") or [])]
+            entries.append(
+                {"n": len(entries) + 1, "task_id": None, "started_at": started, "request": text}
             )
-            return {**c, "turns": turns, "status": "working", "live": {"n": n_here, "preview": ""}}
+            return {
+                **c,
+                "requests": entries,
+                "status": "working",
+                "live": {"n": len(entries), "preview": ""},
+            }
 
         updated = self._update(conversation_id, begin)
-        n = int(updated["turns"][-1]["n"])
+        if busy:
+            return self._error(409, "busy")
+        entries = updated["requests"]
+        n = int(entries[-1]["n"])
+        # §8.5: the next Task of a conversation relies on, and lists, the one before.
+        continues = next(
+            (e.get("task_id") for e in reversed(entries[:-1]) if e.get("task_id")), None
+        )
+        if continues is not None:
+            earlier = self.construct.task_record(continues) or {}
+            if earlier.get("state") != CLOSED:
+                continues = None
         self._touch_list(principal, conversation_id, updated.get("title") or "")
         queue: asyncio.Queue[tuple[str, int]] = asyncio.Queue()
-        runner = asyncio.ensure_future(self._run(conversation_id, n, turn, text, queue))
+        runner = asyncio.ensure_future(
+            self._run(conversation_id, n, agent, principal, text, continues, queue)
+        )
         runner.set_name(f"conversation-{conversation_id}")
         self.running.add(runner)
         runner.add_done_callback(self.running.discard)
@@ -1704,8 +1542,8 @@ class Conversations:
     async def _stream(
         self, conversation_id: str, first: dict[str, Any], queue: asyncio.Queue[tuple[str, int]]
     ) -> AsyncGenerator[bytes]:
-        """The turn's stream of views. Closing it (the principal went away) does not stop
-        the turn: it runs on in ``_run``."""
+        """The request's stream of views. Closing it (the principal went away) does not
+        stop the request: it runs on in ``_run``."""
         cache: dict[Any, Any] = {}
         yield _sse("view", first)
         sent = int(first["version"])
@@ -1742,15 +1580,20 @@ class Conversations:
         self,
         conversation_id: str,
         n: int,
-        turn: Any,
+        agent: ConversationAgent,
+        principal: str,
         text: str,
+        continues: str | None,
         queue: asyncio.Queue[tuple[str, int]],
     ) -> None:
-        """Run the turn to its end and record it, whatever becomes of its stream."""
+        """Run the request to its end and record it, whatever becomes of its stream."""
+        construct = self.construct
         preview: list[str] = []
         dirty = False
         last_write = 0.0
-        result: dict[str, Any] | None = None
+        final: dict[str, Any] | None = None
+        opened_id: str | None = None
+        watcher: asyncio.Task[Any] | None = None
 
         def write_live(force: bool = False) -> None:
             nonlocal dirty, last_write
@@ -1776,107 +1619,110 @@ class Conversations:
                 if dirty:
                     write_live()
 
+        async def watch(task_id: str) -> None:
+            # A call admitted or committed within R changes the view's tools.
+            wake = construct.listen(task_id)
+            try:
+                while True:
+                    await wake.wait()
+                    wake.clear()
+                    write_live(force=True)
+            finally:
+                construct.unlisten(task_id, wake)
+
+        def on_open(opened: Any) -> None:
+            nonlocal opened_id, watcher
+            opened_id = opened.task_id
+
+            def named(c: dict[str, Any]) -> dict[str, Any]:
+                entries = [
+                    {**e, "task_id": opened.task_id} if int(e["n"]) == n else e
+                    for e in c.get("requests") or []
+                ]
+                return {**c, "requests": entries}
+
+            self._update(conversation_id, named)
+            watcher = asyncio.ensure_future(watch(opened.task_id))
+
         flusher = asyncio.ensure_future(flush())
+        deadline = datetime.fromtimestamp(self._now() + self._request_seconds(), tz=UTC)
         try:
-            events = turn.events()
+            events = construct.run_task_stream(
+                agent.target,
+                text,
+                list(agent.grants),
+                deadline=deadline,
+                continues=continues,
+                classification=CONVERSATION_CLASSIFICATION,
+                principal=principal,
+                on_open=on_open,
+            )
             try:
                 async for event in events:
-                    kind = event.get("type")
-                    if kind == "message":
+                    if "message" in event:
                         piece = _delta(event.get("message"))
                         if piece:
                             preview.append(piece)
                             dirty = True
                         if time.monotonic() - last_write >= PREVIEW_INTERVAL:
                             write_live()
-                    elif kind in ("use_started", "use_committed"):
-                        write_live(force=True)
-                    elif kind == "turn_result":
-                        result = event
+                    elif "atp_metadata" in event:
+                        final = event
             finally:
                 await events.aclose()
         except Exception:
-            logger.exception(f"Turn {n} of a conversation failed")
+            logger.exception(f"Request {n} of a conversation failed")
         finally:
             flusher.cancel()
-            await asyncio.gather(flusher, return_exceptions=True)
+            if watcher is not None:
+                watcher.cancel()
+            await asyncio.gather(
+                flusher, *([watcher] if watcher is not None else []), return_exceptions=True
+            )
         try:
-            if result is not None:
-                self._store_transcript(conversation_id, n, _transcript(turn, text, result))
-            close = False
+            if final is not None and opened_id is not None:
+                proof = await construct.proofs.get_record(opened_id) or {}
+                self._store_transcript(
+                    conversation_id,
+                    n,
+                    {
+                        "v": 2,
+                        "task_id": opened_id,
+                        "text": text,
+                        "outcome": proof.get("outcome"),
+                    },
+                )
 
             def end(c: dict[str, Any]) -> dict[str, Any]:
-                nonlocal close
-                turns = [
-                    {k: v for k, v in t.items() if k != "request"}
-                    if int(t["n"]) == n and result is not None
-                    else t
-                    for t in c.get("turns") or []
+                entries = [
+                    {k: v for k, v in e.items() if k != "request"}
+                    if int(e["n"]) == n and final is not None
+                    else e
+                    for e in c.get("requests") or []
                 ]
-                if not turns or int(turns[-1]["n"]) != n:
-                    return {**c, "turns": turns}  # a later turn runs (this one was recovered)
-                close = bool(c.get("close_requested"))
-                return {**c, "turns": turns, "status": "closing" if close else "idle", "live": None}
+                if not entries or int(entries[-1]["n"]) != n:
+                    return {**c, "requests": entries}
+                return {**c, "requests": entries, "status": "idle", "live": None}
 
             updated = self._update(conversation_id, end)
             queue.put_nowait(("view", int(updated["version"])))
-            if close:
-                await self._close_now(conversation_id)
-                updated = self._conversation(conversation_id) or updated
             queue.put_nowait(("end", int(updated["version"])))
         except Exception:
-            logger.exception(f"Recording turn {n} of a conversation failed")
+            logger.exception(f"Recording request {n} of a conversation failed")
             queue.put_nowait(("end", 0))
 
-    # -- stop and close ----------------------------------------------------
+    # -- stop ----------------------------------------------------------------
 
     async def _stop(self, conversation_id: str) -> None:
+        """Stop the request under way: ``Construct.stop_task`` on its ``R`` (any instance)."""
         conversation = self._conversation(conversation_id) or {}
-        sessions = conversation.get("sessions") or []
-        if conversation.get("status") == "working" and sessions:
-            try:
-                await self.construct.stop_turn(sessions[-1])
-            except SessionError:
-                pass
+        entries = conversation.get("requests") or []
+        if conversation.get("status") == "working" and entries and entries[-1].get("task_id"):
+            self.construct.stop_task(str(entries[-1]["task_id"]))
 
-    async def _close(self, conversation_id: str) -> HttpResponse:
-        conversation = self._conversation(conversation_id) or {}
-        if not conversation.get("sessions"):
-            return self._json(202, {})
-        working = conversation.get("status") == "working"
-        self._update(
-            conversation_id,
-            lambda c: {
-                **c,
-                "close_requested": True,
-                "status": "closing" if c.get("status") != "working" else "working",
-            },
-        )
-        if working:
-            # The turn under way ends first; its request closes the session then.
-            await self._stop(conversation_id)
-            await self._reconcile(conversation_id)
-            return self._json(202, {})
-        await self._close_now(conversation_id)
-        return self._json(202, {})
 
-    async def _close_now(self, conversation_id: str) -> None:
-        conversation = self._conversation(conversation_id) or {}
-        sessions = conversation.get("sessions") or []
-        if sessions:
-            self._update(conversation_id, lambda c: {**c, "status": "closing"})
-            try:
-                info = self.construct.session_info(sessions[-1])
-                if info.state == "open":
-                    await self.construct.close_session(sessions[-1], reason="closed")
-            except SessionBusyError:
-                return  # a turn under way: closed when it ends (reconcile)
-            except SessionError as e:
-                logger.warning(f"Closing a conversation's session failed: {e}")
-        self._update(
-            conversation_id,
-            lambda c: {**c, "status": "idle", "close_requested": False, "live": None},
-        )
+class ConversationNotFoundError(ATPError):
+    """No such conversation."""
 
 
 class _TooLongError(Exception):
@@ -1891,67 +1737,27 @@ def _sse(event: str, value: Any) -> bytes:
     return f"event: {event}\ndata: {json.dumps(value, ensure_ascii=False)}\n\n".encode()
 
 
-def _turn_error(turn: dict[str, Any]) -> str | None:
-    error = turn.get("error")
-    state = turn.get("state")
-    if state == ANSWERED and not error:
-        return None
-    message = (error or {}).get("message") if isinstance(error, dict) else None
-    code = (error or {}).get("code") if isinstance(error, dict) else None
-    if message == STOPPED:
+def _request_error(error: Any) -> str:
+    """The page's words for the error ``R`` records."""
+    code = error.get("code") if isinstance(error, dict) else None
+    if code == STOPPED:
         return TURN_STOPPED
     if code == "agent_unavailable":
         return TURN_UNREACHABLE
-    if state == INTERRUPTED:
+    if code in ("stream_interrupted", "deadline_exceeded"):
         return TURN_INTERRUPTED
     return TURN_FAILED
 
 
-def _answer_index(construct: Construct, session_id: str, seq: int) -> int | None:
-    """The position of a token agent's turn among the answers ``R`` records."""
-    position = 0
-    for turn in construct.sessions.turns(session_id):
-        if int(turn["seq"]) == seq:
-            return position if construct.sessions.answer(session_id, seq) is not None else None
-        if construct.sessions.answer(session_id, int(turn["seq"])) is not None:
-            position += 1
+def _integrity(dependency: Any) -> str | None:
+    """The Integrity evaluation of a dependency entry as recorded, if any."""
+    if not isinstance(dependency, dict):
+        return None
+    for evaluation in dependency.get("evaluations") or []:
+        if isinstance(evaluation, dict) and evaluation.get("evaluation_type") == "integrity":
+            result = evaluation.get("evaluation_result")
+            return str(result) if result is not None else None
     return None
-
-
-def _transcript(turn: Any, text: str, result: dict[str, Any]) -> dict[str, Any]:
-    """What the Construct sent and received in one turn, as stored."""
-    construct = turn.sessions.construct
-    session_id, seq = turn.session_id, turn.seq
-    agent = turn.opened.agent
-    if agent.token is not None:
-        # The request as R records it (the token left out), the answer as received.
-        record = construct.sessions.turn_record(session_id, seq) or {}
-        answer = construct.sessions.answer(session_id, seq) or {}
-        sent = record.get("request")
-        outcome = answer.get("outcome")
-        response = result.get("response")
-    else:
-        try:
-            sent = json.loads(turn.opened.body)
-        except ValueError:
-            sent = None
-        outcome = result.get("outcome")
-        response = result.get("response")
-    return {
-        "v": 1,
-        "session_id": session_id,
-        "seq": seq,
-        "text": text,
-        "sent": sent,
-        "response": response,
-        "outcome": outcome,
-        "agent_task": result.get("agent_task") or {},
-        "state": result.get("state"),
-        "error": result.get("error"),
-        "uses": [u["use_id"] for u in result.get("uses") or []],
-        "stream": (result.get("atp_metadata") or {}).get("stream"),
-        "timing": result.get("timing"),
-    }
 
 
 def conversations_from_env(

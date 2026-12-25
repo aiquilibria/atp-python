@@ -15,6 +15,15 @@ from ._world import EXCHANGE
 from .scenario import CRM_TOKEN, KB_TOOL, run_scenario
 
 
+def invoked_by(exchange, system_id, task_id):
+    sketch = exchange.sketch(system_id, task_id)
+    assert sketch is not None, f"{task_id} is not committed"
+    named = sketch["atp_metadata"]["context"].get("invoked_by")
+    if named is None:
+        return None
+    return named["system_uri"].rsplit("/", 1)[-1], named["task_id"]
+
+
 def deps_of(exchange, system_id, task_id):
     sketch = exchange.sketch(system_id, task_id)
     assert sketch is not None, f"{task_id} is not committed"
@@ -25,16 +34,24 @@ async def test_delegation_through_a_construct(router, exchange, tmp_path):
     out = await run_scenario(router, EXCHANGE, "test-key", tmp_path)
     t, construct = out.tasks, out.construct.system_id
 
-    # The committed graph of §8.5.
-    assert deps_of(exchange, construct, t["R"]) == [t["A"], t["U3"]]
+    # The committed graph of §8.5: dependencies name what each Task relied on.
+    assert deps_of(exchange, construct, t["R"]) == [t["A"]]
     assert deps_of(exchange, out.agent.system_id, t["A"]) == [t["S"], t["U1"], t["U2"]]
     assert deps_of(exchange, out.subagent.system_id, t["S"]) == [t["U3"]]
-    assert deps_of(exchange, construct, t["U1"]) == [t["R"]]
-    assert deps_of(exchange, construct, t["U2"]) == [t["R"], t["U1"]]
-    assert deps_of(exchange, construct, t["U3"]) == [t["R"], t["U2"], t["T"]]
+    assert deps_of(exchange, construct, t["U1"]) == []
+    assert deps_of(exchange, construct, t["U2"]) == []
+    assert deps_of(exchange, construct, t["U3"]) == [t["T"]]
     assert deps_of(exchange, out.toolbox.system_id, t["T"]) == []
+    # The context of each names the Task that invoked it (§5.1).
+    assert invoked_by(exchange, construct, t["R"]) is None
+    assert invoked_by(exchange, out.agent.system_id, t["A"]) == (construct, t["R"])
+    assert invoked_by(exchange, construct, t["U1"]) == (out.agent.system_id, t["A"])
+    assert invoked_by(exchange, construct, t["U2"]) == (out.agent.system_id, t["A"])
+    assert invoked_by(exchange, out.subagent.system_id, t["S"]) == (out.agent.system_id, t["A"])
+    assert invoked_by(exchange, construct, t["U3"]) == (out.subagent.system_id, t["S"])
+    assert invoked_by(exchange, out.toolbox.system_id, t["T"]) == (construct, t["U3"])
 
-    # Uses name R before R commits; R commits last.
+    # Each Task is committed before any Task that lists it.
     order = [task for system, task in exchange.commit_order if system == construct]
     assert order == [t["U1"], t["U2"], t["U3"], t["R"]]
 
@@ -89,10 +106,11 @@ async def test_delegation_through_a_construct_over_mcp(router, exchange, tmp_pat
     assert invocation.args == {"name": "search", "arguments": {"q": "atp delegation"}}
     assert kb_call["params"]["_meta"]["atp_metadata"]["caller_task_id"] == t["U3"]
 
-    assert deps_of(exchange, construct, t["R"]) == [t["A"], t["U3"]]
+    assert deps_of(exchange, construct, t["R"]) == [t["A"]]
     assert deps_of(exchange, out.agent.system_id, t["A"]) == [t["S"], t["U1"], t["U2"]]
     assert deps_of(exchange, out.subagent.system_id, t["S"]) == [t["U3"]]
-    assert deps_of(exchange, construct, t["U3"]) == [t["R"], t["U2"], t["T"]]
+    assert deps_of(exchange, construct, t["U3"]) == [t["T"]]
+    assert invoked_by(exchange, out.toolbox.system_id, t["T"]) == (construct, t["U3"])
     [toolbox_dep] = [
         d for d in exchange.sketch(construct, t["U3"])["dependencies"] if d["task_id"] == t["T"]
     ]
@@ -120,7 +138,10 @@ async def test_an_omitted_use_is_detected_end_to_end(router, exchange, tmp_path)
         out.subagent.system_id,
         t["S"],
     )
-    assert finding["assessment"] == "compromised" and finding["assessor_task_id"] == t["R"]
+    # By the Task recorded for the call, the signed request its Proof as evidence (§9.5).
+    assert finding["assessment"] == "compromised" and finding["assessor_task_id"] == t["U3"]
+    evidence = await out.construct.proofs.get_record(t["U3"])
+    assert finding["evidence_hash"] == hash_with_prefix(evidence)
 
 
 REAL_EXCHANGE = os.environ.get("ATP_E2E_EXCHANGE_URL")

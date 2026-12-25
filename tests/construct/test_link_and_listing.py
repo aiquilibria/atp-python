@@ -55,9 +55,9 @@ async def test_link_over_mcp_signs_tools_call_and_lists_the_toolbox_task(
     assert result["_meta"]["atp/response"]["atp_metadata"]["responder_task_id"] == toolbox_task
     assert result["structuredContent"] == {"hits": ["doc about atp"]}
     deps = sketch(exchange, gateway.construct.system_id, use)["dependencies"]
-    assert dep_ids({"dependencies": deps}) == [opened.task_id, toolbox_task]
-    assert deps[1]["system_uri"] == services.toolbox.system_uri
-    assert deps[1]["evaluations"][0]["evaluation_result"] == "verified"
+    assert dep_ids({"dependencies": deps}) == [toolbox_task]
+    assert deps[0]["system_uri"] == services.toolbox.system_uri
+    assert deps[0]["evaluations"][0]["evaluation_result"] == "verified"
 
 
 async def test_link_over_a2a_signs_message_metadata(gateway, agent, exchange, services, clock):
@@ -79,8 +79,8 @@ async def test_link_over_a2a_signs_message_metadata(gateway, agent, exchange, se
     reply = body["outcome"]["result"]["response"]
     toolbox_task = reply["metadata"]["atp/response"]["atp_metadata"]["responder_task_id"]
     deps = sketch(exchange, gateway.construct.system_id, use)["dependencies"]
-    assert dep_ids({"dependencies": deps}) == [opened.task_id, toolbox_task]
-    assert deps[1]["evaluations"][0]["evaluation_result"] == "verified"
+    assert dep_ids({"dependencies": deps}) == [toolbox_task]
+    assert deps[0]["evaluations"][0]["evaluation_result"] == "verified"
 
 
 async def test_mcp_caller_reaches_an_mcp_linked_toolbox(gateway, agent, services, clock):
@@ -248,9 +248,9 @@ async def test_tools_list_names_what_each_chain_permits(gateway, agent, clock):
     [tool] = answer["result"]["tools"]
     assert tool["name"] == "search" and tool["description"] == "Search the documentation"
 
-    # Listing is not a use: nothing forwarded, recorded, or chained.
+    # Listing is not a call: nothing forwarded or recorded.
     record = gateway.construct.task_record(opened.task_id)
-    assert record["uses"] == [] and record["head"] is None
+    assert record["uses"] == []
 
 
 async def test_tools_list_under_a_broad_delegation_lists_every_server(gateway, agent, clock):

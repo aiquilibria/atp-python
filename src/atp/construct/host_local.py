@@ -376,13 +376,12 @@ class ConstructRuntime:
             if self.registration is None:
                 self.registration = await self.construct.start(self.name, url=self.url)
                 try:
-                    await self.construct.recover_streams()
-                    # This process alone serves the Construct's state: a turn a
+                    # This process alone serves the Construct's state: a request a
                     # stopped process left under way ends now, as interrupted
                     # (spec §7.8), as `atp-construct serve` does.
-                    await self.construct.sessions.recover(orphaned=True)
+                    await self.construct.recover_streams(orphaned=True)
                 except Exception as e:  # noqa: BLE001 - logged, the Construct still serves
-                    logger.warning(f"Recovering open streams and sessions failed: {e}")
+                    logger.warning(f"Recovering open streams failed: {e}")
             return self.registration
 
     def registration_result(self) -> dict[str, Any]:
@@ -502,10 +501,7 @@ def build_runtime(
             lenient_hosts=(lenient,) if lenient else (),
             hold_seconds=float(os.environ.get("ATP_HOLD_SECONDS", "5")),
             stream_lease_seconds=float(os.environ.get("ATP_STREAM_LEASE_SECONDS", "900")),
-            session_idle_seconds=float(os.environ.get("ATP_SESSION_IDLE_SECONDS", "300")),
-            session_turn_seconds=float(os.environ.get("ATP_SESSION_TURN_SECONDS", "600")),
-            session_poll_seconds=float(os.environ.get("ATP_SESSION_POLL_SECONDS", "0.25")),
-            max_session_turns=int(os.environ.get("ATP_MAX_SESSION_TURNS", "1000")),
+            poll_seconds=float(os.environ.get("ATP_POLL_SECONDS", "0.25")),
         ),
         proof_prefix=f"proofs/{construct_id}/",
     )

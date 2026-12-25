@@ -44,6 +44,7 @@ from atp.core.config import ATPConfig
 from atp.core.identity import ExchangeResolver
 from atp.core.keys import SigningKey
 from atp.core.models import Dependency
+from atp.core.ucan import decode_invocation
 from atp.core.proof import new_task_id
 from atp.core.signed_requests import (
     RequestVerifier,
@@ -158,8 +159,11 @@ async def _call_construct(
     return body
 
 
-async def _verified(holder: Participant, response: dict[str, Any]) -> Dependency:
-    verified, message, dependency = await holder.client.verify_response_context(response)
+async def _verified(holder: Participant, response: dict[str, Any], caller: str) -> Dependency:
+    # §8.2 step 4: the answer's commitment names the caller's Task as its invoker.
+    verified, message, dependency = await holder.client.verify_response_context(
+        response, caller_task_id=caller
+    )
     assert verified and dependency is not None, message
     return dependency
 
@@ -253,7 +257,8 @@ async def run_scenario(
             await verifier.verify_mcp_tools_call(params)  # cmd "/", args {name, arguments}
             t = tasks["T"] = new_task_id()
             query = {"q": params["arguments"]["q"]}
-            proof = await toolbox.record(t, query, {"hits": ["ATP spec §8.5"]})
+            signed = decode_invocation(params["_meta"]["atp/invocation"])
+            proof = await toolbox.record(t, query, {"hits": ["ATP spec §8.5"]}, signed=signed)
             meta = {
                 "_atp_task_id": t,
                 "atp/response": {
@@ -267,7 +272,7 @@ async def run_scenario(
             result = {"content": [{"type": "text", "text": "ATP spec §8.5"}], "_meta": meta}
             return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
         t = tasks["T"] = new_task_id()
-        proof = await toolbox.record(t, {"q": body["q"]}, {"hits": ["ATP spec §8.5"]})
+        proof = await toolbox.record(t, {"q": body["q"]}, {"hits": ["ATP spec §8.5"]}, request=body)
         return httpx.Response(
             200,
             json={
@@ -298,8 +303,10 @@ async def run_scenario(
         else:
             answer = await _call_construct(subagent, construct.did, chain, KB, {"q": body["q"]}, s)
         tasks["U3"] = answer["atp_metadata"]["responder_task_id"]
-        u3 = await _verified(subagent, answer)
-        proof = await subagent.record(s, body["q"], "found", [] if subagent_omits else [u3])
+        u3 = await _verified(subagent, answer, s)
+        proof = await subagent.record(
+            s, body["q"], "found", [] if subagent_omits else [u3], request=body
+        )
         return httpx.Response(
             200,
             json={
@@ -330,7 +337,7 @@ async def run_scenario(
                 agent, construct.did, [crm_grant], CRM, {"region": "EU", "limit": 5}, a
             )
             tasks[name] = answer["atp_metadata"]["responder_task_id"]
-            dependencies.append(await _verified(agent, answer))
+            dependencies.append(await _verified(agent, answer, a))
         onward = delegate(
             agent.key,
             iss=agent.did,
@@ -349,8 +356,9 @@ async def run_scenario(
                 json={"q": "atp delegation", **context},
                 headers={"ATP-Proofs": ",".join(d.to_base64url() for d in (kb_grant, onward))},
             )
-        dependencies.insert(0, await _verified(agent, sub.json()))
-        proof = await agent.record(a, body["q"], "Ada; ATP spec §8.5", dependencies)
+        dependencies.insert(0, await _verified(agent, sub.json(), a))
+        # The agent's Task names R, the Task the Construct's request was made within.
+        proof = await agent.record(a, body["q"], "Ada; ATP spec §8.5", dependencies, request=body)
         return httpx.Response(
             200,
             json={

@@ -28,11 +28,11 @@ from atp.core.countersignature import (
 )
 from atp.core.hashing import (
     JSONTextError,
-    compute_sha256,
     canonical_json,
     compute_classification_hash,
     compute_context_hash,
     compute_proof_hash,
+    compute_sha256,
     hash_with_prefix,
     parse_json,
     proof_hash_formula,

@@ -13,7 +13,8 @@ import pytest
 from atp.construct import AgentTarget, Grant, HttpProxy, HttpRequest, McpProxy, Route, asgi
 from atp.core.hashing import hash_with_prefix
 from atp.core.models import Proof
-from atp.core.proof import build_outcome, build_proof, new_task_id
+from atp.core.proof import build_outcome, build_proof, new_task_id, record_request
+from atp.core.ucan import decode_invocation
 from atp.core.streams import chain_next, chain_start, stamp, verify_stream, with_container
 
 from ._streaming import SSE, StreamingHttp, StreamingMcp, log, progress, sampling
@@ -247,12 +248,12 @@ async def test_a_construct_that_stops_is_recovered_from_the_store(world, clock, 
     original = construct._build
     crashed = False
 
-    def crash(task_id, *args):
+    def crash(task_id, *args, **kwargs):
         nonlocal crashed
         if task_id in construct.streams.open() and not crashed:
             crashed = True
             raise RuntimeError("the Construct stopped")
-        return original(task_id, *args)
+        return original(task_id, *args, **kwargs)
 
     construct._build = crash  # type: ignore[method-assign]
     events = await read_all(await start_call(gateway, token))
@@ -388,13 +389,16 @@ class StreamingAgent:
             "parts": [{"kind": "text", "text": "done"}],
         }
         outcome = {**build_outcome(reply), "stream": entries}
+        # §5.1: the Task names R, as the request's context identifies it.
+        invocation, context = record_request({}, request=message["params"]["message"])
         proof: Proof = build_proof(
             system_uri=agent.system_uri,
             task_id=task_id,
-            invocation={"method": "query", "trigger": {"source": "construct"}, "input": {}},
+            invocation=invocation,
             outcome=outcome,
             ttl_seconds=3600,
             dependencies=[],
+            context=context,
         )
         await agent.client.create_commit(agent.system_id, task_id, proof.to_sketch())
         context = {
@@ -601,13 +605,16 @@ class StreamingToolbox:
             del sent[0]  # an omitted message
         result = {"content": [{"type": "text", "text": "ok"}]}
         outcome = {**build_outcome(result), "stream": entries}
+        signed = decode_invocation(message["params"]["_meta"]["atp/invocation"])
+        invocation, context = record_request({}, signed=signed)
         proof = build_proof(
             system_uri=toolbox.system_uri,
             task_id=task_id,
-            invocation={"method": "query", "trigger": {"source": "agent"}, "input": {}},
+            invocation=invocation,
             outcome=outcome,
             ttl_seconds=3600,
             system_type="toolbox",
+            context=context,
         )
         await toolbox.client.create_commit(toolbox.system_id, task_id, proof.to_sketch())
         context = {
