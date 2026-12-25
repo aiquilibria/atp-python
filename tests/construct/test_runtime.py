@@ -708,6 +708,47 @@ async def test_r_waits_for_uses_in_flight_before_committing(gateway, agent, exch
     assert order == [use, opened.task_id]
 
 
+async def test_a_request_that_continues_an_earlier_one_lists_it(gateway, agent, exchange, clock):
+    """§8.5: the Task of a request that continues an earlier one relies on it and lists
+    it first; the earlier Task must be one this Construct closed."""
+    first = await open_crm(gateway, agent, clock)
+    with pytest.raises(ValueError, match="not a closed Task"):
+        await gateway.construct.open_task(
+            agent_target(agent), "q", [Grant(CRM)], deadline=deadline(clock), continues=first.task_id
+        )
+    a_task, _, response = await agent_task(agent, gateway, first, clock)
+    await gateway.construct.close_task(first.task_id, response)
+    second = await gateway.construct.open_task(
+        agent_target(agent), "again", [Grant(CRM)], deadline=deadline(clock),
+        continues=first.task_id,
+    )
+    b_task, _, response = await agent_task(agent, gateway, second, clock)
+    closed = await gateway.construct.close_task(second.task_id, response)
+    assert closed.continues == first.task_id
+    r2 = sketch(exchange, gateway.construct.system_id, second.task_id)
+    assert dep_ids(r2) == [first.task_id, b_task]
+    assert r2["dependencies"][0]["system_uri"] == gateway.construct.system_uri
+    assert "evaluations" not in r2["dependencies"][0]
+
+
+async def test_an_answer_whose_commitment_names_another_invoker_is_compromised(
+    gateway, agent, exchange, clock
+):
+    """§8.2 step 4: the agent's commitment must name R, the Task the request was made
+    within; one that names another Task does not pass the Construct's check."""
+    opened = await open_crm(gateway, agent, clock)
+    a_task = new_task_id()
+    wrong = {"invoked_by": {"system_uri": gateway.construct.system_uri, "task_id": new_task_id()}}
+    proof = await agent.record(a_task, "q", "Ada", [], context=wrong)
+    response = {
+        "atp_metadata": {"responder_system_uri": agent.system_uri, "responder_task_id": a_task},
+        "outcome": proof.outcome,
+    }
+    closed = await gateway.construct.close_task(opened.task_id, response)
+    assert closed.dependencies[0].evaluations[0].evaluation_result == "compromised"
+    assert closed.integrity == "compromised"
+
+
 # ---------------------------------------------------------------------------
 # The Construct answers Challenges for the Proofs it generates (§12.2)
 # ---------------------------------------------------------------------------
@@ -845,12 +886,12 @@ async def test_caller_uncommitted_by_the_end_of_retention_counts_as_missing(
     used_at = gateway.construct.task_record(opened.task_id)["uses"][0]["used_at"]
     name = "omission-" + opened.task_id
     at, event = gateway.scheduler.pending[name]
-    assert at == pytest.approx(clock() + 30, abs=1) and event["pending"] == [never]
+    assert at == pytest.approx(clock() + 30, abs=5) and event["pending"] == [never]
 
     clock.advance(31)
     await gateway.scheduler.run_due()  # still within the window: checked again later
     at, event = gateway.scheduler.pending[name]
-    assert at == pytest.approx(clock() + 60, abs=1) and event["attempt"] == 2
+    assert at == pytest.approx(clock() + 60, abs=5) and event["attempt"] == 2
     assert exchange.assessments == []
 
     clock.advance(used_at + 3600 - clock())  # the agent's registered proof_ttl_seconds

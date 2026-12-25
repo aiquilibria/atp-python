@@ -493,6 +493,33 @@ async def test_a_body_that_is_no_proof_is_refused(archive, construct):
         assert status == 400 and answer["error"]["code"] == "bad_request", body
 
 
+async def test_a_proof_without_its_context_or_with_another_is_refused(archive, construct):
+    """Spec v0.3 §5.1, §5.5: a v0.3 Proof carries its context and context_hash; one of an
+    earlier draft (no context) or whose context was changed could verify against no
+    commit, and the archive does not keep it."""
+    for change in ("no context", "changed context", "context in v0.2.1"):
+        task_id = new_task_id()
+        record = make_proof(construct, task_id).model_dump(mode="json")
+        if change == "no context":
+            del record["atp_metadata"]["context"]
+            del record["cryptography"]["context_hash"]
+        elif change == "changed context":
+            record["atp_metadata"]["context"] = {
+                "invoked_by": {"system_uri": construct.system_uri, "task_id": new_task_id()}
+            }
+        else:
+            record["atp_metadata"]["spec_version"] = "0.2.1"
+            del record["cryptography"]["classification_hash"]
+        body = json.dumps(record).encode()
+        status, answer = await archive.put(construct, task_id, body)
+        assert status == 400 and "context" in answer["error"]["message"], (change, answer)
+    assert archive.stores["s3"].list_objects_v2(Bucket=BUCKET)["KeyCount"] == 0
+    # The Proof as built, with its context: kept.
+    task_id = new_task_id()
+    status, _ = await archive.put(construct, task_id, proof_bytes(construct, task_id))
+    assert status in (200, 201)
+
+
 async def test_a_system_of_another_organization_is_refused(
     archive, construct, challenger, exchange
 ):

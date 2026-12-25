@@ -2246,15 +2246,17 @@ class Construct:
         # R's own commit with it (the Exchange refuses a dependency on an uncommitted Task).
         # A call whose stream outlived its lease (its process stopped) is committed as
         # interrupted first, from what was stored.
+        # A call whose commit is held (hold and release, §8.5) is tried again now, so that
+        # R commits after it rather than be refused for naming an uncommitted Task.
         open_streams = self.streams.open()
         for use in record["uses"]:
             use_id = use["task_id"]
-            if (
-                not self.is_committed(use_id)
-                and use_id in open_streams
-                and open_streams[use_id] <= self._clock()
-            ):
+            if self.is_committed(use_id):
+                continue
+            if use_id in open_streams and open_streams[use_id] <= self._clock():
                 await self.recover_stream(use_id)
+            elif (self.commit_state(use_id) or {}).get("state") == PENDING:
+                await self.retry_commit(use_id)
         await self._await_uses_committed(record["uses"])
         await self._end_local_servers(task_id)
         dependencies: list[Dependency] = []
@@ -2764,6 +2766,8 @@ class Construct:
         try:
             await self._archive_once(task_id)  # store, then commit
             await self._commit(proof)
+            if self.scheduler is not None:
+                self.scheduler.cancel(f"commit-{task_id}")  # nothing left pending
             return True
         except (ATPError, ArchiveError) as e:
             delay = min((delay or self.settings.retry_initial) * 2, self.settings.retry_max)

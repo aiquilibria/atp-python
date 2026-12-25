@@ -352,6 +352,32 @@ async def test_a_token_is_invalid_once_r_closes_and_r_closes_without_an_agent_ta
     assert status == 401
 
 
+async def test_no_commit_remains_pending_after_the_answer(lenient_gateway, exchange, clock):
+    """Hold and release (§8.5): a call released with commit_pending is committed once the
+    Exchange accepts it, and R, which lists it (token access), is committed after it,
+    without being refused for naming an uncommitted Task; nothing stays pending or
+    scheduled once the answer is recorded."""
+    gateway = lenient_gateway
+    opened = await open_bot(gateway, clock)
+    exchange.down = True
+    status, answer = await token_call(gateway, opened.access.token)
+    use = answer["result"]["_meta"]["_atp_task_id"]
+    assert status == 200 and answer["result"]["_meta"]["atp/response"]["atp_metadata"][
+        "commit_pending"
+    ]
+    assert gateway.construct.commit_state(use)["state"] == "pending"
+    exchange.down = False
+    closed = await gateway.construct.close_task(opened.task_id, {"answer": "done"})
+    assert not closed.commit_pending
+    construct = gateway.construct
+    assert construct.is_committed(use) and construct.is_committed(opened.task_id)
+    order = [t for s, t in exchange.commit_order if s == construct.system_id]
+    assert order == [use, opened.task_id]
+    assert dep_ids(sketch(exchange, construct.system_id, opened.task_id)) == [use]
+    assert not [n for n in gateway.scheduler.pending if n.startswith("commit-")]
+    assert "deadline-" + opened.task_id not in gateway.scheduler.pending
+
+
 async def test_a_token_expires_at_rs_deadline(lenient_gateway, clock):
     opened = await open_bot(lenient_gateway, clock)
     assert opened.access is not None

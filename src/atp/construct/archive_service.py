@@ -121,6 +121,7 @@ from atp.core.signed_requests import (
 )
 from atp.core.storage import ProofStore, proof_from_record
 from atp.core.ucan import UCANError, decode_invocation
+from atp.core.verification import check_proof_hashes
 
 logger = logging.getLogger(__name__)
 
@@ -840,6 +841,12 @@ class ArchiveService:
             raise ArchiveRefusedError(
                 403, NOT_THE_UPLOADER, "atp_metadata.system_uri is not the system of iss"
             )
+        # The Proof's objects, as received, hash to the hashes it declares: in a v0.3
+        # Proof its classification and its context too (spec v0.3 §5.1, §5.5), so a Proof
+        # that could not verify against any commit is not kept.
+        consistent, why = check_proof_hashes(proof)
+        if not consistent:
+            raise ArchiveRefusedError(400, BAD_REQUEST, f"the Proof is not consistent: {why}")
         now = self._clock()
         limit = now + self.settings.retention_seconds
         try:
