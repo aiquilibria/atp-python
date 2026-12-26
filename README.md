@@ -120,6 +120,50 @@ async def atp_challenge(request):
 
 See [`examples`](https://github.com/aiquilibria/atp-examples) for a complete FastAPI implementation.
 
+### Calling another system, and being called (spec v0.3 §5.1, §8.2, §9.5)
+
+Every Task carries `atp_metadata.context`: `{}`, or `{"invoked_by": {"system_uri",
+"task_id"}}` naming the Task within which its request was made. Give `atp_task` the request
+it executes, its ATP request context (`request=`) or its signed invocation (`signed=`), and
+the Task records what identified the caller and names it in its context; a request that
+identifies no caller gives `{}`.
+
+```python
+async with atp_task(client, store, query=q, signed=invocation) as task:
+    response = await call_toolbox(q, caller_task_id=task.atp_task_id)
+    check = await task.receive_answer(response)   # spec §8.2
+    task.set_response(answer_from(response))
+```
+
+`receive_answer` (also `ATPClient.receive_answer`, for any caller) reads the commit of the
+Task the answer names, again with backoff while it cannot be read, for at most 300 seconds;
+checks the outcome against `outcome_hash`, a streamed answer against its record (`received`,
+`binding`), and that the commitment's context names the caller's Task; and adds the
+dependency to the Task with its Integrity evaluation. An answer whose commit cannot be read
+within the bound is recorded as received in the Task's outcome (`outcome.received`,
+`[{system_uri, task_id, answer}]`), its Task listed with Integrity `compromised` and
+reported with a signed assessment, and the caller's own Task is committed all the same: a
+caller never holds its commit beyond the bound. An answer that names no Task is recorded
+as received, with no dependency.
+
+A system that served a request made within a caller's Task MAY check that the caller
+listed it (§9.5), once the caller's Task is committed:
+
+```python
+result = await client.check_omission(
+    caller_system_uri, caller_task_id, own_task_id,
+    evidence=own_proof, signed=True, served_at=served_at,
+)
+result.state  # "listed", "pending", "omitted", or "unreadable"; result.reported
+```
+
+A caller Task with no commit by the end of its registered retention window counts as
+omitted. A finding is filed (Integrity `compromised` of the caller's Task, with
+`evidence_hash` the hash of the Proof of the system's own Task, which records the signed
+request) only for a signed request; an unsigned request is never evidence. Commitments are
+served to the parties to them (§5.2): the system's own Task names the caller's Task in its
+context, which makes the system a party to the caller's commitment.
+
 ---
 
 ## 🏗️ What's in the box
