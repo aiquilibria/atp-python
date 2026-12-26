@@ -1,7 +1,7 @@
 {
   "repository": "aiquilibria-desktop",
   "path": "app/ui/app",
-  "commit": "3f4cc5e105daccb32df81dc8de04b0bd7b7dfdac",
+  "commit": "7fd14da43fe4408531e98d23fabf0dd0cd042f50",
   "dirty": false,
   "files": {
     "hosted.html": "8c981c155ae32ef71b68b8f346a33f5a4338fe7c157547d4b3f83e88252e54b6",
@@ -12,7 +12,7 @@
     "icons.js": "5c80d5af2255950058c4d511d972168a9872d664b535c16f5c6b5ce3bf761645",
     "theme.js": "61bb2c74a412ebe6b0a0e3374c383ac81ca54f1f1770d6b023d568ef14841049",
     "app.css": "b3955befdeb75f136a1572b396b1c0cdaa57c0dfa34d69ad4c39424e2378db3d",
-    "HOSTED.md": "26fd93dc5cc722c7de6aaf9be0de73453ab2ca074ba3ec7dd9ee396c64d3f5bb",
+    "HOSTED.md": "601b7eb45f4663f9ffa78fb91c693e7e97dd5429e3d9d3b8d01b77800f5d99f0",
     "fonts/OFL.txt": "262481e844521b326f5ecd053e59b98c8b2da78c8ee1bdbb6e8174305e54935a",
     "fonts/inter-cyrillic-ext.woff2": "5c1368cd7e58bef125af1148b03939442a276e2d030c1482bd4515bd85f09e00",
     "fonts/inter-cyrillic.woff2": "b79dfca183e19e3577c90b4add05baa6a75716d5e58bf61af6630a7412f57602",

@@ -125,7 +125,7 @@ is an opaque string of at most 128 characters `[A-Za-z0-9_-]`); the page never s
 
 ```json
 {
-  "contract": 1,
+  "contract": 2,
   "construct": {"id": "<construct id>", "name": "Support desk", "agent": "Helpdesk agent",
                 "status": "ready" | "suspended" | "not_serving",
                 "model_conversation": "agent" | "observed", "tools": "carried"},
