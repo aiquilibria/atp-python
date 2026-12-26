@@ -96,6 +96,24 @@ logger = logging.getLogger(__name__)
 ANSWER_COMMIT_SECONDS = 300.0
 
 
+_UNSET: Any = object()
+
+
+def answer_as_received(response: Any, received: list[Any] | None = None) -> Any:
+    """
+    The answer of an ``outcome.received`` entry (spec §8.2): the response as received,
+    complete, unchanged — the body of an HTTP response, the JSON-RPC response object
+    (``jsonrpc``, ``id``, ``result``) of an MCP or A2A response — and, for a streamed
+    answer (``received``, the messages before the final one, as received), the list of
+    every message as received, in order, the final message last. Nothing is added,
+    removed, or rebuilt: a verifier finds the response context in it as in any response
+    (§7.3, §7.5).
+    """
+    if received:
+        return [*received, response]
+    return response
+
+
 @dataclass
 class AnswerCheck:
     """
@@ -109,8 +127,9 @@ class AnswerCheck:
       the bound: the dependency carries Integrity ``compromised`` (the one dependency on
       a Task that is not committed, §8.4), a signed assessment was submitted
       (``reported``), and the caller records ``answer`` as received in its own Proof;
-    - ``answer``: the answer as received (its recorded ``outcome`` when it carried one,
-      else the response itself), for the caller's Proof;
+    - ``answer``: the answer as received, complete (``answer_as_received``), for the
+      caller's Proof: the response exactly as the caller received it and, for a streamed
+      answer, the list of every message as received, the final message last;
     - ``message``: why, in words.
     """
 
@@ -1132,6 +1151,7 @@ class ATPClient:
         caller_system_uri: str | None = None,
         received: list[Any] | None = None,
         binding: str | None = None,
+        context: dict[str, Any] | None = _UNSET,
         wait_seconds: float = ANSWER_COMMIT_SECONDS,
         report: bool = True,
         sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
@@ -1158,14 +1178,21 @@ class ATPClient:
         An answer that names no Task has no commit to read: it is recorded as received,
         with no dependency and no assessment (``names_task`` false).
 
+        ``response`` is the response as received, complete (the whole JSON-RPC response
+        object of an MCP or A2A response, the body of an HTTP response), and
+        ``received`` the messages of a streamed answer before it, as received: the
+        answer recorded is both, unchanged (``answer_as_received``). ``context``, when
+        given, is the response context to check in place of the one found in
+        ``response`` (``None``: the answer names no Task).
+
         ``sleep`` and ``clock`` are injectable (tests); ``wait_seconds`` above 300 is
         taken as 300.
         """
-        context = response_context_of(response) or {}
+        if context is _UNSET:
+            context = response_context_of(response)
+        context = context or {}
         meta = context.get("atp_metadata") if isinstance(context, dict) else None
-        answer = context.get("outcome") if isinstance(context, dict) else None
-        if answer is None:
-            answer = response
+        answer = answer_as_received(response, received)
         system_uri = meta.get("responder_system_uri") if isinstance(meta, dict) else None
         task_id = meta.get("responder_task_id") if isinstance(meta, dict) else None
         if not isinstance(system_uri, str) or not isinstance(task_id, str):

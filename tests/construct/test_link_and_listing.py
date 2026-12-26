@@ -14,7 +14,7 @@ from atp.core.signed_requests import (
 )
 from atp.core.ucan import decode_invocation
 
-from .conftest import agent_target
+from .conftest import CONSTRUCT_HOST, agent_target
 from .test_runtime import call, deadline, dep_ids, sketch
 
 
@@ -111,6 +111,40 @@ async def test_unverified_linked_outcome_is_not_returned(gateway, agent, exchang
         toolbox_dep = sketch(exchange, gateway.construct.system_id, use)["dependencies"][-1]
         assert toolbox_dep["system_uri"] == services.toolbox.system_uri
         assert toolbox_dep["evaluations"][0]["evaluation_result"] == "compromised"
+
+
+async def test_a_linked_answer_whose_commit_cannot_be_read_is_recorded_and_not_returned(
+    make_gateway, router, agent, exchange, services, clock
+):
+    """§8.2, for the Construct as the caller of a linked system: the answer is recorded as
+    received, complete (the whole JSON-RPC response, in ``outcome.received``), the linked
+    Task listed with Integrity compromised and reported, the call's Task committed; the
+    call fails with ``dependency_uncommitted`` and no result."""
+    services.uncommitted = True
+    from atp.construct import asgi
+
+    gateway = await make_gateway(agent_commit_seconds=0.05)
+    router.mount_asgi(CONSTRUCT_HOST, asgi(gateway.app))
+    opened = await open_grants(gateway, agent, clock, Grant("/docs/search"))
+    status, body = await call(
+        gateway, agent, opened.delegations, "/docs/search", {"q": "x"}, clock=clock
+    )
+    assert status == 200
+    outcome = body["outcome"]
+    assert outcome["status"] == "error" and outcome["error"]["code"] == "dependency_uncommitted"
+    assert outcome["result"]["response"] is None  # not returned as a result
+    [sent] = services.linked_answers
+    toolbox_task = sent["result"]["_meta"]["_atp_task_id"]
+    assert outcome["received"] == [
+        {"system_uri": services.toolbox.system_uri, "task_id": toolbox_task, "answer": sent}
+    ]
+    use = body["atp_metadata"]["responder_task_id"]
+    [dep] = sketch(exchange, gateway.construct.system_id, use)["dependencies"]
+    assert dep["task_id"] == toolbox_task
+    assert dep["evaluations"][0]["evaluation_result"] == "compromised"
+    [finding] = exchange.assessments
+    assert (finding["assessed_task_id"], finding["assessment"]) == (toolbox_task, "compromised")
+    assert finding["assessor_task_id"] == use
 
 
 async def test_linked_json_rpc_error_is_recorded(gateway, agent, router, clock):

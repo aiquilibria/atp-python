@@ -316,12 +316,32 @@ async def test_an_uncommitted_answer_is_recorded_listed_compromised_and_reported
     assert time.now == pytest.approx(300.0)
     assert check.dependency.task_id == proof.task_id
     assert check.dependency.evaluations[0].evaluation_result == "compromised"
-    assert check.answer == proof.outcome  # the answer as received
+    # The answer as received, complete: the whole response, its context within it.
+    assert check.answer == response_of(proof)
     [assessment] = exchange.assessments
     assert assessment["assessed_task_id"] == proof.task_id
     assert assessment["assessment"] == "compromised"
     assert assessment["assessor_task_id"] == caller_task
-    assert assessment["evidence_hash"] == evidence_hash(proof.outcome)
+    assert assessment["evidence_hash"] == evidence_hash(response_of(proof))
+
+
+async def test_an_uncommitted_streamed_answer_is_recorded_with_every_message(caller, callee):
+    """§8.2: the answer recorded holds every message of a streamed answer, as received,
+    the final message last."""
+    caller_task = new_task_id()
+    proof = answered(callee, caller, caller_task)  # never committed
+    time = FakeTime()
+    messages = [{"jsonrpc": "2.0", "method": "notifications/progress", "params": {"n": 1}}]
+    final = {"jsonrpc": "2.0", "id": 7, "result": {"_meta": {"atp/response": response_of(proof)}}}
+    check = await caller.client.receive_answer(
+        final, received=messages, caller_task_id=caller_task, sleep=time.sleep, clock=time.clock
+    )
+    assert check.uncommitted and check.dependency.task_id == proof.task_id
+    assert check.received_entry() == {
+        "system_uri": callee.system_uri,
+        "task_id": proof.task_id,
+        "answer": [*messages, final],
+    }
 
 
 async def test_a_commit_pending_answer_is_relied_on_once_its_commit_is_read(caller, callee):
@@ -368,7 +388,7 @@ async def test_an_agent_that_receives_an_uncommitted_answer_records_it_and_commi
     assert entry["task_id"] == proof.task_id
     assert entry["evaluations"][0]["evaluation_result"] == "compromised"
     assert task.proof.outcome["received"] == [
-        {"system_uri": callee.system_uri, "task_id": proof.task_id, "answer": proof.outcome}
+        {"system_uri": callee.system_uri, "task_id": proof.task_id, "answer": response_of(proof)}
     ]
     # A late commit of the callee's Task does not change the caller's.
     await callee.client.create_commit(callee.system_id, proof.task_id, proof.to_sketch())

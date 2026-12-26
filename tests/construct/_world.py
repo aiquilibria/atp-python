@@ -526,6 +526,7 @@ class Participant:
         context: dict[str, Any] | None = None,
         request: Any = None,
         signed: Any = None,
+        commit: bool = True,
     ) -> Proof:
         """
         Record and commit a Task (§8.1). Its context (§5.1) names the caller its request
@@ -556,7 +557,8 @@ class Participant:
             dependencies=list(dependencies),
         )
         await self.store.save(proof)
-        await self.client.create_commit(self.system_id, task_id, proof.to_sketch())
+        if commit:
+            await self.client.create_commit(self.system_id, task_id, proof.to_sketch())
         return proof
 
     def signed_http(

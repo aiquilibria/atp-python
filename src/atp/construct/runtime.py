@@ -1755,6 +1755,8 @@ class Construct:
         )
         if forwarded.session is not None:
             outcome = {**outcome, "session": forwarded.session}
+        if forwarded.received:
+            outcome = {**outcome, "received": list(forwarded.received)}
         proof = self._build(
             use_id,
             recorded_invocation,

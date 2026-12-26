@@ -103,6 +103,8 @@ class Forwarded:
     The result of forwarding: the response returned to the caller, and any
     dependency. ``session`` is recorded as ``outcome.session`` when given: a local
     server notes there that its process was restarted (``atp.construct.stdio``).
+    ``received`` is recorded as ``outcome.received`` when given: the answers whose
+    commit could not be read within the bound of §8.2, each as received.
     """
 
     response: Any
@@ -110,6 +112,7 @@ class Forwarded:
     error: dict[str, str] | None = None
     dependencies: list[Dependency] = field(default_factory=list)
     session: dict[str, Any] | None = None
+    received: list[dict[str, Any]] | None = None
 
 
 class Forwarder(Protocol):
@@ -669,7 +672,9 @@ class Link:
         # Settings.agent_commit_seconds, while it cannot be read) and checks the outcome
         # and that the commitment's context names this call's Task.
         check = await construct.client.receive_answer(
-            context or {},
+            body,
+            context=context,
+            received=list(ctx.recorder.upstream),
             caller_task_id=ctx.use_task_id,
             caller_system_uri=construct.system_uri,
             wait_seconds=construct.settings.agent_commit_seconds,
@@ -679,13 +684,17 @@ class Link:
         if not check.names_task:
             dependency = None
         if check.uncommitted:
-            # Recorded as received, its Task listed with Integrity compromised and
-            # reported; the answer is not returned as verified.
+            # §8.2, as for any caller: the answer is recorded as received, complete
+            # (outcome.received), its Task listed with Integrity compromised and
+            # reported, and this call's Task committed. The call fails with no result:
+            # what the linked system answered is not passed on as if its commit had
+            # been read.
             return Forwarded(
-                received,
+                None,
                 "error",
                 {"code": "dependency_uncommitted", "message": message},
                 [dependency] if dependency is not None else [],
+                received=[check.received_entry()],
             )
         if dependency is not None and not same_principal(
             did_from_system_uri(dependency.system_uri or ""), self.did

@@ -141,7 +141,10 @@ checks the outcome against `outcome_hash`, a streamed answer against its record 
 `binding`), and that the commitment's context names the caller's Task; and adds the
 dependency to the Task with its Integrity evaluation. An answer whose commit cannot be read
 within the bound is recorded as received in the Task's outcome (`outcome.received`,
-`[{system_uri, task_id, answer}]`), its Task listed with Integrity `compromised` and
+`[{system_uri, task_id, answer}]`, `answer` the response exactly as received, complete — the
+whole JSON-RPC response of an MCP or A2A answer, the body of an HTTP one — or, for a
+streamed answer, every message as received, the final one last; so pass `receive_answer`
+the response as received), its Task listed with Integrity `compromised` and
 reported with a signed assessment, and the caller's own Task is committed all the same: a
 caller never holds its commit beyond the bound. An answer that names no Task is recorded
 as received, with no dependency.
@@ -432,9 +435,10 @@ binding, request context in `params._meta`), or `a2a` (`message/send`, in the me
 `CallToolResult` (beside `_atp_task_id`), or `metadata["atp/response"]` of the reply (§7.5,
 response binding) — is verified against the committed sketch, whose context must name the
 Task recorded for the call, before the result is returned (an answer whose commit cannot be
-read within `Settings.agent_commit_seconds` is recorded as received and its Task listed
-with Integrity `compromised`, §8.2); the Construct answers its MCP and A2A callers in the
-same binding.
+read within `Settings.agent_commit_seconds` is recorded as received in the call's
+`outcome.received`, its Task listed with Integrity `compromised` and reported, and the call's
+Task committed; the call fails with `dependency_uncommitted` and no result, §8.2); the
+Construct answers its MCP and A2A callers in the same binding.
 
 **Close.** On an ATP agent's answer the Construct verifies its outcome against the
 committed sketch, and that its context names `R` (§8.2); an answer whose commit cannot be

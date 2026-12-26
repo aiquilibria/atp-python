@@ -90,7 +90,9 @@ class Services:
     toolbox_calls: list[dict[str, Any]] = field(default_factory=list)
     linked_callers: list[str] = field(default_factory=list)
     linked_requests: list[dict[str, Any]] = field(default_factory=list)  # MCP and A2A
+    linked_answers: list[dict[str, Any]] = field(default_factory=list)  # MCP, as sent
     tamper: bool = False  # the MCP and A2A Toolboxes return an outcome they did not commit
+    uncommitted: bool = False  # the MCP and A2A Toolboxes answer without committing
 
 
 @pytest.fixture
@@ -171,7 +173,11 @@ async def services(router, exchange) -> Services:
         assert verified.caller_task_id == caller
         task_id = new_task_id()
         proof = await toolbox.record(
-            task_id, args, {"hits": [f"doc about {args.get('q')}"]}, signed=verified.invocation
+            task_id,
+            args,
+            {"hits": [f"doc about {args.get('q')}"]},
+            signed=verified.invocation,
+            commit=not services.uncommitted,
         )
         outcome = proof.outcome
         if services.tamper:
@@ -190,7 +196,9 @@ async def services(router, exchange) -> Services:
             "structuredContent": response,
             "_meta": {"_atp_task_id": task_id, "atp/response": context},
         }
-        return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result})
+        answer = {"jsonrpc": "2.0", "id": message["id"], "result": result}
+        services.linked_answers.append(answer)
+        return httpx.Response(200, json=answer)
 
     async def wiki_a2a(request: httpx.Request) -> httpx.Response:
         message = json.loads(request.content)
