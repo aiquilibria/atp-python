@@ -1786,7 +1786,7 @@ class Construct:
         return ServedUse(use_id, proof.outcome, meta)
 
     async def _forward(self, route: Route, context: ForwardContext) -> Forwarded:
-        """Forward a call; a failure is the use's error outcome."""
+        """Forward a call; a failure is the error outcome of the call's Task."""
         try:
             return await route.forward.forward(context)
         except (httpx.HTTPError, ATPError, KeyError, ValueError) as e:
@@ -2566,7 +2566,7 @@ class Construct:
             if not waiting:
                 return
             if self._clock() >= until:
-                logger.warning(f"Committing before uses {waiting} (still pending)")
+                logger.warning(f"Committing before the calls' Tasks {waiting} (still pending)")
                 return
             await asyncio.sleep(self.settings.retry_initial)
 

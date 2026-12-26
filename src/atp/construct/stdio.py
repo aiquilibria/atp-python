@@ -25,7 +25,7 @@ The Construct sends ``initialize`` and ``notifications/initialized``, lists tool
 ``tools/list`` (every page), and forwards calls as ``tools/call``. Calls to one process
 are serialized. While a call is in flight, every message the process sends is handled
 as a streamed upstream response is (§7.8, ``atp.construct.forward.mcp_received``):
-recorded in the use's ``outcome.stream``; a notification forwarded to a caller that
+recorded in the call Task's ``outcome.stream``; a notification forwarded to a caller that
 accepts a stream, stored first (progress only with the caller's progress token); a
 request from the server refused with JSON-RPC ``-32601`` and recorded with the
 refusal. What the process writes to its standard error goes to the Construct's log
@@ -42,10 +42,10 @@ outright cannot end its servers: one then ends when it notices its input has clo
 
 **Restarts.** A process that exits during a call, stays silent longer than ``timeout``
 seconds, or whose call is interrupted (the caller went away, §7.8) is ended as above,
-and the call in flight is recorded as an error use (``outcome.error.code``
+and the Task recorded for the call in flight has an error outcome (``outcome.error.code``
 ``"server_exited"`` or ``"server_timeout"``; ``"stream_interrupted"`` when messages of
 its stream had been received). The next call within the Task starts a fresh process,
-and its recorded outcome carries the member ``session``::
+and the outcome of the Task recorded for it carries the member ``session``::
 
     "session": {
       "restarted": true,
@@ -55,18 +55,18 @@ and its recorded outcome carries the member ``session``::
                                         # protocol_error | failed_to_start
         "exit_code": 1,                 # null when ended by a signal or not known
         "signal": null,                 # the signal number that ended it, else null
-        "during": "<use task_id>"       # the use in flight when it ended, else null
+        "during": "<task_id>"           # the call's Task in flight when it ended, else null
       }
     }
 
-``outcome.session`` is present only on that first use after a restart (§5.1 lets a
+``outcome.session`` is present only on the Task of that first call after a restart (§5.1 lets a
 system add members to ``outcome``); state a server kept in memory (the shell's jobs)
 is gone, which is why the record says so.
 
 **Limit.** At most ``Settings.max_local_servers`` (default 8) processes are held at
 once, over all open Tasks; a call or listing that would need one more is refused
-(``LocalServerLimitError``, JSON-RPC ``-32603``, HTTP 503) and is not recorded as a
-use.
+(``LocalServerLimitError``, JSON-RPC ``-32603``, HTTP 503) and no Task is recorded for
+it.
 
 Local servers need a process on the principal's computer: the hosted runtime
 (``atp.construct.aws``) refuses ``stdio`` routes.
@@ -117,7 +117,7 @@ FAILED_TO_START = "failed_to_start"
 
 
 class LocalServerError(ATPError):
-    """A local server failed a request; ``code`` is the use's ``outcome.error.code``."""
+    """A local server failed a request; ``code`` is the call Task's ``outcome.error.code``."""
 
     code = "server_exited"
 

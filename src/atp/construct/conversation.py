@@ -625,7 +625,7 @@ class Conversations:
         return float(self.construct._clock())
 
     async def settle(self) -> None:
-        """Wait for the turns this process runs (a per-request host must not end the
+        """Wait for the requests this process runs (a per-request host must not end the
         request before they are recorded)."""
         while self.running:
             await asyncio.gather(*list(self.running), return_exceptions=True)
