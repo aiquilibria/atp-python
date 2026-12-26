@@ -372,7 +372,6 @@ async def test_a_page_session_from_a_grant_and_the_grants_refused(world, clock):
         ("GET", "conversations/abc"),
         ("POST", "turns"),
         ("POST", "conversations/abc/stop"),
-        ("POST", "conversations/abc/close"),
         ("DELETE", "session"),
     ):
         status, body = await page.json(method, path, {} if method == "POST" else None)
@@ -400,7 +399,7 @@ async def test_a_page_session_from_a_grant_and_the_grants_refused(world, clock):
     assert world.kv.get(conv.PAGE_KEY + conv._digest(cookie)) is not None
     assert world.kv.get(conv.PAGE_KEY + cookie) is None
     status, state = await page.json("GET", "state")
-    assert status == 200 and state["contract"] == 1
+    assert status == 200 and state["contract"] == 2
     assert state["construct"] == {
         "id": CID,
         "name": "Support desk",
@@ -687,7 +686,7 @@ async def test_stop_ends_the_turn_and_the_conversation_goes_on(world, clock, sta
     view = last_view(events)
     (turn,) = turns_of(view)
     assert view["status"] == "idle" and not turn["working"]
-    assert turn["error"] == "The turn was stopped." and turn["answer"] is None
+    assert turn["error"] == "The request was stopped." and turn["answer"] is None
     assert turn["tools"][0]["state"] == "committed"  # what was done stays
     standin.gate = None
     _, events = await page.turn("now answer", view["id"])
@@ -758,8 +757,9 @@ async def test_one_task_per_request_committed_when_the_answer_is_verified(
     }
     [call_task] = [u["task_id"] for u in world.construct.task_record(r1)["uses"]]
     assert [d["task_id"] for d in agent_sketch["dependencies"]] == [call_task]
-    # Close: nothing to close (kept for the page).
-    assert await page.json("POST", f"conversations/{conversation_id}/close", {}) == (202, {})
+    # Nothing to close (contract 2 has no close): the API does not know it.
+    status, body = await page.json("POST", f"conversations/{conversation_id}/close", {})
+    assert status == 404 and body["error"]["code"] == "not_found"
     # The next request: a new R continuing r1, which it lists first (§8.5).
     _, events = await page.turn("after that", conversation_id)
     view = last_view(events)
@@ -835,7 +835,7 @@ async def test_a_restart_mid_turn_and_the_conversation_continues(
     status, view = await page.json("GET", f"conversations/{conversation_id}", query="known=-1")
     (turn,) = turns_of(view)
     assert view["status"] == "idle" and not turn["working"]
-    assert turn["error"] == "The turn was interrupted before the agent answered."
+    assert turn["error"] == "The request was interrupted before the agent answered."
     # Nothing of the agent's to commit: a final state, and no number.
     assert turn["commit"] == turn["integrity"] == "none" and turn["turn"] is None
     record = new.kv.get(conv.CONVERSATION_KEY + conversation_id).value

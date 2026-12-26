@@ -190,7 +190,6 @@ async def test_the_conversation_api_needs_a_page_session(construct_app):
         ("POST", "turns"),
         ("GET", "conversations/abcdefabcdefabcdefabcd"),
         ("POST", "conversations/abcdefabcdefabcdefabcd/stop"),
-        ("POST", "conversations/abcdefabcdefabcdefabcd/close"),
         ("DELETE", "session"),
         ("POST", "session"),
     ):

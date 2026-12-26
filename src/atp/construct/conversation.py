@@ -1,6 +1,6 @@
 """
 The conversation page of a hosted Construct and its API — the server side of the
-contract ``conversation_ui/HOSTED.md`` (version 1), vendored from aiquilibria-desktop
+contract ``conversation_ui/HOSTED.md`` (version 2), vendored from aiquilibria-desktop
 
 A principal converses with a hosted Construct on a page the Construct serves at its own
 address, never through the Exchange: the requests and the answers go only between the
@@ -24,9 +24,7 @@ grant, below) and holds the commits.
 ``POST …/api/turns``                        ``{"conversation_id", "text"}``: one request
                                             (one Task ``R``), streamed as
                                             ``text/event-stream`` views and ``end``
-``POST …/api/conversations/{id}/stop``      stops the request under way (202)
-``POST …/api/conversations/{id}/close``     202, nothing to do: no Task stays open
-                                            between requests (kept for the page)
+``POST …/api/conversations/{id}/stop``      stops the request in progress (202)
 ==========================================  ==============================================
 
 The page connects to nothing but the Construct's own address: the Construct verifies
@@ -71,9 +69,10 @@ does not match turns the request's integrity red and flags the conversation.
 committing its Task (§8.2: ``R`` records the answer and lists the Task with Integrity
 ``compromised``) has ``uncommitted: true`` and a red integrity icon (the conversation is
 not flagged for it). A request that ended before the agent answered has nothing of the
-agent's to commit: both icons ``none``, final. ``turn`` is the request's number in the
-conversation when the agent answered, else ``null``. The view's ``status`` is ``idle`` or
-``working``; there are no dividers (no Task spans requests).
+agent's to commit: both icons ``none``, final. ``turn`` is 1 when ``R`` lists the agent's
+Task, else ``null`` (not shown). The view's ``status`` is ``idle`` or ``working`` (a request
+in progress); there is nothing to close and no divider (no Task spans requests, and a
+hosted Construct keeps nothing running for a conversation).
 """
 
 import asyncio
@@ -118,7 +117,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-CONTRACT = 1
+CONTRACT = 2
 PATH = "/conversation"
 API = "/api/"
 COOKIE = "atp_conversation"
@@ -177,7 +176,7 @@ MESSAGES = {
     "not_allowed": "You cannot converse with this Construct.",
     "csrf": "This request was refused.",
     "not_found": "There is no such conversation.",
-    "busy": "The agent is working on this turn. Wait for its answer, or stop it.",
+    "busy": "The agent is working on this request. Wait for its answer, or stop it.",
     "too_long": "The request is too long.",
     "agent_unreachable": "The agent could not be reached.",
     "not_serving": "The Construct is not serving now.",
@@ -191,11 +190,11 @@ RECOVERY_GRACE_SECONDS = 30.0
 # ``unclassified`` (spec §6.2).
 CONVERSATION_CLASSIFICATION = classification_of(["conversational"])
 
-TURN_STOPPED = "The turn was stopped."
-TURN_INTERRUPTED = "The turn was interrupted before the agent answered."
+TURN_STOPPED = "The request was stopped."
+TURN_INTERRUPTED = "The request was interrupted before the agent answered."
 TURN_UNREACHABLE = "The agent could not be reached."
 TURN_FAILED = "The agent's answer could not be recorded."
-TURN_NOT_KEPT = "This turn's content is no longer kept; only its record remains."
+TURN_NOT_KEPT = "This request's content is no longer kept; only its record remains."
 
 
 # ---------------------------------------------------------------------------
@@ -821,9 +820,6 @@ class Conversations:
                     return self._json(200, await self._long_poll(conversation_id, request))
                 if segments[2:] == ["stop"] and method == "POST":
                     await self._stop(conversation_id)
-                    return self._json(202, {})
-                if segments[2:] == ["close"] and method == "POST":
-                    # Nothing stays open between requests (§8.5): nothing to close.
                     return self._json(202, {})
         except _TooLongError:
             return self._error(413, "too_long")

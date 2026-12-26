@@ -2,8 +2,10 @@
 // same interface as the desktop's window (app.js), with the conversation
 // API of the Construct over HTTP in place of the app's bound actions. It
 // answers the calls app.js makes of its bridge (State, Conversation, Send,
-// Stop, Close, OpenWeb, SignOut) and refuses the desktop's others, whose
-// controls the page does not show.
+// Stop, OpenWeb, SignOut) and refuses the desktop's others, whose controls
+// the page does not show. (Nothing stays open between requests, and a
+// hosted Construct keeps no program running for a conversation: there is
+// nothing to close.)
 //
 // The Construct serves the page and its API at the same origin:
 // <Construct address>/conversation/ and <Construct address>/conversation/api/.
@@ -12,7 +14,7 @@
 
 
 export const CSRF_HEADER = 'X-Aiquilibria-Conversation';
-export const CONTRACT = 1;
+export const CONTRACT = 2;
 
 const ERROR_PREFIX = 'aiquilibria-desktop-error:';
 
@@ -26,7 +28,7 @@ const NOT_HERE = 'This is not available in a conversation on the platform.';
 
 // The bound actions of the desktop that a hosted Construct has no
 // counterpart of.
-const DESKTOP_ONLY = ['SignIn', 'ListAgents', 'PickFolder', 'CreateConstruct', 'SetUpKey', 'RemoveConstruct', 'CopyRecord',
+const DESKTOP_ONLY = ['Close', 'SignIn', 'ListAgents', 'PickFolder', 'CreateConstruct', 'SetUpKey', 'RemoveConstruct', 'CopyRecord',
   'SetMode', 'SetPermissions', 'AnswerPermission', 'ConnectPlan', 'Connect', 'NewConversation', 'AddFolder', 'SetModel',
   'AnswerQuestion', 'SendMessage', 'PickImages', 'Attachment', 'StopTask', 'SetCredential', 'UseSubscription'];
 
@@ -190,10 +192,10 @@ export function httpTransport(options) {
         model_conversation: c.model_conversation === 'observed' ? 'observed' : 'agent',
         mode: 'hosted', tools: 'carried', permissions: '', permission_choices: [],
         status: c.status || 'ready', key: 'present', registered: true,
-        // A conversation whose turn is under way reads "now" in the list, as
-        // an open one does on the desktop.
+        // A conversation with a request in progress reads "now" in the
+        // list, as on the desktop.
         conversations: (Array.isArray(s.conversations) ? s.conversations : []).map((t) => ({
-          id: t.id, title: t.title || '', at: t.at, open: !!t.working, working: !!t.working,
+          id: t.id, title: t.title || '', at: t.at, working: !!t.working,
         })),
       }],
     };
@@ -283,13 +285,12 @@ export function httpTransport(options) {
           wake(f);
           if (feeds.get(f.view && f.view.id) === f) feeds.delete(f.view.id);
         }
-        done(reject, failure('stream_ended', 0, 'The turn ended without an answer from the Construct'));
+        done(reject, failure('stream_ended', 0, 'The request ended without an answer from the Construct'));
       });
     });
   }
 
   const Stop = (id) => call('POST', 'conversations/' + encodeURIComponent(id) + '/stop', {});
-  const Close = (id) => call('POST', 'conversations/' + encodeURIComponent(id) + '/close', {});
 
   // OpenWeb opens a page of the web console in a new tab: the addresses
   // come from the Construct, and only those of the console's origin open.
@@ -311,7 +312,7 @@ export function httpTransport(options) {
   }
 
   const transport = {
-    hosted: true, State, SignOut, Conversation, Send, Stop, Close, OpenWeb,
+    hosted: true, State, SignOut, Conversation, Send, Stop, OpenWeb,
     // For tests: what the page knows of the platform.
     get console() { return console_; },
   };

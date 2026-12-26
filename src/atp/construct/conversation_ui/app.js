@@ -46,7 +46,7 @@
 //   menu                  "⋯"; copy-record and close-conversation in it
 //   conversation-view     the scrolling conversation
 //   empty-conversation    the hint of a conversation without a turn
-//   divider               a session boundary (the time)
+//   divider               the time of a request asked after a long pause (a mark of time only)
 //   turn                  a turn (data-n, data-working); pending, a request sent and not yet shown by the app
 //   turn-request          the user's message
 //   turn-answer           the agent's answer, as Markdown
@@ -66,9 +66,9 @@
 //   icon-commit           the commit icon (data-color green|amber|red|none: none when the turn has nothing
 //                         to commit)
 //   icon-integrity        the integrity icon (data-color green|amber|red|none)
-//   icons-popover         their explanation; view-record inside it; turn-number, the turn's number in its
-//                         session's record (as the platform's record numbers it), when it has one
-//   view-record           "View the record on the platform ↗"
+//   icons-popover         their explanation; view-record inside it ("View record ↗": the Construct's Task of
+//                         that request on the platform)
+//   view-record           "View the record on the platform ↗" (of the conversation: its latest Task)
 //   flagged               the banner of a flagged conversation
 //   record-only           a conversation of which only the record remains
 //   notice                the app's notice above the request box (data-code when it is of a limit of the organization)
@@ -76,7 +76,7 @@
 //   error                 what went wrong with the last action
 //   request-box           the request (a textarea); send, "Send" or "Stop" (data-action send|stop); while the agent
 //                         works Enter sends into the turn under way, and send-menu opens send-now and send-later
-//                         ("Send after this turn"); attach, "Attach images"; attachment, a chip of an image to send
+//                         ("Send after this answer"); attach, "Attach images"; attachment, a chip of an image to send
 //                         (data-i) with attachment-remove
 //   turn-images           the images of a request (turn-image each); turn-sent, a message sent while the agent
 //                         worked (data-after, the tools used by then); turn-begun, a turn the agent began on its
@@ -173,12 +173,13 @@ const two = (n) => String(n).padStart(2, '0');
 const sameDay = (a, b) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
 const clock = (d) => two(d.getHours()) + ':' + two(d.getMinutes());
 
-// relativeTime: "now", "14:02", "Mon", "Dec 12".
-export function relativeTime(at, now, open) {
+// relativeTime: "now", "14:02", "Mon", "Dec 12". working: a request is in
+// progress ("now").
+export function relativeTime(at, now, working) {
   const d = new Date(at);
   if (Number.isNaN(d.getTime())) return '';
   const age = now.getTime() - d.getTime();
-  if (open || (age >= 0 && age < 60 * 1000)) return 'now';
+  if (working || (age >= 0 && age < 60 * 1000)) return 'now';
   if (sameDay(d, now)) return clock(d);
   if (age > 0 && age < 6 * 24 * 60 * 60 * 1000) return DAYS[d.getDay()];
   return MONTHS[d.getMonth()] + ' ' + d.getDate() + (d.getFullYear() === now.getFullYear() ? '' : ', ' + d.getFullYear());
@@ -192,21 +193,37 @@ export function dividerTime(at, now) {
   return MONTHS[d.getMonth()] + ' ' + d.getDate() + (d.getFullYear() === now.getFullYear() ? '' : ', ' + d.getFullYear()) + ', ' + clock(d);
 }
 
-// What a turn's icons say when the agent did not commit its Task (the
-// Construct recorded its answer) and when the turn has nothing to commit.
-export const UNCOMMITTED = 'The agent did not commit this turn; the Construct recorded its answer.';
-export const NOTHING_TO_COMMIT = 'Nothing to commit: the turn ended before the agent answered. Tools it used are committed.';
+// What a request's icons say. Each request is a Task of the Construct,
+// committed with the agent's Task once the agent's answer is verified.
+// UNCOMMITTED: the agent answered without committing its Task, the
+// protocol's rule broken (integrity red). AGENT_COMMIT: the agent tried to
+// commit and the platform could not take it (amber, never red for it);
+// after the protocol's wait the Construct recorded the answer and filed the
+// finding all the same, as it must. COMMITTED_LATE: the agent's Task was
+// committed once the platform could be reached again.
+export const UNCOMMITTED = 'The agent answered without committing its Task. Your Construct recorded the answer in its own Task and filed a finding.';
+export const RECORDED_AFTER_WAIT = 'Your Construct waited as long as the protocol allows, then recorded the answer in its own Task and filed a finding, as it must when a commit cannot be read.';
+export const AGENT_COMMIT = {
+  unreachable: 'Not committed yet: the platform could not be reached; it will be committed when it can. ' + RECORDED_AFTER_WAIT,
+  refused: 'Not committed: the platform refused the commit (a limit of your organization). ' + RECORDED_AFTER_WAIT,
+};
+export const COMMITTED_LATE = 'This Task is committed and verified. It was committed once the platform could be reached again; until then your Construct had recorded the answer in its own Task and filed a finding, as the protocol requires.';
+export const NOT_COMMITTED_YET = 'Not committed yet: the platform could not be reached; it will be committed when it can. What is committed is verified.';
+export const NOTHING_TO_COMMIT = 'Nothing to commit: the request ended before the agent answered. Tools it used are committed.';
 
-// explain says what the two icons of a turn mean, in plain words. item,
-// when given, is the turn (uncommitted: the agent did not commit it).
+// explain says what the two icons of a request mean, in plain words.
+// item, when given, is the request (uncommitted, agent_commit,
+// committed_late).
 export function explain(commit, integrity, item) {
   if (commit === 'none') return NOTHING_TO_COMMIT;
-  if (item && item.uncommitted) return UNCOMMITTED;
+  if (item && item.uncommitted && integrity !== 'red' && item.committed_late && commit === 'green') return COMMITTED_LATE;
+  if (item && item.uncommitted && AGENT_COMMIT[item.agent_commit] && integrity !== 'red') return AGENT_COMMIT[item.agent_commit];
+  if (item && item.uncommitted && !item.agent_commit) return UNCOMMITTED;
   if (integrity === 'red') return 'A record does not match what was committed. The conversation is flagged, and the record on the platform shows where.';
-  if (commit === 'green' && integrity === 'green') return 'Committed and verified.';
-  if (commit === 'green') return 'Committed. Not yet verified against the platform\'s record.';
-  if (integrity === 'green') return 'Verified so far; a record is still waiting to be committed (for example, the platform was unreachable).';
-  return 'The agent is working. Tools the Construct carries are committed as they run; the turn, with the agent\'s own tools, when it ends.';
+  if (commit === 'green' && integrity === 'green') return 'This Task is committed and verified.';
+  if (commit === 'green') return 'This Task is committed. It is not yet verified against the platform\'s record.';
+  if (integrity === 'green') return NOT_COMMITTED_YET;
+  return 'The agent is working. Tools the Construct carries are committed as they run; the request, with the agent\'s own tools, when the agent answers.';
 }
 
 export const MODEL_CONVERSATION = {
@@ -230,7 +247,7 @@ export const MODEL_CONVERSATION = {
 
 // What a hosted Construct's page says of the checks: the Construct's, as
 // the desktop window shows the runner's.
-export const HOSTED_CHECKS = 'Your Construct checked this turn\'s record and signatures against the platform\'s commits.';
+export const HOSTED_CHECKS = 'Your Construct checked this request\'s record and signatures against the platform\'s commits.';
 export const NO_SESSION = 'Open this conversation from the platform';
 export const NO_SESSION_WHY = {
   '': 'This page shows a conversation only when it is opened from the platform, with "Open conversation".',
@@ -238,7 +255,7 @@ export const NO_SESSION_WHY = {
   grant_failed: 'The Construct could not take the link that opened this page.',
 };
 export const HOSTED_EMPTY = 'Every use of the tools this Construct carries is recorded and verified.';
-export const HOSTED_BUSY = 'The agent is working on this turn. Wait for its answer, or stop it.';
+export const HOSTED_BUSY = 'The agent is working on this request. Wait for its answer, or stop it.';
 
 // The two modes of a Construct.
 export const MODES = {
@@ -253,7 +270,7 @@ export const MODES = {
     other: 'Switch to Permissive',
   },
 };
-export const MODE_SWITCH = 'The change takes effect with your next message: you confirm what will start, and a new session begins.';
+export const MODE_SWITCH = 'The change takes effect with your next message: you confirm what will start, and the Construct and the agent start anew with it.';
 
 // How the agent's tools are recorded.
 export const TOOLS = {
@@ -265,12 +282,12 @@ export const TOOLS = {
   reported: {
     label: 'Tools: reported by the agent',
     title: 'Tools reported by the agent',
-    text: 'The agent uses its own tools; your Construct does not carry them. Each call and its result are recorded as the agent reports them in its messages, and committed with the turn when it ends.',
+    text: 'The agent uses its own tools; your Construct does not carry them. Each call and its result are recorded as the agent reports them in its messages, and committed with the agent\'s Task when it answers.',
   },
   carried_and_reported: {
     label: 'Tools: carried and reported',
     title: 'Tools carried and reported',
-    text: 'The servers of this Construct are carried: each call goes through the Construct and is committed before the agent sees the result. The agent\'s own tools are reported: each call and its result are recorded as the agent reports them in its messages, and committed with the turn when it ends.',
+    text: 'The servers of this Construct are carried: each call goes through the Construct and is committed before the agent sees the result. The agent\'s own tools are reported: each call and its result are recorded as the agent reports them in its messages, and committed with the agent\'s Task when it answers.',
   },
 };
 
@@ -281,7 +298,7 @@ export const TOOLS_OBSERVED = 'Your Construct observes the model conversation, s
 // What the mark of one tool says.
 export const TOOL_KINDS = {
   carried: { label: 'carried', text: 'Carried by the Construct: the call went through it and was committed before the agent saw the result.' },
-  reported: { label: 'reported', text: 'Reported by the agent: its own tool, which the Construct does not carry. The call and its result are in the agent\'s messages, committed with the turn.' },
+  reported: { label: 'reported', text: 'Reported by the agent: its own tool, which the Construct does not carry. The call and its result are in the agent\'s messages, committed with the agent\'s Task.' },
   provider_observed: { label: 'observed', text: 'Run by the model provider, as part of the model conversation, which the Construct observed.' },
   provider_reported: { label: 'reported', text: 'Run by the model provider, as part of the model conversation, which is recorded as the agent reported it.' },
 };
@@ -307,6 +324,8 @@ export const KEY_MISSING_REGISTERED = 'It has already run with that key, so it c
 export const RECORD_ONLY = 'This conversation is no longer kept on this computer. Its record remains.';
 export const FLAGGED = 'A record of this conversation does not match what was committed.';
 export const VIEW_RECORD = 'View the record on the platform ↗';
+// The record of one request: the Construct's Task for it.
+export const VIEW_TASK = 'View record ↗';
 
 // duration: the time a turn took, "0:14", "12:05", "1:02:07".
 export function duration(seconds) {
@@ -359,7 +378,7 @@ export const KNOWN_COMMANDS = {
   clear: 'Clear Claude Code\'s context', compact: 'Summarize the conversation so far, to free context',
   context: 'How the context is used', usage: 'Your plan\'s usage', cost: 'Your plan\'s usage', mcp: 'The status of Claude Code\'s servers',
   model: 'Choose the model: /model <name>', effort: 'Choose the effort level: /effort <level>',
-  rename: 'Name Claude Code\'s session', recap: 'A summary of the session so far',
+  rename: 'Name Claude Code\'s conversation', recap: 'A summary of the conversation so far',
 };
 export const SLASH_GROUPS = { commands: 'Commands', skills: 'Skills', app: 'AIquilibria Desktop', terminal: 'Only in the terminal' };
 
@@ -377,7 +396,7 @@ export const MODEL_ALIASES = [
   { name: 'opusplan', text: 'Opus while planning, then sonnet' },
 ];
 export const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'];
-export const MODEL_NOTE = 'A change takes effect with your next message, and each turn\'s record states what it ran with. Typing /model or /effort does the same.';
+export const MODEL_NOTE = 'A change takes effect with your next message, and each request\'s record states what it ran with. Typing /model or /effort does the same.';
 
 // commandOf reads a request that is a command: its name and what follows.
 export function commandOf(text) {
@@ -417,7 +436,7 @@ export function slashItems(view, draft) {
 
 export const HELP = [
   'Ask in plain words. A request that begins with / is a command: type / to see what this conversation\'s folder offers.',
-  'Claude Code\'s own commands, your custom commands, and your skills go to Claude Code as they are, and each is a turn in the record. /clear clears Claude Code\'s context and /compact summarizes it; the conversation shown here stays.',
+  'Claude Code\'s own commands, your custom commands, and your skills go to Claude Code as they are, and each is a request in the record. /clear clears Claude Code\'s context and /compact summarizes it; the conversation shown here stays.',
   '/model <name> and /effort <level> choose the model and the effort level for this conversation; so does "Model" in the header.',
   '/permissions, /status, /add-dir, /resume, and /login are answered by the app, and nothing of them is sent to the agent.',
   '/memory, /export, /hooks, and /skills exist only in Claude Code\'s own terminal.',
@@ -569,7 +588,7 @@ function problem(test, text, cls, code, a, more) {
 export const KEY_REFUSED = 'model_key_refused';
 
 // What a turn without a request of the user's says in its place.
-const BEGUN_WORDS = { agent: 'The agent continued on its own', session_close: 'What the agent did after its last turn' };
+const BEGUN_WORDS = { agent: 'The agent continued on its own', session_close: 'What the agent did after its last answer' };
 
 // thumbsOf shows images of a message, from the app's own copy of them.
 function thumbsOf(m, refs, test) {
@@ -622,7 +641,7 @@ function timeOf(m, working, startedMs, seconds) {
 }
 
 function viewRecord(a, target) {
-  return h('button', { class: 'link', 'data-test': 'view-record', 'data-keep': '1', on: { click: () => a.openWeb(target) } }, VIEW_RECORD);
+  return h('button', { class: 'link', 'data-test': 'view-record', 'data-keep': '1', on: { click: () => a.openWeb(target) } }, target.turn ? VIEW_TASK : VIEW_RECORD);
 }
 
 function signedOut(m, a) {
@@ -672,7 +691,7 @@ function sidebar(m, a) {
           h('span', { class: 't' }, t.title || (t.folder ? 'New conversation' : 'Conversation')),
           t.folder ? h('span', { class: 'f', 'data-test': 'conversation-folder' }, t.folder) : null,
         ]),
-        h('small', null, relativeTime(t.at, m.now, t.open)),
+        h('small', null, relativeTime(t.at, m.now, t.working)),
       ]));
     }
     if (on) {
@@ -749,7 +768,7 @@ function header(m, c, a) {
       h('p', { class: 'why' }, PERMISSIONS_NOTE),
     ]);
   } else if (shown === 'picked-model' && v) {
-    const ran = v.runs && v.runs.turn && v.runs.model ? 'The last turn ran on ' + v.runs.model + '.' : null;
+    const ran = v.runs && v.runs.turn && v.runs.model ? 'The last request ran on ' + v.runs.model + '.' : null;
     const listed = MODEL_ALIASES.some((x) => x.name === picked);
     popover = h('div', { class: 'pop wide', 'data-test': 'picked-model-popover', 'data-keep': '1' }, [
       h('b', null, 'Model'),
@@ -791,12 +810,16 @@ function header(m, c, a) {
       m.hosted ? null : chip('permissions', { 'data-value': permission }, 'permissions', 'Permissions: ' + PERMISSIONS[permission].label),
     ]),
     h('button', { class: 'link', 'data-test': 'settings', on: { click: () => a.openWeb({ page: 'settings', construct_id: c.id }) } }, [glyph('settings', 's'), 'Settings ↗']),
-    m.conversationId ? h('button', { class: 'dots', 'data-test': 'menu', 'data-keep': '1', 'aria-label': 'Conversation menu', on: { click: () => a.toggleMenu('conversation') } }, '⋯') : null,
+    m.conversationId && !m.hosted ? h('button', { class: 'dots', 'data-test': 'menu', 'data-keep': '1', 'aria-label': 'Conversation menu', on: { click: () => a.toggleMenu('conversation') } }, '⋯') : null,
     popover,
-    m.menu === 'conversation' && m.conversationId ? h('div', { class: 'menu', 'data-keep': '1' }, [
+    m.menu === 'conversation' && m.conversationId && !m.hosted ? h('div', { class: 'menu', 'data-keep': '1' }, [
       folder ? h('button', { 'data-test': 'add-folder', on: { click: () => a.addFolder() } }, 'Add folder…') : null,
       m.hosted ? null : h('button', { 'data-test': 'copy-record', on: { click: () => a.copyRecord() } }, m.copied ? 'Copied' : 'Copy raw record'),
-      h('button', { 'data-test': 'close-conversation', on: { click: () => a.closeConversation() } }, 'Close conversation'),
+      // Closing stops the agent's program and the Construct's servers kept
+      // running for the conversation (a request in progress is stopped and
+      // recorded); nothing of the record is open. A hosted Construct keeps
+      // nothing running: its page has nothing to close.
+      m.hosted ? null : h('button', { 'data-test': 'close-conversation', on: { click: () => a.closeConversation() } }, 'Close conversation'),
     ]) : null,
   ]);
 }
@@ -868,7 +891,6 @@ function turn(m, c, item, a) {
   const popover = m.popover && m.popover.kind === 'icons' && m.popover.n === item.n
     ? h('div', { class: 'pop', 'data-test': 'icons-popover', 'data-keep': '1' }, [
       h('p', null, explain(item.commit, integrity, item)),
-      item.turn ? h('p', { class: 'why', 'data-test': 'turn-number' }, 'Turn ' + item.turn + ' in this session\'s record on the platform.') : null,
       m.hosted && item.commit !== 'none' ? h('p', { class: 'why' }, HOSTED_CHECKS) : null,
       viewRecord(a, { page: 'record', construct_id: c.id, conversation_id: m.conversationId, turn: item.n }),
     ]) : null;
@@ -1050,7 +1072,7 @@ function conversation(m, c, a) {
   // background, each with Stop.
   if (v && (v.queued || []).length) {
     out.push(h('div', { class: 'strip', 'data-test': 'queued' }, [
-      h('span', { class: 'lab' }, 'Sends after this turn'),
+      h('span', { class: 'lab' }, 'Sends after this answer'),
       v.queued.map((q) => h('span', { class: 'chipline', 'data-test': 'queued-item' }, [q.text || 'An image', (q.images || []).length ? ' (' + q.images.length + ' image' + (q.images.length === 1 ? ')' : 's)') : null])),
     ]));
   }
@@ -1065,8 +1087,8 @@ function conversation(m, c, a) {
     h('button', { class: 'x', 'data-test': 'attachment-remove', 'aria-label': 'Remove the image', on: { click: () => a.unattach(i) } }, '×'),
   ]))) : null;
   const sendMenu = m.menu === 'send' ? h('div', { class: 'menu up', 'data-test': 'send-menu-items', 'data-keep': '1' }, [
-    h('button', { 'data-test': 'send-now', on: { click: () => a.send(false) } }, 'Send now, into this turn'),
-    h('button', { 'data-test': 'send-later', on: { click: () => a.send(true) } }, 'Send after this turn'),
+    h('button', { 'data-test': 'send-now', on: { click: () => a.send(false) } }, 'Send now, into this request'),
+    h('button', { 'data-test': 'send-later', on: { click: () => a.send(true) } }, 'Send after this answer'),
   ]) : null;
   if (chips) out.push(chips);
   // Images, and messages into a turn under way, are the desktop's: a
@@ -1182,8 +1204,8 @@ function statusPanel(m, c, v, a) {
   return h('div', { class: 'panel', 'data-test': 'status-panel', 'data-keep': '1' }, [
     h('div', { class: 'panel-head' }, [h('b', null, 'What the agent runs with'), h('button', { class: 'link', 'data-test': 'panel-close', on: { click: () => a.showPanel(null) } }, 'Close')]),
     r ? rows.map(([k, label, value]) => h('div', { class: 'kv', 'data-test': 'status-row', 'data-k': k }, [h('span', { class: 'k' }, label), h('span', { class: 'v' }, value)]))
-      : h('p', null, (c.agent || 'The agent') + ' states it when a turn begins.'),
-    r ? h('p', { class: 'why' }, r.turn ? 'As ' + (c.agent || 'the agent') + ' stated when the last turn began.' : 'As ' + (c.agent || 'the agent') + ' states for this folder, before a first turn.') : null,
+      : h('p', null, (c.agent || 'The agent') + ' states it when a request begins.'),
+    r ? h('p', { class: 'why' }, r.turn ? 'As ' + (c.agent || 'the agent') + ' stated when the last request began.' : 'As ' + (c.agent || 'the agent') + ' states for this folder, before a first request.') : null,
   ]);
 }
 
@@ -1224,7 +1246,7 @@ export const CONNECT = {
   key: 'Use an API key instead',
   keyText: 'The model conversation is observed by your Construct rather than reported by the agent. You enter the key before the first message; it stays in this computer\'s keychain.',
   signIn: 'Run `claude` once in a terminal to sign in.',
-  runsLead: 'AIquilibria Desktop will start these for each conversation turn:',
+  runsLead: 'AIquilibria Desktop will start these for each request of a conversation:',
   runsEnd: 'Allow this only if you set it up yourself.',
 };
 

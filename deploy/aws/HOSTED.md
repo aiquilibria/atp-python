@@ -922,7 +922,7 @@ address, never through the Exchange: the requests and the answers go only betwee
 member's browser and the Construct, and between the Construct and the organization's own
 storage (`atp.construct.conversation`). The page is the desktop app's interface,
 vendored (below); its contract with the Construct is `conversation_ui/HOSTED.md`
-(version 1), which the Construct implements exactly.
+(version 2), which the Construct implements exactly.
 
 | Address (`<Url>` is `https://<Hostname>/<ConstructId>`) | What |
 |---|---|
@@ -934,8 +934,7 @@ vendored (below); its contract with the Construct is `conversation_ui/HOSTED.md`
 | `GET …/api/state` | the Construct, its agent, the member's conversations, the console's addresses |
 | `GET …/api/conversations/{id}?known=<version>` | the conversation's view; a long poll of at most 20 s while the version is `known` (`-1`: at once) |
 | `POST …/api/turns` | `{"conversation_id", "text"}`: one request, one Task `R`, answered as `text/event-stream` (`view` events, then `end`) |
-| `POST …/api/conversations/{id}/stop` | stops the request under way (`202`) |
-| `POST …/api/conversations/{id}/close` | `202`, nothing to do: no Task stays open between requests (kept for the page) |
+| `POST …/api/conversations/{id}/stop` | stops the request in progress (`202`) |
 
 Every page response carries `Content-Security-Policy: default-src 'none'; script-src
 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self';
@@ -944,7 +943,9 @@ Construct's own address and nothing else),
 `Referrer-Policy: no-referrer`, and `X-Content-Type-Options: nosniff`; every API answer
 `Cache-Control: no-store` too. The API's errors are those of the contract
 (`no_session`, `grant_*`, `not_allowed`, `csrf`, `not_found`, `busy`, `too_long`,
-`invalid`, `not_serving`; `closing` is no longer sent).
+`invalid`, `not_serving`). Contract 2 has no `close` and no `closing`: each request's
+Task is committed when its answer is verified, and nothing is kept running for a
+conversation between requests.
 
 **The grant.** The console opens `<Url>/conversation/#grant=<grant>`; the page hands
 the grant over once. It is `base64url(claims_json) "." base64url(signature)`,
@@ -982,7 +983,8 @@ no query string.
 | `conversation-page:<hash>`, `conversation-grant:<jti>` | page sessions and used grants (with `expires_at`) |
 
 A conversation is a sequence of requests (above): `R_1`, then `R_2` continuing it (`R_1`
-first among its dependencies), and so on; the view shows no divider.
+first among its dependencies), and so on; the view shows no divider (contract 2's divider
+is an optional mark of a long pause; the Construct supplies none).
 
 **Transcripts and history.** `R` records the agent's answer as received (its outcome);
 since a request sent over HTTP is recorded only by its digest, the Construct also stores,
@@ -1004,8 +1006,8 @@ assessment, and is committed (spec §8.2): the view shows that request with
 `uncommitted: true`, its answer as `R` records it, and a red integrity icon (the record is
 intact, but the agent broke the rule; the conversation is not flagged for it). A request
 that ended before the agent answered (stopped, unreachable, interrupted) has nothing of
-the agent's to commit: both icons `none`, a final state. Each request carries `turn`, its
-number in the conversation when the agent answered, or `null`.
+the agent's to commit: both icons `none`, a final state. Each request carries `turn`, 1
+when `R` lists the agent's Task, or `null` (not shown).
 
 **Requests, stop, and a principal who leaves.** A request runs inside the `POST turns`
 request (response streaming); its views are rebuilt from storage, so a `GET` from any
