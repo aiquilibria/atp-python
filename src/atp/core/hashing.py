@@ -23,6 +23,7 @@ Public API
 import hashlib
 import json
 import re
+import uuid
 from datetime import UTC, datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, overload
 
@@ -313,8 +314,8 @@ INVOKED_BY_MEMBERS = frozenset({"system_uri", "task_id"})
 def check_context(context: Any) -> tuple[bool, str]:
     """
     Whether ``atp_metadata.context`` is of the closed form of spec §5.1: the empty
-    object, or ``{"invoked_by": {"system_uri": <string>, "task_id": <string>}}`` and
-    no other member.
+    object, or ``{"invoked_by": {"system_uri": <string>, "task_id": <UUID>}}`` and
+    no other member, ``task_id`` a lowercase, hyphenated version 4 UUID (§5.1, §10).
     """
     if not isinstance(context, dict):
         return False, "A context is an object (spec §5.1)"
@@ -330,7 +331,21 @@ def check_context(context: Any) -> tuple[bool, str]:
         return False, "invoked_by carries exactly system_uri and task_id (spec §5.1)"
     if not all(isinstance(invoked_by[m], str) and invoked_by[m] for m in INVOKED_BY_MEMBERS):
         return False, "invoked_by's system_uri and task_id are non-empty strings (spec §5.1)"
+    if not _is_task_id(invoked_by["task_id"]):
+        return False, (
+            "invoked_by.task_id is the id of the caller's Task, a lowercase, hyphenated "
+            "version 4 UUID (spec §5.1, §10)"
+        )
     return True, "The context is valid"
+
+
+def _is_task_id(task_id: str) -> bool:
+    """A lowercase, hyphenated version 4 UUID (spec §10), as ``proof.is_valid_task_id``."""
+    try:
+        parsed = uuid.UUID(task_id)
+    except ValueError:
+        return False
+    return parsed.version == 4 and str(parsed) == task_id
 
 
 def compute_context_hash(context: Any) -> str:

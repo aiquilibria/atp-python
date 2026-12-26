@@ -16,6 +16,7 @@ import pytest
 from atp.adapters.base import MinimalAdapter
 from atp.core.assessment_signature import evidence_hash
 from atp.core.hashing import hash_with_prefix
+from atp.core.identity import same_system
 from atp.core.models import Dependency, sketch_from_record
 from atp.core.proof import (
     build_context,
@@ -28,8 +29,10 @@ from atp.core.proof import (
 from atp.core.signed_requests import invoke
 from atp.core.utils import ATPTaskContext
 from atp.core.verification import (
+    check_answer_context,
     check_recorded_context,
     context_of_recorded_request,
+    is_token_call_record,
     token_call_invoker,
     verify_proof,
 )
@@ -455,3 +458,146 @@ async def test_omission_check_listed_and_pending(caller, callee, exchange):
         served_at=datetime.now(UTC) - timedelta(seconds=3601),
     )
     assert late.state == "omitted" and late.reported
+
+
+# ---------------------------------------------------------------------------
+# System URIs compared by the system they identify (§5.1)
+# ---------------------------------------------------------------------------
+
+DEV = "http://localhost:8080/systems/c4ller"
+
+
+def test_system_uris_are_compared_by_the_did_they_name():
+    """An http development base and the https URL derived from a DID are one system;
+    nothing looser matches: another host, port, path, a query, fragment, user
+    information, or anything that is not an http(s) URL."""
+    for same in (
+        DEV,
+        "https://localhost:8080/systems/c4ller",
+        "HTTPS://LocalHost:8080/systems/c4ller/",
+        "http://localhost:8080/systems/c4%6Cler",
+    ):
+        assert same_system(DEV, same) and same_system(same, DEV), same
+    for other in (
+        "https://localhost:8081/systems/c4ller",
+        "https://localhost/systems/c4ller",
+        "https://127.0.0.1:8080/systems/c4ller",
+        "https://localhost:8080/systems/other",
+        "https://localhost:8080/systems/c4ller/x",
+        "https://localhost:8080/base/systems/c4ller",
+        "https://localhost:8080/systems/c4ller?x=1",
+        "https://localhost:8080/systems/c4ller#k1",
+        "https://user@localhost:8080/systems/c4ller",
+        "ftp://localhost:8080/systems/c4ller",
+        "did:web:localhost%3A8080:systems:c4ller",
+        "localhost:8080/systems/c4ller",
+        "",
+        None,
+    ):
+        assert not same_system(DEV, other) and not same_system(other, DEV), other
+    assert not same_system("not a uri", "not a uri")
+
+
+def _with_context(raw: dict[str, Any], system_uri: str, task_id: str) -> dict[str, Any]:
+    changed = json.loads(json.dumps(raw))
+    changed["atp_metadata"]["context"] = {
+        "invoked_by": {"system_uri": system_uri, "task_id": task_id}
+    }
+    return changed
+
+
+def test_step_13_for_an_unsigned_request_compares_systems_by_did():
+    caller_task = new_task_id()
+    request = build_request_context(caller_task, requester_system_uri=DEV)
+    invocation, context = record_request({"q": 1}, request=request)
+    raw = build_proof(
+        system_uri="https://localhost:8080/systems/callee",
+        task_id=new_task_id(),
+        invocation=invocation,
+        outcome=build_outcome("ok"),
+        ttl_seconds=60,
+        context=context,
+    ).model_dump(mode="json")
+    for same in ("https://localhost:8080/systems/c4ller", "https://LOCALHOST:8080/systems/c4ller/"):
+        assert check_recorded_context(_with_context(raw, same, caller_task))[0], same
+    for other in (
+        "https://localhost:8081/systems/c4ller",
+        "https://localhost:8080/systems/c4ller?x=1",
+        "https://localhost:8080/systems/other",
+    ):
+        assert not check_recorded_context(_with_context(raw, other, caller_task))[0], other
+
+
+async def test_the_inline_check_compares_systems_by_did(caller, callee):
+    caller_task = new_task_id()
+    request = build_request_context(
+        caller_task, requester_system_uri="https://localhost:8080/systems/c4ller"
+    )
+    invocation, context = record_request({"q": "x"}, request=request)
+    proof = build_proof(
+        system_uri=callee.system_uri,
+        task_id=new_task_id(),
+        invocation=invocation,
+        outcome=build_outcome({"answer": 42}),
+        ttl_seconds=3600,
+        system_type="toolbox",
+        context=context,
+    )
+    sketch = proof.to_sketch()
+    for same in (DEV, "https://LocalHost:8080/systems/c4ller/"):
+        ok, _ = check_answer_context(sketch, caller_system_uri=same, caller_task_id=caller_task)
+        assert ok, same
+    for other in ("http://localhost:8081/systems/c4ller", DEV + "?x=1", DEV + "/x"):
+        ok, _ = check_answer_context(sketch, caller_system_uri=other, caller_task_id=caller_task)
+        assert not ok, other
+
+
+async def test_the_omission_check_finds_a_listing_by_the_system_it_names(caller, callee, exchange):
+    """The caller lists the callee's Task under another form of its System URI: the same
+    system (§5.1), so listed; a Task of the same id under another system is not."""
+    caller_task, own = await served(caller, callee, signed=True)
+    other_form = callee.system_uri.replace("https://", "HTTPS://", 1) + "/"
+    await caller.record(
+        caller_task, "q", "a", [Dependency(system_uri=other_form, task_id=own.task_id)]
+    )
+    listed = await callee.client.check_omission(caller.system_uri, caller_task, own.task_id)
+    assert listed.state == "listed"
+    second_task, second = await served(caller, callee, signed=True)
+    await caller.record(
+        second_task,
+        "q",
+        "a",
+        [Dependency(system_uri="https://exchange.test/systems/elsewhere", task_id=second.task_id)],
+    )
+    check = await callee.client.check_omission(caller.system_uri, second_task, second.task_id)
+    assert check.state == "omitted"
+
+
+async def test_a_token_call_is_listed_only_under_the_construct_s_system(callee, exchange):
+    """§9.2 step 13: the Construct's Task must list the challenged Task itself, the same
+    Task id under another system does not count."""
+    construct = callee
+    r = new_task_id()
+    call = token_call_proof(construct.system_uri, r).model_dump(mode="json")
+    reader = (await Participant("reader2", "agent").register()).client
+    await construct.record(
+        r,
+        "R",
+        "answer",
+        [
+            Dependency(
+                system_uri="https://exchange.test/systems/elsewhere",
+                task_id=call["atp_metadata"]["task_id"],
+            )
+        ],
+        source="construct",
+    )
+    assert not (await reader.check_token_call_listing(call))[0]
+
+
+def test_a_record_of_another_system_type_shaped_like_a_token_call_is_not_one():
+    raw = token_call_proof("https://exchange.test/systems/k", new_task_id()).model_dump(mode="json")
+    assert is_token_call_record(raw)
+    raw["atp_metadata"]["system_type"] = "agent"
+    assert not is_token_call_record(raw)
+    assert not check_recorded_context(raw)[0]

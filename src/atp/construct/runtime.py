@@ -158,6 +158,7 @@ from atp.core.identity import (
     ExchangeResolver,
     did_from_system_uri,
     same_principal,
+    same_system,
     split_did_url,
     system_uri_from_did,
 )
@@ -752,12 +753,8 @@ def _tool(tool: Any) -> dict[str, Any] | None:
 
 
 def _same_system(a: str | None, b: str | None) -> bool:
-    if not a or not b:
-        return False
-    try:
-        return same_principal(did_from_system_uri(a), did_from_system_uri(b))
-    except ValueError:
-        return False
+    """System URIs compared by the system they identify (§5.1, ``same_system``)."""
+    return same_system(a, b)
 
 
 def _integrity_of(dependency: Dependency | None) -> str | None:

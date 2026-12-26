@@ -52,6 +52,7 @@ from atp.core.identity import (
     RegisteredKey,
     did_from_system_uri,
     parse_key_list,
+    same_system,
     sign_key_proof,
 )
 from atp.core.keys import Signer, registration_entry
@@ -1304,7 +1305,7 @@ class ATPClient:
         if commit is not None:
             listed = any(
                 d.task_id == own_task_id
-                and (own_uri is None or d.system_uri is None or d.system_uri == own_uri)
+                and (own_uri is None or d.system_uri is None or same_system(d.system_uri, own_uri))
                 for d in commit.proof_sketch.dependencies
             )
             if listed:
@@ -1358,7 +1359,11 @@ class ATPClient:
             commit = await self.get_commit_by_system_and_task(system_id, invoker["task_id"])
         except ATPNotFoundError:
             return True, "The Construct's Task the context names is not committed yet"
-        if any(d.task_id == task_id for d in commit.proof_sketch.dependencies):
+        system_uri = (proof.get("atp_metadata") or {}).get("system_uri")
+        if any(
+            d.task_id == task_id and same_system(d.system_uri, system_uri)
+            for d in commit.proof_sketch.dependencies
+        ):
             return True, "The Construct's Task lists the call"
         return False, "The Construct's Task the context names does not list the call (§9.2)"
 

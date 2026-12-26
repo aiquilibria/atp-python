@@ -70,6 +70,30 @@ def did_from_system_uri(system_uri: str) -> str:
     return ":".join([DID_WEB_PREFIX + host, *segments])
 
 
+def same_system(a: Any, b: Any) -> bool:
+    """
+    Whether two System URIs identify the same system (spec §5.1): compared by the
+    did:web DID each names (§4.6), not as strings, so that the https URL derived from a
+    DID matches the System URI of an Exchange reached at an http:// base, as in
+    development. Each must be an http or https URL with a host and no user information,
+    query, or fragment; anything else identifies no system and matches nothing.
+    """
+    x, y = _system_did(a), _system_did(b)
+    return x is not None and x == y
+
+
+def _system_did(system_uri: Any) -> str | None:
+    if not isinstance(system_uri, str) or "#" in system_uri or "?" in system_uri:
+        return None
+    try:
+        parts = urlsplit(system_uri)
+        if parts.scheme.lower() not in ("http", "https") or "@" in parts.netloc:
+            return None
+        return did_from_system_uri(system_uri)
+    except ValueError:
+        return None
+
+
 def split_did_url(did_url: str) -> tuple[str, str | None]:
     """Split a DID URL into its DID and fragment (``did:web:…#k1`` → ``did:web:…``, ``k1``)."""
     did, _, fragment = did_url.partition("#")

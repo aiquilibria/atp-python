@@ -29,7 +29,7 @@ from atp.core.hashing import (
     hash_with_prefix,
     proof_hash_formula,
 )
-from atp.core.identity import did_from_system_uri, split_did_url, system_uri_from_did
+from atp.core.identity import same_system, split_did_url, system_uri_from_did
 from atp.core.models import ProofSketch, check_classification
 from atp.core.parts import UCAN_INVOCATION
 from atp.core.ucan import decode_invocation
@@ -215,17 +215,15 @@ def is_token_call_record(proof: dict[str, Any]) -> bool:
 
 
 def _same_did(system_uri: Any, other: Any) -> bool:
-    try:
-        return did_from_system_uri(str(system_uri)) == did_from_system_uri(str(other))
-    except ValueError:
-        return False
+    """System URIs compared by the system they identify (§5.1, ``same_system``)."""
+    return same_system(system_uri, other)
 
 
 def check_recorded_context(proof: dict[str, Any]) -> tuple[bool, str]:
     """
     §9.2 step 13, as far as the Proof alone decides it: the context names the caller
-    the recorded request identifies (``context_of_recorded_request``; for a signed
-    request, a System URI is compared by the DID it names). For a Construct's Task for
+    the recorded request identifies (``context_of_recorded_request``; System URIs are
+    compared by the DID each names, §5.1). For a Construct's Task for
     a call made with a token, the context names the Construct's own system; that the
     Construct's Task it names lists the challenged Task is checked against that Task's
     commitment (``token_call_invoker``, ``ATPClient.check_token_call_listing``). A
@@ -256,13 +254,8 @@ def check_recorded_context(proof: dict[str, Any]) -> tuple[bool, str]:
     want = expected["invoked_by"]
     if invoked_by.get("task_id") != want["task_id"]:
         return False, "The context names another Task than the recorded request (spec §9.2)"
-    signed = _recorded_signed_request(proof) is not None
-    same = (
-        _same_did(invoked_by.get("system_uri"), want["system_uri"])
-        if signed
-        else invoked_by.get("system_uri") == want["system_uri"]
-    )
-    if not same:
+    # Signed or unsigned, a System URI is compared by the DID it names (§5.1).
+    if not _same_did(invoked_by.get("system_uri"), want["system_uri"]):
         return False, "The context names another system than the recorded request (spec §9.2)"
     return True, "The context names the caller the recorded request identifies"
 

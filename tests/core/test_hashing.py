@@ -495,7 +495,12 @@ class TestProofHashFormula:
         "context",
         [
             {},
-            {"invoked_by": {"system_uri": "https://x/systems/a", "task_id": "t"}},
+            {
+                "invoked_by": {
+                    "system_uri": "https://x/systems/a",
+                    "task_id": "4a7d1c2e-8b3f-4e6a-9c5d-2f1e0b9a8c7d",
+                }
+            },
         ],
     )
     def test_closed_context_accepted(self, context):
@@ -511,6 +516,26 @@ class TestProofHashFormula:
             {"invoked_by": {"system_uri": "https://x/systems/a", "task_id": "t", "x": 1}},
             {"invoked_by": {"system_uri": "https://x/systems/a", "task_id": "t"}, "other": 1},
             {"caller": "x"},
+            # invoked_by.task_id is the id of the caller's Task, a version 4 UUID (§5.1)
+            {"invoked_by": {"system_uri": "https://x/systems/a", "task_id": "t"}},
+            {
+                "invoked_by": {
+                    "system_uri": "https://x/systems/a",
+                    "task_id": "4A7D1C2E-8B3F-4E6A-9C5D-2F1E0B9A8C7D",
+                }
+            },
+            {
+                "invoked_by": {
+                    "system_uri": "https://x/systems/a",
+                    "task_id": "4a7d1c2e8b3f4e6a9c5d2f1e0b9a8c7d",
+                }
+            },
+            {
+                "invoked_by": {
+                    "system_uri": "https://x/systems/a",
+                    "task_id": "4a7d1c2e-8b3f-1e6a-9c5d-2f1e0b9a8c7d",
+                }
+            },
         ],
     )
     def test_context_outside_the_closed_set_refused(self, context):
