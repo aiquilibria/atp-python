@@ -602,3 +602,25 @@ def test_construct_unit_names_its_conversation_inputs(host: HostUnderTest) -> No
     ):
         r = host.admin("PUT", f"/orgs/{ORG}/constructs/g2", {**base, **extra})
         assert r.status_code == status, (extra, r.text)
+
+
+def test_settings_from_env() -> None:
+    """The host's environment sets each Construct's timings; the agent's commit bound
+    is 300 s by default and never more."""
+    from atp.construct.host_local import settings_from_env
+
+    default = settings_from_env({})
+    assert (default.hold_seconds, default.poll_seconds, default.agent_commit_seconds) == (
+        5.0,
+        0.25,
+        300.0,
+    )
+    short = settings_from_env(
+        {"ATP_AGENT_COMMIT_SECONDS": "20", "ATP_POLL_SECONDS": "0.5"}, "x.compat.localhost"
+    )
+    assert (short.agent_commit_seconds, short.poll_seconds, short.lenient_hosts) == (
+        20.0,
+        0.5,
+        ("x.compat.localhost",),
+    )
+    assert settings_from_env({"ATP_AGENT_COMMIT_SECONDS": "900"}).agent_commit_seconds == 300.0

@@ -168,6 +168,7 @@ ATP_HOST_ADMIN_TOKEN=… uv run --extra serve atp-construct-host serve \
 | | `ATP_HOST_ADMIN_TOKEN` | The admin API's bearer token; unset turns the API off |
 | | `ATP_CONSOLE_URL` | The console, passed to each Construct whose unit names none |
 | | `ATP_POLL_SECONDS`, `ATP_HOLD_SECONDS`, `ATP_STREAM_LEASE_SECONDS` | Passed to every Construct, as the cloud release's environment |
+| | `ATP_AGENT_COMMIT_SECONDS` | How long a request waits for the commit of the Task an agent's answer names before the Construct records the answer and files the finding (§8.2); at most 300, the default. A shorter bound is for tests |
 
 The process serves plain HTTP: TLS 1.3 with X25519MLKEM768 ends in front of it.
 

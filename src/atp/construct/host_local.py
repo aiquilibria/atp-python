@@ -78,7 +78,13 @@ from atp.construct.local import (
     LocalScheduler,
     SQLiteKeyValueStore,
 )
-from atp.construct.runtime import EVENT, Construct, Settings, routes_from_config
+from atp.construct.runtime import (
+    AGENT_COMMIT_SECONDS,
+    EVENT,
+    Construct,
+    Settings,
+    routes_from_config,
+)
 from atp.core.client import ATPClient
 from atp.core.config import ATPConfig
 from atp.core.hashing import canonical_timestamp
@@ -449,6 +455,21 @@ class ConstructRuntime:
         return await self.construct.handle_event(event)
 
 
+def settings_from_env(env: Any, lenient: str = "") -> Settings:
+    """A Construct's settings from the host's environment (LOCAL.md, "Running it"):
+    ``ATP_HOLD_SECONDS``, ``ATP_STREAM_LEASE_SECONDS``, ``ATP_POLL_SECONDS``, and
+    ``ATP_AGENT_COMMIT_SECONDS``, how long a request waits for the commit of the Task
+    an agent's answer names before ``R`` records the answer and files the finding
+    (§8.2; at most 300 s, which is also the default: a shorter bound is for tests)."""
+    return Settings(
+        lenient_hosts=(lenient,) if lenient else (),
+        hold_seconds=float(env.get("ATP_HOLD_SECONDS", "5")),
+        stream_lease_seconds=float(env.get("ATP_STREAM_LEASE_SECONDS", "900")),
+        poll_seconds=float(env.get("ATP_POLL_SECONDS", "0.25")),
+        agent_commit_seconds=float(env.get("ATP_AGENT_COMMIT_SECONDS", str(AGENT_COMMIT_SECONDS))),
+    )
+
+
 def build_runtime(
     org_dir: Path,
     construct_id: str,
@@ -497,12 +518,7 @@ def build_runtime(
         scheduler=scheduler,
         # Local servers need a process on the principal's computer: refused here.
         routes=routes_from_config(json.loads(conf.get("routes") or "[]"), local_servers=False),
-        settings=Settings(
-            lenient_hosts=(lenient,) if lenient else (),
-            hold_seconds=float(os.environ.get("ATP_HOLD_SECONDS", "5")),
-            stream_lease_seconds=float(os.environ.get("ATP_STREAM_LEASE_SECONDS", "900")),
-            poll_seconds=float(os.environ.get("ATP_POLL_SECONDS", "0.25")),
-        ),
+        settings=settings_from_env(os.environ, lenient),
         proof_prefix=f"proofs/{construct_id}/",
     )
     return ConstructRuntime(
@@ -1805,5 +1821,6 @@ __all__ = [
     "OrgFiles",
     "PersistentScheduler",
     "build_runtime",
+    "settings_from_env",
     "main",
 ]
