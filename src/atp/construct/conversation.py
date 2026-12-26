@@ -1126,7 +1126,8 @@ class Conversations:
             "error": checked["error"] if checked["answer"] is None else None,
             "commit": "green" if checked["committed"] else "amber",
             "uncommitted": checked["uncommitted"],
-            "turn": n if checked["answered"] else None,
+            # 1 when R lists the agent's Task (HOSTED.md): R invokes the agent once.
+            "turn": 1 if checked["answered"] else None,
         }
         if checked["answered"] and checked["answer"] is None and not checked["content"]:
             done["error"] = TURN_NOT_KEPT

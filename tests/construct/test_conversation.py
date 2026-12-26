@@ -764,7 +764,9 @@ async def test_one_task_per_request_committed_when_the_answer_is_verified(
     _, events = await page.turn("after that", conversation_id)
     view = last_view(events)
     assert [i["kind"] for i in view["items"]] == ["turn", "turn"]
-    assert [t["turn"] for t in turns_of(view)] == [1, 2]
+    # `turn` is 1 when R lists the agent's Task (HOSTED.md): each R invokes the agent once.
+    assert [t["turn"] for t in turns_of(view)] == [1, 1]
+    assert [t["n"] for t in turns_of(view)] == [1, 2]
     record = world.kv.get(conv.CONVERSATION_KEY + conversation_id).value
     r2 = record["requests"][1]["task_id"]
     assert world.construct.task_record(r2)["continues"] == r1
@@ -945,7 +947,7 @@ async def test_a_turn_the_agent_did_not_commit_shows_the_answer_r_records(
     (first, second) = turns_of(view)
     assert first["integrity"] == "green" and first["turn"] == 1
     assert second["uncommitted"] and second["integrity"] == "red"
-    assert second["commit"] == "green" and second["turn"] == 2
+    assert second["commit"] == "green" and second["turn"] == 1
     assert second["answer"] == "Echo: two [nocommit]"
     assert not view["flagged"]
     [uncommitted] = standin.uncommitted
