@@ -903,7 +903,12 @@ async def test_caller_uncommitted_by_the_end_of_retention_counts_as_missing(
     assert at == pytest.approx(clock() + 60, abs=5) and event["attempt"] == 2
     assert exchange.assessments == []
 
-    clock.advance(used_at + 3600 - clock())  # the agent's registered proof_ttl_seconds
+    # The agent's registered proof_ttl_seconds, which is also the Construct's: the call's
+    # Proof, the finding's evidence, expires just after the window ends (it was stored
+    # after used_at). The clock stops there, so that the time the check takes does not
+    # carry it past that expiry.
+    clock.freeze()
+    clock.advance(used_at + 3600 - clock())
     await gateway.scheduler.run_due()
     [finding] = exchange.assessments
     assert (finding["assessed_task_id"], finding["assessment"]) == (never, "compromised")

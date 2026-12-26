@@ -42,12 +42,17 @@ class Clock:
 
     def __init__(self) -> None:
         self.offset = 0.0
+        self.frozen: float | None = None
 
     def __call__(self) -> float:
-        return time.time() + self.offset
+        return (self.frozen if self.frozen is not None else time.time()) + self.offset
 
     def advance(self, seconds: float) -> None:
         self.offset += seconds
+
+    def freeze(self) -> None:
+        """Stop the wall clock where it is (``advance`` still moves it)."""
+        self.frozen = time.time()
 
 
 @pytest.fixture
