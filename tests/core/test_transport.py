@@ -267,7 +267,7 @@ def _python_server(certificate, groups: str):
             try:
                 with context.wrap_socket(raw, server_side=True) as tls:
                     chosen.append(tls.group())
-            except (ssl.SSLError, OSError):
+            except ssl.SSLError, OSError:
                 chosen.append(None)
 
     threading.Thread(target=serve, daemon=True).start()

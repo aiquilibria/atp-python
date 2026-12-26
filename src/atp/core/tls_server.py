@@ -252,7 +252,7 @@ async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> N
         while data := await reader.read(65536):
             writer.write(data)
             await writer.drain()
-    except (ConnectionError, OSError):
+    except ConnectionError, OSError:
         pass
     finally:
         with contextlib.suppress(Exception):
@@ -276,7 +276,7 @@ class ClientHelloGate:
         try:
             raw, message = await asyncio.wait_for(_read_hello(reader), HELLO_TIMEOUT)
             alert = refusal(parse_client_hello(message), self.lenient)
-        except (ValueError, TimeoutError, asyncio.IncompleteReadError, ConnectionError):
+        except ValueError, TimeoutError, asyncio.IncompleteReadError, ConnectionError:
             writer.close()
             return
         if alert is not None:

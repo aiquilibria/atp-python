@@ -282,7 +282,7 @@ class DirectoryObjectStore:
         lock = self._lock(path)
         try:
             return datetime.fromtimestamp(float((lock or {})["retain_until"]), tz=UTC)
-        except (KeyError, TypeError, ValueError):
+        except KeyError, TypeError, ValueError:
             return None
 
     def _remove(self, path: Path) -> None:

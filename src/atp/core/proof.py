@@ -382,7 +382,7 @@ def is_valid_task_id(task_id: str) -> bool:
     """True when ``task_id`` is a lowercase, hyphenated version 4 UUID (spec §10, §11.5)."""
     try:
         parsed = uuid.UUID(task_id)
-    except (ValueError, TypeError, AttributeError):
+    except ValueError, TypeError, AttributeError:
         return False
     return parsed.version == 4 and str(parsed) == task_id
 

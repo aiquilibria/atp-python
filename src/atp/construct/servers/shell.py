@@ -140,7 +140,7 @@ def _descendants(pid: int) -> list[int]:
         listing = subprocess.run(
             [ps, "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=5
         ).stdout
-    except (OSError, subprocess.SubprocessError):
+    except OSError, subprocess.SubprocessError:
         return []
     children: dict[int, list[int]] = {}
     for line in listing.splitlines():

@@ -1070,7 +1070,9 @@ class ATPClient:
         if verified:
             verified, message = check_answer_context(
                 commit.proof_sketch,
-                caller_system_uri=(caller_system_uri or self.system_uri) if caller_task_id else None,
+                caller_system_uri=(caller_system_uri or self.system_uri)
+                if caller_task_id
+                else None,
                 caller_task_id=caller_task_id,
             )
         dependency = Dependency(
@@ -1167,8 +1169,11 @@ class ATPClient:
         task_id = meta.get("responder_task_id") if isinstance(meta, dict) else None
         if not isinstance(system_uri, str) or not isinstance(task_id, str):
             return AnswerCheck(
-                False, "The answer names no Task: recorded as received", None,
-                answer=answer, names_task=False,
+                False,
+                "The answer names no Task: recorded as received",
+                None,
+                answer=answer,
+                names_task=False,
             )
         caller_system_uri = caller_system_uri or self.system_uri
         pending = bool(meta.get("commit_pending")) if isinstance(meta, dict) else False

@@ -88,7 +88,7 @@ class AlertServer:
             try:
                 with self.context.wrap_socket(raw, server_side=True):
                     pass
-            except (ssl.SSLError, OSError):
+            except ssl.SSLError, OSError:
                 pass
             finally:
                 raw.close()

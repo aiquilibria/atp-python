@@ -523,7 +523,7 @@ class SQLiteProofStore(ProofStore):
             logger.debug(f"SQLiteProofStore: retrieved proof for task {task_id}")
             return record
 
-        except (ATPProofExpiredError, ATPStorageError):
+        except ATPProofExpiredError, ATPStorageError:
             raise
         except Exception as exc:
             logger.error(f"SQLiteProofStore: failed to get proof for task {task_id}: {exc}")

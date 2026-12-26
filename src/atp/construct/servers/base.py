@@ -239,7 +239,7 @@ class Server:
                     self._error(None, PARSE_ERROR, "Parse error")
                     continue
                 self.handle(message)
-        except (BrokenPipeError, KeyboardInterrupt):
+        except BrokenPipeError, KeyboardInterrupt:
             pass
         finally:
             if self.on_exit is not None:

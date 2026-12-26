@@ -447,7 +447,9 @@ async def agent_task(agent, gateway, opened, clock, *, uses=1, list_uses=True):
         else []
     )
     # The agent's Task names R, the Task its request was made within (§5.1).
-    context = {"invoked_by": {"system_uri": gateway.construct.system_uri, "task_id": opened.task_id}}
+    context = {
+        "invoked_by": {"system_uri": gateway.construct.system_uri, "task_id": opened.task_id}
+    }
     proof = await agent.record(a_task, "find EU contacts", "Ada", deps, context=context)
     response = {
         "atp_metadata": {"responder_system_uri": agent.system_uri, "responder_task_id": a_task},
@@ -714,12 +716,19 @@ async def test_a_request_that_continues_an_earlier_one_lists_it(gateway, agent, 
     first = await open_crm(gateway, agent, clock)
     with pytest.raises(ValueError, match="not a closed Task"):
         await gateway.construct.open_task(
-            agent_target(agent), "q", [Grant(CRM)], deadline=deadline(clock), continues=first.task_id
+            agent_target(agent),
+            "q",
+            [Grant(CRM)],
+            deadline=deadline(clock),
+            continues=first.task_id,
         )
     a_task, _, response = await agent_task(agent, gateway, first, clock)
     await gateway.construct.close_task(first.task_id, response)
     second = await gateway.construct.open_task(
-        agent_target(agent), "again", [Grant(CRM)], deadline=deadline(clock),
+        agent_target(agent),
+        "again",
+        [Grant(CRM)],
+        deadline=deadline(clock),
         continues=first.task_id,
     )
     b_task, _, response = await agent_task(agent, gateway, second, clock)

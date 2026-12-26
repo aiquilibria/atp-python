@@ -99,9 +99,7 @@ def test_a_post_quantum_client_negotiates_ml_kem(served, certificate) -> None:
     assert _connect(_client(certificate[1]), served) == "X25519MLKEM768"
 
 
-def test_a_classical_only_client_is_refused_with_insufficient_security(
-    served, certificate
-) -> None:
+def test_a_classical_only_client_is_refused_with_insufficient_security(served, certificate) -> None:
     with pytest.raises(ssl.SSLError) as caught:
         _connect(_client(certificate[1], "X25519:secp256r1"), served)
     assert caught.value.reason == "TLSV1_ALERT_INSUFFICIENT_SECURITY"
@@ -153,9 +151,7 @@ def test_the_lenient_host_alone_accepts_classical_key_exchange(certificate) -> N
         thread.join(5)
 
 
-def test_without_the_message_callback_the_groups_still_refuse(
-    certificate, monkeypatch
-) -> None:
+def test_without_the_message_callback_the_groups_still_refuse(certificate, monkeypatch) -> None:
     """The alert needs the ssl message callback; the restricted groups refuse without it."""
     key, cert = certificate
     context = strict_server_context(cert, key)
@@ -168,7 +164,7 @@ def test_without_the_message_callback_the_groups_still_refuse(
         try:
             with context.wrap_socket(raw, server_side=True):
                 pass
-        except (ssl.SSLError, OSError):
+        except ssl.SSLError, OSError:
             pass
 
     threading.Thread(target=serve, daemon=True).start()

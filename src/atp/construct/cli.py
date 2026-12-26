@@ -328,7 +328,7 @@ def public_jwk(config: ConstructConfig, ref: dict[str, Any]) -> VerifyingKey | N
     try:
         jwk = json.loads(config.resolve(ref["path"]).read_text(encoding="utf-8"))
         return VerifyingKey.from_jwk({"kty": "AKP", "alg": jwk["alg"], "pub": jwk["pub"]})
-    except (OSError, ValueError, KeyError, ATPError):
+    except OSError, ValueError, KeyError, ATPError:
         return None
 
 

@@ -581,5 +581,7 @@ def compute_proof_hash(  # type: ignore[misc]
             ("context_hash", context_hash),
         ):
             if value is not None:
-                raise ValueError(f"compute_proof_hash: a v0.2.1 Proof carries no {name} (spec §5.5)")
+                raise ValueError(
+                    f"compute_proof_hash: a v0.2.1 Proof carries no {name} (spec §5.5)"
+                )
     return compute_sha256("|".join(terms))

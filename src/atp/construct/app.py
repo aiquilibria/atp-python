@@ -356,7 +356,7 @@ class ConstructApp:
             return await self._serve_http(request, signed)
         try:
             message = parse_json(request.body)
-        except (ValueError, UnicodeDecodeError):
+        except ValueError, UnicodeDecodeError:
             return _rpc_error(None, PARSE_ERROR, "Parse error")
         if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
             return _json(
@@ -394,7 +394,7 @@ class ConstructApp:
         else:
             try:
                 args = parse_json(request.body) if request.body else {}
-            except (ValueError, UnicodeDecodeError):
+            except ValueError, UnicodeDecodeError:
                 args = None
             if not isinstance(args, dict):
                 return _json(400, {"error": {"code": INVALID_PARAMS, "message": "a JSON object"}})
@@ -440,7 +440,7 @@ class ConstructApp:
         """One attached server's MCP endpoint."""
         try:
             message = parse_json(request.body)
-        except (ValueError, UnicodeDecodeError):
+        except ValueError, UnicodeDecodeError:
             return _rpc_error(None, PARSE_ERROR, "Parse error")
         if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
             return _rpc_error(None, INVALID_REQUEST, "a JSON-RPC 2.0 request", 400)

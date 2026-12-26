@@ -819,7 +819,7 @@ class ArchiveService:
         """Check the body against its uploader; returns the Proof's expiry (seconds)."""
         try:
             proof = json.loads(body.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
+        except ValueError, UnicodeDecodeError:
             proof = None
         metadata = proof.get("atp_metadata") if isinstance(proof, dict) else None
         if not isinstance(metadata, dict):
@@ -883,7 +883,7 @@ class ArchiveService:
             system_id, own = self.challengers.locate(did)
             if own and SYSTEM_ID.match(system_id):
                 return did, system_id
-        except (ValueError, KeyError, TypeError, UCANError, ATPError):
+        except ValueError, KeyError, TypeError, UCANError, ATPError:
             pass
         return self.settings.did, None
 

@@ -362,9 +362,10 @@ async def test_no_commit_remains_pending_after_the_answer(lenient_gateway, excha
     exchange.down = True
     status, answer = await token_call(gateway, opened.access.token)
     use = answer["result"]["_meta"]["_atp_task_id"]
-    assert status == 200 and answer["result"]["_meta"]["atp/response"]["atp_metadata"][
-        "commit_pending"
-    ]
+    assert (
+        status == 200
+        and answer["result"]["_meta"]["atp/response"]["atp_metadata"]["commit_pending"]
+    )
     assert gateway.construct.commit_state(use)["state"] == "pending"
     exchange.down = False
     closed = await gateway.construct.close_task(opened.task_id, {"answer": "done"})

@@ -73,7 +73,7 @@ def algorithm(name: str) -> _Algorithm:
     """Return the parameters of a supported signature algorithm (spec §13.3)."""
     try:
         return _ALGORITHMS[name]
-    except (KeyError, TypeError):
+    except KeyError, TypeError:
         raise ATPKeyError(
             f"Unsupported signature algorithm {name!r}; ATP v0.3 uses {', '.join(_ALGORITHMS)}"
         ) from None
@@ -101,7 +101,7 @@ def b64url_decode(text: str) -> bytes:
         data = base64.b64decode(
             raw.replace(b"-", b"+").replace(b"_", b"/") + b"=" * (-len(raw) % 4), validate=True
         )
-    except (UnicodeEncodeError, binascii.Error, ValueError):
+    except UnicodeEncodeError, binascii.Error, ValueError:
         raise ATPKeyError("Malformed base64url") from None
     if b64url_encode(data) != text:
         raise ATPKeyError("Non-canonical base64url")
@@ -151,7 +151,7 @@ class VerifyingKey:
             return False
         try:
             params.public_cls.from_public_bytes(self.public_bytes).verify(bytes(signature), message)
-        except (InvalidSignature, ValueError):
+        except InvalidSignature, ValueError:
             return False
         return True
 

@@ -125,7 +125,7 @@ def verify_countersignature(
     try:
         signed_at = parse_timestamp(cataloged_at)
         sig_bytes = b64url_decode(sig)
-    except (ATPKeyError, ValueError, AttributeError):
+    except ATPKeyError, ValueError, AttributeError:
         return False
     message = countersignature_message(
         commit_id, task_id, system_id, proof_hash, cataloged_at

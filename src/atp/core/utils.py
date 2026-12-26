@@ -52,9 +52,7 @@ logger = logging.getLogger(__name__)
 # Set by ATPTaskContext.__aenter__, reset in __aexit__.
 # ATPClientSession reads this to auto-register MCP tool-call proofs as
 # dependencies on the active task without any explicit plumbing in the agent.
-_current_atp_task: ContextVar[ATPTaskContext | None] = ContextVar(
-    "_current_atp_task", default=None
-)
+_current_atp_task: ContextVar[ATPTaskContext | None] = ContextVar("_current_atp_task", default=None)
 
 T = TypeVar("T")
 
@@ -188,9 +186,7 @@ class ATPTaskContext:
         system_uri = self.client._system_uris.get(system_id, f"{exchange_url}/systems/{system_id}")
         system_type = self.client._system_types.get(system_id, "agent")
 
-        invocation, context = record_request(
-            self.query, request=self.request, signed=self.signed
-        )
+        invocation, context = record_request(self.query, request=self.request, signed=self.signed)
         outcome = (
             self._error_outcome if self._error_outcome is not None else build_outcome(self.response)
         )

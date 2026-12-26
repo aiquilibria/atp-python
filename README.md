@@ -131,7 +131,7 @@ identifies no caller gives `{}`.
 ```python
 async with atp_task(client, store, query=q, signed=invocation) as task:
     response = await call_toolbox(q, caller_task_id=task.atp_task_id)
-    check = await task.receive_answer(response)   # spec §8.2
+    check = await task.receive_answer(response)  # spec §8.2
     task.set_response(answer_from(response))
 ```
 
@@ -151,8 +151,12 @@ listed it (§9.5), once the caller's Task is committed:
 
 ```python
 result = await client.check_omission(
-    caller_system_uri, caller_task_id, own_task_id,
-    evidence=own_proof, signed=True, served_at=served_at,
+    caller_system_uri,
+    caller_task_id,
+    own_task_id,
+    evidence=own_proof,
+    signed=True,
+    served_at=served_at,
 )
 result.state  # "listed", "pending", "omitted", or "unreadable"; result.reported
 ```
@@ -298,7 +302,9 @@ construct = Construct(
         # A whole MCP server that is not ATP-compliant: proxied with a held credential.
         Route("/crm", McpProxy("https://crm.internal/mcp", secret="crm")),
         # An ATP-compliant Toolbox: linked; its Task becomes a dependency of the Construct's Task for the call.
-        Route("/kb", Link("https://kb.example.com/mcp", did="did:web:…:systems:kb1", transport="mcp")),
+        Route(
+            "/kb", Link("https://kb.example.com/mcp", did="did:web:…:systems:kb1", transport="mcp")
+        ),
     ],
 )
 await construct.start("gateway", url="https://gateway.example.com/")
@@ -385,7 +391,9 @@ never issued a token. For any other agent the principal may choose token access:
 ```python
 opened = await construct.open_task(
     AgentTarget(token=TokenAccess("Support bot", lenient=False), url="https://bot.example/run"),
-    {"q": "…"}, [Grant("/crm", pol=[["==", ".name", "getContact"]])], deadline=deadline,
+    {"q": "…"},
+    [Grant("/crm", pol=[["==", ".name", "getContact"]])],
+    deadline=deadline,
 )
 opened.access  # IssuedToken: token, label, lenient, expires_at, endpoints, lenient_endpoints
 ```
@@ -687,10 +695,12 @@ open Task.
 
 ```python
 closed = await construct.run_task(agent, "Summarize our EU accounts", grants, deadline=deadline)
-later = await construct.run_task(agent, "And the US?", grants, deadline=deadline,
-                                 continues=closed.task_id)   # R' lists R first
-async for line in construct.run_task_stream(agent, "…", grants, deadline=deadline,
-                                            continues=later.task_id):
+later = await construct.run_task(
+    agent, "And the US?", grants, deadline=deadline, continues=closed.task_id
+)  # R' lists R first
+async for line in construct.run_task_stream(
+    agent, "…", grants, deadline=deadline, continues=later.task_id
+):
     ...  # {"opened"}, {"message"} for each message of the answer, then the final line
 ```
 
