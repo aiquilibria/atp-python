@@ -1216,3 +1216,50 @@ async def test_a_request_whose_commit_waits_is_amber_then_green(
     (turn,) = turns_of(again)
     assert (turn["commit"], turn["integrity"]) == ("green", "green")
     assert turn["answer"] == "Echo: hello bot"
+
+
+async def test_a_held_call_is_listed_compromised_by_the_agent_which_commits(
+    world, clock, platform, standin
+):
+    """The commit of the call's Task is held (hold and release, §8.5): the Construct answers
+    the call marked commit_pending, and the ATP agent treats it as an answer whose commit
+    cannot be read (§8.1, §8.2): after its bound it records the answer as received, lists
+    the call's Task with Integrity compromised, and commits its own Task, which the
+    Exchange accepts (§8.4, §11.5: the one dependency on an uncommitted Task). Once the
+    Exchange takes the Construct's commits, the call's Task and R are committed, R
+    listing the agent's Task as verified."""
+    standin.answer_commit_seconds = 0.1
+    commit = platform._commit
+    held = {"on": True}
+
+    def holding(body):
+        construct = body["system_id"] == world.construct.system_id
+        if held["on"] and construct and body["proof"]["atp_metadata"].get("context"):
+            return httpx.Response(503, json={"error": "unavailable"})
+        return commit(body)
+
+    platform._commit = holding
+    page = await opened(world, clock)
+    _, events = await page.turn("note this")
+    conversation_id = last_view(events)["id"]
+    r = world.kv.get(conv.CONVERSATION_KEY + conversation_id).value["requests"][0]["task_id"]
+    [call_task] = [u["task_id"] for u in world.construct.task_record(r)["uses"]]
+    assert platform.sketch(world.construct.system_id, call_task) is None
+    proof = await world.construct.proofs.get_record(r)
+    agent_task = proof["outcome"]["result"]["response"]["atp_metadata"]["responder_task_id"]
+    agent_sketch = platform.sketch(standin.client.system_id, agent_task)
+    assert agent_sketch is not None  # committed, not refused, not held
+    [dep] = agent_sketch["dependencies"]
+    assert dep["task_id"] == call_task
+    assert dep["evaluations"][0]["evaluation_result"] == "compromised"
+    assert "dependency on an uncommitted Task" not in platform.rejected
+    held["on"] = False
+    for _ in range(10):  # the scheduled retries: the call's Task, then R
+        clock.advance(60)
+        await world.scheduler.run_due()
+        if world.construct.is_committed(r):
+            break
+    assert platform.sketch(world.construct.system_id, call_task) is not None
+    [agent_dep] = platform.sketch(world.construct.system_id, r)["dependencies"]
+    assert agent_dep["task_id"] == agent_task
+    assert agent_dep["evaluations"][0]["evaluation_result"] == "verified"

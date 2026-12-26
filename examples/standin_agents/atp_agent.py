@@ -237,8 +237,10 @@ class StandinAtpAgent:
         result = answer.get("result")
         if not isinstance(result, dict):
             return None, f"the tool call failed: {answer.get('error')}"
+        # The whole JSON-RPC response, as received: recorded as such if its commit cannot be
+        # read (§8.2, outcome.received).
         check = await self.client.receive_answer(
-            result, caller_task_id=task_id, wait_seconds=self.answer_commit_seconds
+            answer, caller_task_id=task_id, wait_seconds=self.answer_commit_seconds
         )
         if not check.verified:
             logger.warning(f"The call's answer: {check.message}")
