@@ -606,6 +606,9 @@ class Conversations:
         self._keys_loader = keys
         self._keys: tuple[float, list[RegisteredKey]] | None = None
         self.running: set[asyncio.Task[Any]] = set()
+        # Requests that ended with R's commit pending: each waits for it, then the view
+        # changes (_await_commit).
+        self._pending: set[asyncio.Task[Any]] = set()
         self._commits: dict[tuple[str, str], Any] = {}
         self._views: dict[str, tuple[int, dict[str, Any]]] = {}
 
@@ -1107,6 +1110,12 @@ class Conversations:
             return {**item, **cached[0]}, cached[1]
         tools = [await self._tool(u, verify=True) for u in uses]
         checked = await self._checked(conversation, entry, record)
+        if not checked["recorded"]:
+            # R's outcome is not stored yet (its record has just closed): the request is
+            # neither answered nor "nothing to commit" yet; not kept in the cache.
+            for t in tools:
+                t.pop("_problem", None)
+            return {**item, "tools": tools}, False
         problems = checked["problems"] + [t.pop("_problem") for t in tools if t.get("_problem")]
         for t in tools:
             t.pop("_problem", None)
@@ -1287,6 +1296,7 @@ class Conversations:
             "error": None,
             "problems": [problem] if problem else [],
             "content": transcript is not None,
+            "recorded": False,
         }
         proof = await construct.proofs.get_record(task_id)
         if proof is None and transcript is None:
@@ -1305,6 +1315,9 @@ class Conversations:
         if proof is None:
             outcome = transcript.get("outcome") if transcript else {}
             outcome = outcome or {}
+        # Whether R's outcome is known yet: R's record closes just before its Proof is
+        # stored and the request's transcript written; until then nothing is decided.
+        result["recorded"] = bool(outcome)
         response = (outcome.get("result") or {}).get("response")
         error = outcome.get("error") if outcome.get("status") == "error" else None
         result["error"] = _request_error(error) if error else None
@@ -1677,17 +1690,20 @@ class Conversations:
             )
         try:
             if final is not None and opened_id is not None:
-                proof = await construct.proofs.get_record(opened_id) or {}
+                proof = await construct.proofs.get_record(opened_id)
+                # R's Proof is stored just before its commit; while that commit waits (the
+                # platform could not be reached, or a call's commit is still held), the
+                # outcome is the one the final event carries, which R records.
+                outcome = proof.get("outcome") if proof is not None else final.get("outcome")
                 self._store_transcript(
                     conversation_id,
                     n,
-                    {
-                        "v": 2,
-                        "task_id": opened_id,
-                        "text": text,
-                        "outcome": proof.get("outcome"),
-                    },
+                    {"v": 2, "task_id": opened_id, "text": text, "outcome": outcome},
                 )
+                if not construct.is_committed(opened_id):
+                    waiter = asyncio.ensure_future(self._await_commit(conversation_id, opened_id))
+                    self._pending.add(waiter)
+                    waiter.add_done_callback(self._pending.discard)
 
             def end(c: dict[str, Any]) -> dict[str, Any]:
                 entries = [
@@ -1706,6 +1722,29 @@ class Conversations:
         except Exception:
             logger.exception(f"Recording request {n} of a conversation failed")
             queue.put_nowait(("end", 0))
+
+    async def _await_commit(self, conversation_id: str, task_id: str) -> None:
+        """A request that ended with ``R``'s commit pending: once ``R`` is committed (in
+        this process; at most the stream lease), the conversation's version changes, so
+        that a page waiting on it shows the request committed."""
+        construct = self.construct
+        wake = construct.listen(task_id)
+        until = time.monotonic() + construct.settings.stream_lease_seconds
+        try:
+            while not construct.is_committed(task_id):
+                remaining = until - time.monotonic()
+                if remaining <= 0:
+                    return
+                try:
+                    await asyncio.wait_for(wake.wait(), timeout=min(POLL_SECONDS * 5, remaining))
+                except TimeoutError:
+                    pass
+                wake.clear()
+            self._update(conversation_id, lambda c: c)
+        except Exception:  # noqa: BLE001 - the view is read again on the next request
+            logger.exception(f"Waiting for the commit of request {task_id} failed")
+        finally:
+            construct.unlisten(task_id, wake)
 
     # -- stop ----------------------------------------------------------------
 

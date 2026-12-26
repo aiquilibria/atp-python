@@ -1165,3 +1165,52 @@ async def test_served_without_a_base_path_the_page_is_under_the_address_path(
     response = await app.handle(HttpRequest("GET", f"/{CID}/conversation/", {}, b""))
     assert response.status == 200 and response.headers["content-type"].startswith("text/html")
     assert app.conversations is not None and app.conversations.config.agents[0].name == "Helpdesk"
+
+
+async def test_a_request_whose_commit_waits_is_amber_then_green(
+    tmp_path, router, platform, services, clock
+):
+    """The platform does not take the commit of the call's Task for a while (it answers
+    429, as at a rate limit), so R's commit waits behind it: when the answer arrives the
+    request shows the answer with amber icons ("not committed yet"), never "nothing to
+    commit"; once R is committed the conversation's version changes and it is green."""
+    bot = StandinTokenAgent(tool=NOTE_TOOL)
+    mount_app(router, BOT_HOST, bot)
+    target = AgentTarget(url=f"https://{BOT_HOST}/", token=TokenAccess("Support bot"))
+    agents = Agents(
+        make_routes(services), [ConversationAgent("Support bot", target, (Grant(NOTES),))]
+    )
+    world = await build(tmp_path, clock, agents)
+    router.mount_asgi(CONSTRUCT_HOST, asgi(world.app))
+    page = await opened(world, clock)
+    commit = platform._commit
+    limited = {"on": True}
+
+    def rate_limited(body):
+        if limited["on"] and body["proof"]["atp_metadata"].get("context"):
+            return httpx.Response(429, json={"error": "Rate limit exceeded"})
+        return commit(body)
+
+    platform._commit = rate_limited
+    _, events = await page.turn("hello bot")
+    view = last_view(events)
+    (turn,) = turns_of(view)
+    assert turn["answer"] == "Echo: hello bot" and turn["error"] is None
+    assert (turn["commit"], turn["integrity"]) == ("amber", "amber")
+    conversation_id = view["id"]
+    task_id = world.kv.get(conv.CONVERSATION_KEY + conversation_id).value["requests"][0]["task_id"]
+    assert not world.construct.is_committed(task_id)
+    limited["on"] = False
+    for _ in range(10):  # the scheduled retries: the call's Task, then R
+        clock.advance(60)
+        await world.scheduler.run_due()
+        if world.construct.is_committed(task_id):
+            break
+    assert world.construct.is_committed(task_id)
+    await asyncio.sleep(0.2)  # the request's waiter sees R committed
+    record = world.kv.get(conv.CONVERSATION_KEY + conversation_id).value
+    assert record["version"] > view["version"]  # a page waiting on the version is woken
+    status, again = await page.json("GET", f"conversations/{conversation_id}", query="known=-1")
+    (turn,) = turns_of(again)
+    assert (turn["commit"], turn["integrity"]) == ("green", "green")
+    assert turn["answer"] == "Echo: hello bot"

@@ -726,7 +726,7 @@ def _forward_args(args: dict[str, Any] | None, body: bytes | None) -> dict[str, 
         return args
     try:
         parsed = parse_json(body) if body else {}
-    except (ValueError, UnicodeDecodeError):
+    except ValueError, UnicodeDecodeError:
         return {}
     return parsed if isinstance(parsed, dict) else {}
 
@@ -1316,7 +1316,11 @@ class Construct:
         given), invoke the agent, and close and commit ``R`` on its answer.
         """
         opened = await self.open_task(
-            agent, request, grants, deadline=deadline, continues=continues,
+            agent,
+            request,
+            grants,
+            deadline=deadline,
+            continues=continues,
             classification=classification,
         )
         stream = UseStream(opened.task_id)
@@ -1364,8 +1368,13 @@ class Construct:
         invoked.
         """
         opened = await self.open_task(
-            agent, request, grants, deadline=deadline, continues=continues,
-            classification=classification, principal=principal,
+            agent,
+            request,
+            grants,
+            deadline=deadline,
+            continues=continues,
+            classification=classification,
+            principal=principal,
         )
         if on_open is not None:
             on_open(opened)
@@ -1750,7 +1759,11 @@ class Construct:
         if forwarded.session is not None:
             outcome = {**outcome, "session": forwarded.session}
         proof = self._build(
-            use_id, recorded_invocation, outcome, dependencies, classification,
+            use_id,
+            recorded_invocation,
+            outcome,
+            dependencies,
+            classification,
             context=task_context,
         )
         try:
@@ -2268,8 +2281,7 @@ class Construct:
             # §8.5: R stands for an agent with token access and lists every Task
             # recorded for its calls.
             dependencies.extend(
-                Dependency(system_uri=self.system_uri, task_id=u["task_id"])
-                for u in record["uses"]
+                Dependency(system_uri=self.system_uri, task_id=u["task_id"]) for u in record["uses"]
             )
         if error is None:
             outcome = build_outcome(response)
@@ -2620,9 +2632,11 @@ class Construct:
                 return
             try:
                 self.kv.put(key, value, expect=item.version if item is not None else None)
-                return
             except ConditionFailedError:
                 continue
+            if value.get("state") == COMMITTED:
+                self.notify(task_id)  # a Task committed late (a page that shows it waits)
+            return
 
     def _is_archived(self, task_id: str) -> bool:
         return self.kv.get(ARCHIVED_PREFIX + task_id) is not None
@@ -2699,7 +2713,31 @@ class Construct:
         if not stored:
             await self.proofs.save(proof)
         await self._archive(proof.task_id)
+        waiting = self._own_dependencies_pending(proof)
+        if waiting:
+            # The Exchange refuses a dependency on an uncommitted Task (§8.5): wait for
+            # the Construct's own Tasks it lists, whose commits are still held.
+            self._defer_commit(proof.task_id, waiting, self.settings.retry_initial)
+            return False
         return await self._commit_held(proof)
+
+    def _own_dependencies_pending(self, proof: Proof) -> list[str]:
+        """The Construct's own Tasks ``proof`` lists whose commits are still pending."""
+        out = []
+        for dependency in proof.dependencies:
+            if not _same_system(dependency.system_uri, self.system_uri):
+                continue
+            state = self.commit_state(dependency.task_id)
+            if state is not None and state.get("state") != COMMITTED:
+                out.append(dependency.task_id)
+        return out
+
+    def _defer_commit(self, task_id: str, waiting: list[str], delay: float) -> None:
+        logger.warning(f"Commit of {task_id} waits for the commits of {waiting}")
+        self._set_commit_state(
+            task_id, {"state": PENDING, "error": f"waiting for the commits of {waiting}"}
+        )
+        self._schedule_commit(task_id, delay)
 
     async def _commit(self, proof: Proof) -> None:
         """Commit a Proof Sketch with the system signature (§5.5, §11.6); a repeat is success."""
@@ -2761,6 +2799,11 @@ class Construct:
         proof = await self.proofs.get(task_id)
         if proof is None:
             logger.error(f"Pending commit of {task_id}: its Proof is not stored")
+            return False
+        waiting = self._own_dependencies_pending(proof)
+        if waiting:  # their own retries are scheduled: R commits after them
+            next_delay = min((delay or self.settings.retry_initial) * 2, self.settings.retry_max)
+            self._defer_commit(task_id, waiting, next_delay)
             return False
         try:
             await self._archive_once(task_id)  # store, then commit
