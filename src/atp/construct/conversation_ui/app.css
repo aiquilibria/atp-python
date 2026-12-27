@@ -101,6 +101,8 @@
   --bad-bg:var(--red-50);--bad-line:var(--red-300);--bad-text:var(--red-700);--bad:var(--red-600);--out:var(--red-600);--bad-hover:var(--red-50);
   /* TrustBadge.tsx: text-green-600, text-amber-500, text-red-600 */
   --ok:var(--green-600);--waiting:var(--amber-500);--wrong:var(--red-600);
+  /* text-gray-500: the integrity of a call made with a token, which no other party can verify (neutral) */
+  --neutral:var(--gray-500);
   /* Modal.tsx: the veil bg-gray-500 at 75%; the sheet bg-white, its rule border-gray-200, its foot bg-gray-50 */
   --veil:rgb(107 114 128/.75);--sheet:#fff;--sheet-line:var(--gray-200);--sheet-foot:var(--gray-50);
 }
@@ -133,6 +135,8 @@
   --bad-bg:rgb(127 29 29/.2);--bad-line:var(--red-700);--bad-text:var(--red-300);--bad:var(--red-400);--out:var(--red-300);--bad-hover:rgb(127 29 29/.2);
   /* dark:text-green-400, dark:text-amber-400, dark:text-red-400 */
   --ok:var(--green-400);--waiting:var(--amber-400);--wrong:var(--red-400);
+  /* dark:text-gray-400 */
+  --neutral:var(--gray-400);
   /* dark:bg-black at 75%; dark:bg-brand-950, dark:border-brand-800 */
   --veil:rgb(0 0 0/.75);--sheet:var(--brand-950);--sheet-line:var(--brand-800);--sheet-foot:var(--brand-950);
 }
@@ -229,14 +233,14 @@ button.tools:hover{background:var(--quiet-hover)}
 .icons{display:inline-flex;align-items:center;gap:4px;margin-left:auto}
 .ic{display:inline-flex;width:20px;height:20px;flex:none;align-items:center;justify-content:center}
 .ic svg{width:100%;height:100%}
-.ic.green{color:var(--ok)}.ic.amber{color:var(--waiting)}.ic.red{color:var(--wrong)}.ic.none{color:var(--text-4)}
+.ic.green{color:var(--ok)}.ic.amber{color:var(--waiting)}.ic.red{color:var(--wrong)}.ic.none{color:var(--text-4)}.ic.neutral{color:var(--neutral)}
 .steps{border-left:2px solid var(--line);margin:0 0 12px;padding:2px 0 2px 12px;color:var(--text-2)}
 .step{display:flex;width:100%;gap:8px;align-items:center;padding:2px 0;color:var(--text-2)}
 .step b{font-weight:500;color:var(--text);white-space:nowrap}
 .step code{color:var(--text-3);min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .step .tw{color:var(--text-3);font-size:var(--xs);line-height:var(--xs-line);margin-left:auto;white-space:nowrap}
 .step .ic{margin-left:auto;width:16px;height:16px}
-.step .tw + .ic{margin-left:4px}
+.step .tw + .ic,.step .ic + .ic{margin-left:4px}
 .step.failed b{color:var(--bad)}
 .step.work{color:var(--text-3)}
 /* A block of code: border p-4 text-xs font-mono leading-relaxed */

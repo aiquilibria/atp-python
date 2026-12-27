@@ -588,6 +588,15 @@ async def test_a_conversation_of_several_turns_with_a_tool(world, clock, platfor
     (tool,) = done["tools"]
     assert tool["name"] == "create_note" and tool["server"] == NOTES
     assert tool["state"] == "committed" and tool["kind"] == "carried"
+    # A signed call: verifiable by other parties, so no "integrity" on the tool entry.
+    assert "integrity" not in tool
+    assert all(
+        "integrity" not in t
+        for e, d in events
+        if e == "view"
+        for u in turns_of(d)
+        for t in u["tools"]
+    )
     assert "hello there" in tool["request"] and "noted: hello there" in tool["result"]
     # Only the tool's arguments: never the request context the use records (ids).
     assert "requester_system_uri" not in tool["request"] and "caller_task_id" not in tool["request"]
@@ -976,8 +985,15 @@ async def test_a_conversation_with_an_agent_with_token_access(
     view = last_view(events)
     (turn,) = turns_of(view)
     assert turn["answer"] == "Echo: hello bot" and turn["tools"][0]["state"] == "committed"
-    # R records the answer and is committed when the request ends (no close).
+    # A call made with a token: recorded by the Construct for an agent outside ATP, no
+    # other party can verify it; neutral, while the request runs and once it is done.
+    assert [t["integrity"] for t in turn["tools"]] == ["neutral"]
+    running = [t for e, d in events if e == "view" for u in turns_of(d) for t in u["tools"]]
+    assert running and all(t["integrity"] == "neutral" for t in running)
+    # R records the answer and is committed when the request ends (no close); its
+    # neutral calls change neither its icons nor the conversation's flag.
     assert turn["commit"] == "green" and turn["integrity"] == "green"
+    assert not view["flagged"]
     token = bot.requests[-1].metadata["mcp_servers"][0]["authorization_token"]
     # The token-access shape (§8.5): the call's Task names R; R lists it.
     task_id = world.kv.get(conv.CONVERSATION_KEY + view["id"]).value["requests"][0]["task_id"]

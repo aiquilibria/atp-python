@@ -1162,6 +1162,11 @@ class Conversations:
             "note": None,
             "kind": "carried",
         }
+        if use.get("token") is not None:
+            # A call made with a token (``serve_token`` notes the agent's label in R's
+            # record): recorded by the Construct for an agent outside ATP, so no other
+            # party can verify it (HOSTED.md, "integrity": "neutral").
+            tool["integrity"] = "neutral"
         if state.get("state") not in (COMMITTED, PENDING):
             return tool
         try:

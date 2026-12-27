@@ -232,7 +232,7 @@ that one render serves both.
     "tools": [{"name": "lookup_order", "detail": "A-1001", "server": "Orders", "at": "…",
                "state": "running" | "committed" | "done" | "failed",
                "request": "…", "result": "…" | null, "note": "…" | null,
-               "kind": "carried" | "reported"}],
+               "kind": "carried" | "reported", "integrity": "neutral"}],
     "answer": "…Markdown…" | null, "error": "…" | null, "error_code": "limit_commits",
     "preview": "…" | null, "started_ms": 1797000000000, "seconds": 12 | null,
     "commit": "amber" | "green" | "none", "integrity": "amber" | "green" | "red" | "none",
@@ -252,6 +252,7 @@ that one render serves both.
 | An item's `turn` | Added (also on the desktop): 1 when `R` lists the agent's Task (as the platform's Task tree shows it), `null` for a request with none (nothing to commit, or still working). Not shown |
 | An item's `error_code` | Only the limits of the organization |
 | A tool's `kind` | `carried` for a use the Construct carried (its `state` `committed` once committed: the tool's commit icon); `reported` for a tool the agent reports in its own messages, if its protocol carries them (`state` `done`) |
+| A tool's `integrity` | Added: `neutral` for a call made with a token (an agent with token access, spec v0.3 §8.5), from the Construct's own record of the calls it served with the token, while the call runs and after; absent on every other tool. The Construct recorded the call for an agent outside ATP: its Task's context names the Construct's Task `R`, and `R` lists it among its dependencies, so no other party can verify it. The page shows a gray integrity icon next to the tool's commit icon (which is unchanged), saying "Recorded by the Construct for an agent outside ATP; no other party can verify it." Never amber, never green, and not a problem: it does not change the request's `commit` or `integrity` or the conversation's `flagged`. The desktop serves no token access and sends none |
 | `questions`, `asks`, `folder`, `add_dirs`, `model`, `effort`, `commands`, `runs`, `queued`, `background`, `live` | Omitted (the desktop's: Claude Code's permission prompts and questions, folders, slash commands, the model's choice, messages during a request, tasks in the background) |
 | An item's `images`, `sent`, `begun_by`, `command`, `system`, `quiet`, `credential`, `agent_commit`, `committed_late`; a tool's `provider`, `agent`, `tools`, `text`, `background` | Omitted |
 
@@ -268,7 +269,8 @@ The desktop's conversation, as the console styles it (light or dark as the syste
 - The header: the Construct's name and agent, "Model conversation: the agent's" (or
   "observed"), "Tools: carried", each explained on a click, and "Settings ↗". No conversation
   menu: there is nothing to close.
-- Each request: the request, the tools as they run (each with its commit icon once committed),
+- Each request: the request, the tools as they run (each with its commit icon once committed;
+  a call made with a token also with its gray integrity icon),
   the answer as it is written rendered as Markdown (a preview, replaced by the recorded
   answer), then "▸ N tools · 0:12" with the commit and integrity icons, expandable to each
   tool's request and result. A divider with the time before a request asked after a long

@@ -61,6 +61,10 @@
 //                         "observed" or "reported" (data-provider true) (data-kind carried|reported|observed)
 //   tool-commit           its commit icon, once its use is committed: a carried tool's (a tool of the agent's
 //                         own has none; it is committed with the turn)
+//   tool-integrity        its integrity icon, only for a call made with a token on a hosted Construct's page
+//                         (the tool's integrity "neutral"; data-color neutral, gray): recorded by the Construct
+//                         for an agent outside ATP, which no other party can verify (TOKEN_CALL, its label).
+//                         Neutral is not a problem: it never changes the request's icons or flags the conversation
 //   tool-io               its request and result
 //   icons                 the two icons of a turn (a button)
 //   icon-commit           the commit icon (data-color green|amber|red|none: none when the turn has nothing
@@ -210,6 +214,15 @@ export const AGENT_COMMIT = {
 export const COMMITTED_LATE = 'This Task is committed and verified. It was committed once the platform could be reached again; until then your Construct had recorded the answer in its own Task and filed a finding, as the protocol requires.';
 export const NOT_COMMITTED_YET = 'Not committed yet: the platform could not be reached; it will be committed when it can. What is committed is verified.';
 export const NOTHING_TO_COMMIT = 'Nothing to commit: the request ended before the agent answered. Tools it used are committed.';
+
+// TOKEN_CALL: what the integrity icon of a call made with a token says (a
+// tool with integrity "neutral", HOSTED.md). The Construct recorded the call
+// for an agent outside ATP: its Task names the Construct's own Task of the
+// request, which lists it, so no other party can verify it. Neither amber
+// (nothing is waiting) nor green (no one else verified it); and not a
+// problem: the request's icons and the conversation's flag are the
+// Construct's own result for the request, whatever its tools are.
+export const TOKEN_CALL = 'Recorded by the Construct for an agent outside ATP; no other party can verify it.';
 
 // explain says what the two icons of a request mean, in plain words.
 // item, when given, is the request (uncommitted, agent_commit,
@@ -549,9 +562,11 @@ export function initialModel() {
 const noop = () => {};
 const NO_ACTIONS = new Proxy({}, { get: () => noop });
 
-function icon(kind, color, test) {
+// icon is a commit or integrity icon; label, when given, is what it says
+// (its accessible name and title) in place of its kind and color.
+function icon(kind, color, test, label) {
   const what = kind === 'commit' ? 'Commit' : 'Integrity';
-  return h('span', { class: 'ic ' + color, 'data-test': test, 'data-color': color, role: 'img', 'aria-label': what + ': ' + color }, [
+  return h('span', { class: 'ic ' + color, 'data-test': test, 'data-color': color, role: 'img', 'aria-label': label || what + ': ' + color, title: label || null }, [
     h('svg', { viewBox: ICON_BOX, fill: 'currentColor', 'aria-hidden': 'true' }, [
       h('path', { d: kind === 'commit' ? COMMIT_PATH : INTEGRITY_PATH }),
     ]),
@@ -855,6 +870,7 @@ function toolRow(m, item, tool, path, a) {
     tool.agent && under.length && !open ? h('span', { class: 'tw' }, under.length + (under.length === 1 ? ' tool' : ' tools')) : null,
     open ? h('span', { class: 'tw' }, [tool.server, tool.at ? clockOf(tool.at) : ''].filter(Boolean).join(' · ')) : null,
     tool.state === 'committed' ? icon('commit', 'green', 'tool-commit') : null,
+    tool.integrity === 'neutral' ? icon('integrity', 'neutral', 'tool-integrity', TOKEN_CALL) : null,
     tool.state === 'failed' && !open ? h('span', { class: 'tw' }, 'failed') : null,
   ])];
   if (open) {
