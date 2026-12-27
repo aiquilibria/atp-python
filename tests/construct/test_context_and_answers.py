@@ -478,8 +478,17 @@ async def test_omission_check_with_an_unsigned_request_files_no_finding(caller, 
 
 async def test_omission_check_listed_and_pending(caller, callee, exchange):
     caller_task, own = await served(caller, callee, signed=True)
-    pending = await callee.client.check_omission(caller.system_uri, caller_task, own.task_id)
+    served_at = datetime.now(UTC)
+    pending = await callee.client.check_omission(
+        caller.system_uri, caller_task, own.task_id, served_at=served_at
+    )
     assert pending.state == "pending"
+    # §9.5: keep the evidence until the end of the caller's window (3600 s registered).
+    assert pending.retain_until == served_at + timedelta(seconds=3600)
+    exchange.systems[caller.system_id]["proof_ttl_seconds"] = None
+    unread = await callee.client.check_omission(caller.system_uri, caller_task, own.task_id)
+    assert unread.state == "pending" and unread.retain_until is None
+    exchange.systems[caller.system_id]["proof_ttl_seconds"] = 3600
     await caller.record(
         caller_task, "q", "a", [Dependency(system_uri=callee.system_uri, task_id=own.task_id)]
     )

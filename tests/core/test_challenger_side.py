@@ -254,3 +254,111 @@ async def test_challenge_and_verify_signs_for_the_dependency():
         signed, args={"task_id": TASK_ID}
     )
     assert verified_request.caller_task_id == CALLER_TASK
+
+
+# ---------------------------------------------------------------------------
+# The evidence of a finding (spec v0.3 §5.1, §12.2)
+# ---------------------------------------------------------------------------
+
+
+def _finding(recorded_at: datetime, evidence: str = "sha256:" + "a" * 64, task_id=TASK_ID):
+    """An assessment as read from the Exchange that cites TASK_ID's Proof as evidence."""
+    return {
+        "assessor_system_id": TARGET,
+        "assessor_task_id": task_id,
+        "evidence_hash": evidence,
+        "recorded_at": recorded_at.isoformat().replace("+00:00", "Z"),
+    }
+
+
+@pytest.mark.parametrize(
+    "recorded_ago, expected",
+    [
+        (5, True),  # the finding restarted the window: it ends in 5 s
+        (15, False),  # restarted, and ended 5 s ago
+        (None, False),  # the commitment alone: ended 10 s ago (lenient)
+    ],
+)
+async def test_the_window_counts_the_finding_that_reached_the_task(recorded_ago, expected):
+    """Retention 10 s; committed 20 s ago. A challenger that holds a finding citing the
+    Proof counts its recorded_at; one that does not counts the commitment alone."""
+    now = datetime.now(UTC)
+    client = _client()
+    client.get_system = AsyncMock(return_value=_system(TARGET, ttl=10))
+    client.get_commit_by_system_and_task = AsyncMock(
+        return_value=_commit(timestamp=now - timedelta(seconds=20))
+    )
+    findings = [_finding(now - timedelta(seconds=recorded_ago))] if recorded_ago else None
+    assert await client.committed_within_retention(TARGET, TASK_ID, findings=findings) is expected
+    body = {"jsonrpc": "2.0", "error": {"code": -32002, "message": "expired"}, "id": 1}
+    with _agent_answers(body), pytest.raises(ATPChallengeError) as info:
+        await client.challenge(
+            "https://agent.example.com",
+            TASK_ID,
+            target_system_id=None if findings else TARGET,
+            target_did=f"{X}{TARGET}",
+            findings=findings,
+        )
+    assert info.value.unproducible is expected
+
+
+async def test_a_finding_on_another_task_is_not_counted():
+    now = datetime.now(UTC)
+    client = _client()
+    client.get_system = AsyncMock(return_value=_system(TARGET, ttl=10))
+    client.get_commit_by_system_and_task = AsyncMock(
+        return_value=_commit(timestamp=now - timedelta(seconds=20))
+    )
+    other = _finding(now, task_id=CALLER_TASK)
+    assert await client.committed_within_retention(TARGET, TASK_ID, findings=[other]) is False
+
+
+@pytest.mark.parametrize("recorded_ago, expected", [(5, True), (15, False)])
+async def test_no_answer_within_the_window_is_unproducible(recorded_ago, expected):
+    now = datetime.now(UTC)
+    client = _client()
+    client.get_system = AsyncMock(return_value=_system(TARGET, ttl=10))
+    client.get_commit_by_system_and_task = AsyncMock(
+        return_value=_commit(timestamp=now - timedelta(seconds=20))
+    )
+    real = httpx.AsyncClient
+
+    def refuse(request):
+        raise httpx.ConnectError("connection refused", request=request)
+
+    transport = httpx.MockTransport(refuse)
+    with (
+        patch(
+            "atp.core.client.httpx.AsyncClient",
+            lambda **kwargs: real(transport=transport, **kwargs),
+        ),
+        pytest.raises(ATPNetworkError) as info,
+    ):
+        await client.challenge(
+            "https://agent.example.com",
+            TASK_ID,
+            target_did=f"{X}{TARGET}",
+            findings=[_finding(now - timedelta(seconds=recorded_ago))],
+        )
+    assert info.value.unproducible is expected
+
+
+async def test_the_proof_returned_must_be_the_evidence():
+    """The finding's evidence_hash is the hash of the Proof as stored: a Proof that
+    verifies against its commitment but hashes otherwise is not the evidence."""
+    from atp.core.assessment_signature import evidence_hash
+
+    proof = make_proof(task_id=TASK_ID, system_uri=f"https://exchange.example.com/systems/{TARGET}")
+    raw = proof.model_dump(mode="json")
+    now = datetime.now(UTC)
+    for evidence, expected in [(evidence_hash(raw), True), ("sha256:" + "0" * 64, False)]:
+        client = _client()
+        client.get_commit_by_system_and_task = AsyncMock(return_value=_commit(raw))
+        with _agent_answers({"jsonrpc": "2.0", "result": raw, "id": 1}):
+            _, verified, message = await client.challenge(
+                "https://agent.example.com",
+                TASK_ID,
+                target_did=f"{X}{TARGET}",
+                findings=[_finding(now, evidence)],
+            )
+        assert verified is expected, message

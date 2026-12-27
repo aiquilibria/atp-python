@@ -56,10 +56,12 @@ class ATPChallengeError(ATPQueryError):
         reason: ``error.data.reason`` when given
         unproducible: For -32001/-32002 when the target system is known: ``True``
             if its Proof Sketch for the task is committed and the retention window
-            (sketch timestamp + registered ``proof_ttl_seconds``) has not elapsed —
-            the target cannot produce a Proof it committed to, and the Challenger
-            MAY record Integrity as compromised. ``False`` if not, ``None`` if it
-            could not be determined. Reported only; nothing is assessed automatically.
+            (registered ``proof_ttl_seconds`` after the later of the sketch timestamp
+            and the latest ``recorded_at`` of the findings passed to ``challenge`` that
+            cite the task's Proof, spec §5.1) has not elapsed — the target cannot
+            produce a Proof it committed to, and the Challenger MAY record Integrity as
+            compromised. ``False`` if not, ``None`` if it could not be determined.
+            Reported only; nothing is assessed automatically.
     """
 
     def __init__(
@@ -82,9 +84,18 @@ class ATPVerificationError(ATPError):
 
 
 class ATPNetworkError(ATPError):
-    """Raised when network communication with backend fails."""
+    """
+    Raised when network communication with backend fails.
 
-    pass
+    Attributes:
+        unproducible: Set by ``ATPClient.challenge`` for a target that gave no answer:
+            ``True`` when its Proof Sketch for the task is committed and the retention
+            window has not elapsed (counted from the findings given, spec §12.2), as for
+            ``ATPChallengeError.unproducible``; ``False`` when not; ``None`` when not
+            determined.
+    """
+
+    unproducible: bool | None = None
 
 
 class ATPAuthError(ATPError):

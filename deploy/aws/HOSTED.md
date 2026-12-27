@@ -347,7 +347,12 @@ the Proof (`retained_until` in its record, whose item, and so its DynamoDB TTL
 again: its bytes, and so the `evidence_hash` of the Proof as stored, are unchanged.
 Challenges are answered with the Proof until the later end and `-32002` after. No
 permission is added: `s3:PutObjectRetention` and `dynamodb:PutItem` are already the
-runtime's.
+runtime's. The same move holds the Proof of a Task recorded for a call while the
+omission check of its caller's Task is not settled (spec v0.3 §9.5), when the caller
+registered a longer `proof_ttl_seconds` than the Construct: in steps, each until the
+next run of the check plus `omission_hold_margin_seconds`, never past the end of the
+caller's window plus that margin. Since a `COMPLIANCE` date cannot move earlier, a step
+is never longer than that.
 
 **How a stored Proof is protected.** What follows holds for `Proofs` and, word for
 word, for the [Proof archive's](#storage-encryption-and-permissions) bucket `Archive`:

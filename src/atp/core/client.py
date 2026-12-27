@@ -168,13 +168,52 @@ class OmissionCheck:
     the response arrived for a duplicate, ``409``): the system keeps the Proof it cited
     as evidence at least ``proof_ttl_seconds`` from then (spec v0.3 §5.1,
     ``ProofStore.retain``), and files a finding due at the end of a window before it
-    deletes that Proof.
+    deletes that Proof. ``retain_until``: for ``pending``, the end of the caller's
+    retention window, when it can be read: the system keeps the Proof of its own Task,
+    the evidence of a finding that would be due then, at least until it, or until the
+    caller's Task is committed and checked (spec v0.3 §9.5); ``None`` when the window
+    cannot be read: it is never counted, the Proof is kept for the system's own window
+    only, and the check ends without a finding when that window ends.
     """
 
     state: str
     message: str
     reported: bool = False
     recorded_at: datetime | None = None
+    retain_until: datetime | None = None
+
+
+def _finding_member(finding: Any, name: str) -> Any:
+    if isinstance(finding, dict):
+        return finding.get(name)
+    return getattr(finding, name, None)
+
+
+def evidence_findings(
+    findings: Any, system_id: str | None, task_id: str
+) -> list[tuple[str, datetime]]:
+    """
+    The ``(evidence_hash, recorded_at)`` of each finding that cites the Proof of the
+    Task ``task_id`` of ``system_id`` as evidence (spec v0.3 §5.1, §12.2): an assessment
+    (``AssessmentRecord``, or its JSON object) whose ``assessor_task_id`` is the Task,
+    whose ``assessor_system_id`` is the system (when both are known), and which carries
+    an ``evidence_hash`` and a ``recorded_at``. Other findings are not counted.
+    """
+    out: list[tuple[str, datetime]] = []
+    for finding in findings or ():
+        evidence = _finding_member(finding, "evidence_hash")
+        recorded = _finding_member(finding, "recorded_at")
+        assessor = _finding_member(finding, "assessor_system_id")
+        if _finding_member(finding, "assessor_task_id") != task_id or not evidence:
+            continue
+        if system_id is not None and assessor is not None and assessor != system_id:
+            continue
+        if isinstance(recorded, str):
+            recorded = parse_timestamp(recorded)
+        if not isinstance(recorded, datetime):
+            continue
+        out.append((str(evidence), recorded if recorded.tzinfo else recorded.replace(tzinfo=UTC)))
+    return out
 
 
 def _network_error(message: str, error: httpx.RequestError) -> ATPError:
@@ -1356,8 +1395,18 @@ class ATPClient:
             except ATPError:
                 ttl = None
             start = served_at or datetime.now(UTC)
-            if not isinstance(ttl, int) or datetime.now(UTC) < start + timedelta(seconds=ttl):
-                return OmissionCheck("pending", "The caller's Task is not committed yet")
+            if not isinstance(ttl, int):
+                return OmissionCheck(
+                    "pending",
+                    "The caller's Task is not committed yet, and its retention window cannot "
+                    "be read (spec §9.5: never counted)",
+                )
+            if datetime.now(UTC) < start + timedelta(seconds=ttl):
+                return OmissionCheck(
+                    "pending",
+                    "The caller's Task is not committed yet",
+                    retain_until=start + timedelta(seconds=ttl),
+                )
         if not (signed and evidence is not None):
             return OmissionCheck(
                 "omitted",
@@ -1458,6 +1507,7 @@ class ATPClient:
         assessor_task_id: str | None = None,
         target_system_id: str | None = None,
         target_did: str | None = None,
+        findings: Any = None,
     ) -> tuple[Proof, bool, str]:
         """
         Challenge an ATP-compliant agent to provide proof for a task and verify it.
@@ -1489,6 +1539,18 @@ class ATPClient:
                 whether the target committed the task and is still inside its
                 retention window.
             target_did: The challenged system's DID (spec §4.6).
+            findings: The assessments through which the challenger reached this Task as
+                the evidence of a finding (``AssessmentRecord`` objects, or their JSON
+                objects, as ``get_assessments`` reads them on the Task they assess): each
+                whose ``assessor_task_id`` is ``task_id`` and which carries an
+                ``evidence_hash`` restarted the retention of its Proof (spec v0.3 §5.1).
+                The window is then counted from the latest of their ``recorded_at``; the
+                Proof returned must hash to each ``evidence_hash`` (otherwise it is not
+                the evidence: ``verified`` is false); and a -32001, a -32002, or no
+                answer before the window ends is unproducible (§12.2), after it is not.
+                ``target_system_id`` defaults to their ``assessor_system_id``. Without
+                findings the window is the commitment's alone: lenient by design, it
+                never calls a Proof unproducible before the target's window has ended.
 
         Returns:
             ``(proof, verified, message)`` — always a 3-tuple.
@@ -1497,7 +1559,9 @@ class ATPClient:
         Raises:
             ATPChallengeError: If the target answers with a JSON-RPC error
             ATPQueryError: If the challenge request fails or the proof is unparseable
-            ATPNetworkError: If network communication fails
+            ATPNetworkError: If network communication fails (no answer); its
+                ``unproducible`` is set as for ``ATPChallengeError`` when the target
+                system is known
             ValueError: If neither ``target_system_id`` nor ``target_did`` is given
             RuntimeError: If no system has been registered (challenger identity required)
 
@@ -1515,6 +1579,12 @@ class ATPClient:
             else:
                 logger.warning("❌ %s", msg)
         """
+        if target_system_id is None:
+            for finding in findings or ():
+                if _finding_member(finding, "assessor_task_id") == task_id:
+                    target_system_id = _finding_member(finding, "assessor_system_id")
+                    break
+        cited = evidence_findings(findings, target_system_id, task_id)
         if target_did is None:
             if target_system_id is None:
                 raise ValueError(
@@ -1558,7 +1628,7 @@ class ATPClient:
                     unproducible = None
                     if target_system_id and error_code in (-32001, -32002):
                         unproducible = await self.committed_within_retention(
-                            target_system_id, task_id
+                            target_system_id, task_id, findings=findings
                         )
                         if unproducible:
                             logger.warning(
@@ -1595,6 +1665,14 @@ class ATPClient:
                     return proof, False, "Verification skipped"
 
                 verified, message, definite = await self._verify_raw(raw_proof)
+                # The evidence of a finding is the Proof as stored: it must hash to the
+                # finding's evidence_hash, or the target cannot produce what it cited.
+                if cited and any(hash_evidence(raw_proof) != h for h, _ in cited):
+                    verified, definite = False, True
+                    message = (
+                        "The Proof returned does not hash to the evidence_hash of the "
+                        "finding that cites it: not the evidence (spec §12.2)"
+                    )
 
                 # Auto-report a definite integrity verdict — fire-and-forget.
                 # A failure to report does NOT cause challenge() to raise.
@@ -1627,7 +1705,13 @@ class ATPClient:
                 return proof, verified, message
 
         except httpx.RequestError as e:
-            raise _network_error(f"Network error during challenge: {e}", e) from e
+            error = _network_error(f"Network error during challenge: {e}", e)
+            if isinstance(error, ATPNetworkError) and target_system_id:
+                # No answer: as a -32002 (§12.2).
+                error.unproducible = await self.committed_within_retention(
+                    target_system_id, task_id, findings=findings
+                )
+            raise error from e
         except ATPQueryError:
             # Re-raise our custom exceptions
             raise
@@ -1638,6 +1722,7 @@ class ATPClient:
         self,
         system_id: str,
         task_id: str,
+        findings: Any = None,
     ) -> bool | None:
         """
         Whether ``system_id`` committed ``task_id`` and must still hold its Proof (§12.2).
@@ -1648,10 +1733,14 @@ class ATPClient:
 
         Returns:
             ``True`` if the Proof Sketch is committed and its retention window
-            (sketch ``timestamp`` + the system's registered ``proof_ttl_seconds``)
-            has not elapsed; ``False`` if the task is not committed or the window
-            has elapsed; ``None`` if it cannot be determined (no registered
-            retention window, or the Exchange could not be queried).
+            (the system's registered ``proof_ttl_seconds`` after the later of the sketch
+            ``timestamp`` and the latest ``recorded_at`` of the ``findings`` given that
+            cite the task's Proof as evidence, spec v0.3 §5.1) has not elapsed;
+            ``False`` if the task is not committed or the window has elapsed; ``None``
+            if it cannot be determined (no registered retention window, or the
+            Exchange could not be queried). Without findings the window is the
+            commitment's alone, which never reports ``True`` after the target's window
+            has ended, but may miss a Proof the target was still bound to produce.
         """
         try:
             commit = await self.get_commit_by_system_and_task(system_id, task_id)
@@ -1667,7 +1756,10 @@ class ATPClient:
             return None
         if system.proof_ttl_seconds is None:
             return None
-        retention_ends = commit.proof_sketch.timestamp + timedelta(seconds=system.proof_ttl_seconds)
+        start = commit.proof_sketch.timestamp
+        for _, recorded in evidence_findings(findings, system_id, task_id):
+            start = max(start, recorded)
+        retention_ends = start + timedelta(seconds=system.proof_ttl_seconds)
         return datetime.now(UTC) < retention_ends
 
     async def report_assessment(

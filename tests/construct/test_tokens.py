@@ -552,3 +552,19 @@ def test_lenient_hosts_settings():
         "a.example",
         "b.example",
     )
+
+
+async def test_a_token_call_holds_nothing_for_an_omission_check(lenient_gateway, clock):
+    """Spec v0.3 §9.5: a call made with a token names no caller Task, so no caller
+    window is read and its Task's Proof is kept as §5.1 says, nothing longer."""
+    gateway = lenient_gateway
+    gateway.construct.client.config.proof_ttl_seconds = 30
+    opened = await open_bot(gateway, clock)
+    assert opened.access is not None
+    status, answer = await token_call(gateway, opened.access.token)
+    assert status == 200, answer
+    call_task = answer["result"]["_meta"]["_atp_task_id"]
+    assert await gateway.construct.proofs.retained_until(call_task) is None
+    closed = await gateway.construct.close_task(opened.task_id, None)
+    assert closed.omissions.pending == [] and closed.omissions.checked == []
+    assert await gateway.construct.proofs.retained_until(call_task) is None

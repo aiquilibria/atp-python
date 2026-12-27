@@ -96,6 +96,20 @@ reached is asked again (event ``retain``). A finding that becomes due when a ret
 window ends reads its evidence from the bytes still stored, so it is filed before the
 store's lifecycle removes them.
 
+**The evidence is kept until the omission check is settled** (spec v0.3 §9.5). The
+Proof of a Task recorded for a call is the evidence of a finding that becomes due only
+when the caller's registered retention window ends, which can be after the Construct's
+own. While the check of the caller's Task is not settled, that Proof is held, by the
+same ``retain`` in the store and the archive, in steps: when the call is recorded,
+until ``R``'s deadline (its close runs the check), and each time the check finds the
+caller's Task not committed, until its next run (``omission_recheck_seconds``,
+doubling), never past the end of the caller's window, each plus
+``omission_hold_margin_seconds``. Once the check is settled without a finding, nothing
+more is held. A caller whose ``proof_ttl_seconds`` cannot be read holds nothing: its
+window is never counted, the record is read again at each check, and the check of an
+uncommitted caller Task ends without a finding (``OmissionReport.unreadable``) once the
+Proof's own window ends. Calls made with a token name no caller Task and hold nothing.
+
 The Construct's Tasks use the methods of §5.4: ``R``'s invocation has
 ``trigger.source: "construct"`` and carries the UCAN delegations (or the token's label
 and permitted ``cmd``/``pol``) and the request to the agent as content parts; each call
@@ -508,6 +522,9 @@ class Settings:
             the first interval before checking again; it doubles with each check, up
             to the end of the caller's registered retention window after the call, when
             a Task still uncommitted counts as omitting the call (§9.5).
+        omission_hold_margin_seconds: How long beyond the next run of the omission
+            check the Proof of a Task recorded for a call is held while that check is
+            not settled (§9.5): time for the run to complete.
         classification: The classification of the Construct's own Task ``R``
             (default: ``unclassified``), and, when set, of the Tasks for its calls too (a
             more specific identifier than ``tool-use``).
@@ -552,6 +569,7 @@ class Settings:
     retry_max: float = 300.0
     claim_attempts: int = 64
     omission_recheck_seconds: float = 30.0
+    omission_hold_margin_seconds: float = 60.0
     classification: Capability | None = None
     use_classification: Capability | None = None
     listing_ttl_seconds: float = 300.0
@@ -696,12 +714,16 @@ class ServedUse:
 class OmissionReport:
     """
     The omission check of §9.5: per caller Task, the Tasks recorded for its calls
-    that its committed dependencies omit; and the caller Tasks not yet committed.
+    that its committed dependencies omit; the caller Tasks not yet committed; and those
+    whose check ended without a finding because the caller's ``proof_ttl_seconds``
+    could not be read before the Proofs that would back a finding reached the end of
+    their own window (``unreadable``).
     """
 
     checked: list[str] = field(default_factory=list)
     omitted: dict[str, list[str]] = field(default_factory=dict)
     pending: list[str] = field(default_factory=list)
+    unreadable: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -1618,7 +1640,47 @@ class Construct:
             progress_token=progress_token,
             root_task_id=task_id,
         )
-        return await self._use(task_id, served, context, recorded_invocation, task_context, sink)
+        result = await self._use(task_id, served, context, recorded_invocation, task_context, sink)
+        await self._hold_for_check(task_id, caller)
+        return result
+
+    async def _hold_for_check(self, task_id: str, call: dict[str, Any]) -> None:
+        """
+        Hold the Proof of the Task recorded for a call until the omission check of its
+        caller's Task can have run (spec v0.3 §9.5), when the caller's registered
+        retention window ends after the Proof's own: ``R``'s close runs the check, by
+        ``R``'s deadline, so until the earlier of that deadline and the end of the
+        caller's window, plus ``omission_hold_margin_seconds``. A caller whose
+        ``proof_ttl_seconds`` cannot be read holds nothing.
+        """
+        if not call.get("caller_task_id"):
+            return
+        end = await self._retention_end(call["iss"], float(call["used_at"]))
+        if end is None:
+            return
+        record = self.task_record(task_id)
+        step = end if record is None else min(end, float(record["deadline"]))
+        await self._hold(call["task_id"], step + self.settings.omission_hold_margin_seconds, end)
+
+    async def _hold(self, task_id: str, until: float, window_end: float) -> None:
+        """
+        Keep the Proof of ``task_id``, recorded for a call, until ``until`` (seconds), a
+        step of §9.5, when the caller's window (``window_end``) ends after the Proof's
+        own end of retention and ``until`` is later than that: in the store and the
+        archive (``_keep``). A caller window that ends with the Proof's own needs no
+        hold: the finding then due reads the bytes still stored (``_report_omission``).
+        """
+        data = self.proofs.stored_bytes(task_id)
+        if data is not None:
+            try:
+                own = datetime.fromisoformat(
+                    json.loads(data)["storage"]["expires_at"].replace("Z", "+00:00")
+                ).timestamp()
+            except KeyError, TypeError, ValueError:
+                own = 0.0
+            if window_end <= own or until <= own:
+                return
+        await self._keep(task_id, datetime.fromtimestamp(until, tz=UTC))
 
     def _token(self, token: str, *, lenient: bool) -> tuple[str, dict[str, Any]]:
         """
@@ -2452,12 +2514,33 @@ class Construct:
             if commit is None:
                 used_at = min(float(u.get("used_at", now)) for u in caller_uses)
                 end = await self._retention_end(iss, used_at)
+                margin = self.settings.omission_hold_margin_seconds
+                # The last read of an unreadable window: before the Proofs' own end.
+                last = used_at + self._ttl() - margin
+                if end is None and not unreachable:
+                    # The caller's window cannot be read (§9.5): never counted. Read
+                    # again until the Proofs' own window is about to end; then the
+                    # check ends without a finding, and nothing is held.
+                    if now >= last:
+                        logger.warning(
+                            f"Omission check of {caller_task_id} of {iss}: its retention "
+                            "window cannot be read and the Proofs that would back a finding "
+                            "reach the end of their own; the check ends without a finding (§9.5)"
+                        )
+                        report.unreadable.append(caller_task_id)
+                        continue
                 if not unreachable and end is not None and now >= end:
                     missing = use_ids  # uncommitted by the end of retention (§9.5)
                 else:
                     report.pending.append(caller_task_id)
                     due = now + self.settings.omission_recheck_seconds * 2**attempt
-                    due = min(due, end) if end is not None else due
+                    if end is not None:
+                        due = min(due, max(end, now))
+                        # Held until that next run has completed (§9.5).
+                        for use_id in use_ids:
+                            await self._hold(use_id, due + margin, end)
+                    else:
+                        due = min(due, max(last, now))
                     next_check = due if next_check is None else min(next_check, due)
                     continue
             else:
@@ -2575,6 +2658,12 @@ class Construct:
         """
         recorded_at = recorded_at if recorded_at.tzinfo else recorded_at.replace(tzinfo=UTC)
         until = datetime.fromtimestamp(recorded_at.timestamp() + self._ttl(), tz=UTC)
+        await self._keep(task_id, until)
+        return until
+
+    async def _keep(self, task_id: str, until: datetime) -> None:
+        """Keep the Proof of ``task_id`` at least until ``until``, in the store and the
+        archive, unchanged (an earlier end changes nothing)."""
         try:
             await self.proofs.retain(task_id, until)
         except ATPStorageError as e:
@@ -2583,7 +2672,6 @@ class Construct:
             # Stored, so archived or being archived (store, then commit); a Proof not
             # archived yet is asked for when its upload succeeds (``_archive_once``).
             await self._archive_retain(task_id, until.timestamp(), attempt=0)
-        return until
 
     async def _archive_retain(self, task_id: str, until: float, *, attempt: int) -> bool:
         """Ask the archive to keep the Proof of ``task_id`` until ``until``; on a failure

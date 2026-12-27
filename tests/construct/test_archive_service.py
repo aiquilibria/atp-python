@@ -1445,7 +1445,7 @@ def retention_put(
     return url + "/retention", headers, body
 
 
-async def evidence_construct(router, services, clock, tmp_path):
+async def evidence_construct(router, services, clock, tmp_path, **settings: Any):
     """A local Construct whose Proofs, kept EVIDENCE_TTL seconds, go to the archive."""
     from atp.construct import Construct, ConstructApp, Settings
     from atp.construct.local import (
@@ -1478,7 +1478,7 @@ async def evidence_construct(router, services, clock, tmp_path):
         secrets=StaticSecrets({"crm": CRM_TOKEN}),
         scheduler=scheduler,
         routes=make_routes(services),
-        settings=Settings(hold_seconds=0.2, retry_initial=0.02),
+        settings=Settings(hold_seconds=0.2, retry_initial=0.02, **settings),
         clock=clock,
         archive=HttpProofArchive(URL, DID, client=client, signer=key),
     )
@@ -1648,3 +1648,110 @@ async def test_keeping_a_proof_longer_is_refused_unless_its_uploader_asks_within
         _, headers, body = retention_put(construct, task_id, clock() + EVIDENCE_TTL, clock)
         status, answer = await archive.request("PUT", path, headers, body)
         assert status == 409 and answer["error"]["code"] == "conflict"
+
+
+# ---------------------------------------------------------------------------
+# The evidence is kept until the omission check is settled (spec v0.3 §9.5)
+# ---------------------------------------------------------------------------
+
+CALLER_TTL = 90  # the caller keeps records longer than the Construct (EVIDENCE_TTL)
+
+
+@pytest.mark.parametrize("commits", [False, True], ids=["never-commits", "commits-at-40"])
+async def test_the_evidence_is_held_until_the_omission_check_is_settled(
+    any_archive, router, services, exchange, clock, tmp_path, challenger, commits
+):
+    """Spec v0.3 §9.5: the Construct keeps Proofs 30 seconds, its caller 90. The finding
+    on a caller Task that never commits is due at 90: the call's Proof, its evidence, is
+    held in the archive past its own expiry, in steps up to each next run of the check,
+    is answered on a Challenge meanwhile, backs the finding filed at 90, and then expires
+    one Construct window after the finding's recorded_at. A caller that commits at 40
+    listing the call settles the check at its next run (45): the Proof is held until that
+    run has completed, and nothing longer."""
+    from atp.construct import AgentTarget, Grant, HttpRequest
+    from atp.core.assessment_signature import evidence_hash
+    from atp.core.models import Dependency
+
+    exchange.clock = clock
+    agent = Participant("agent", "agent", url="https://agent.test/challenge")
+    agent.config.proof_ttl_seconds = CALLER_TTL
+    await agent.register()
+    construct, app, scheduler = await evidence_construct(
+        router,
+        services,
+        clock,
+        tmp_path,
+        omission_recheck_seconds=15,
+        omission_hold_margin_seconds=2,
+    )
+    opened = await construct.open_task(
+        AgentTarget(did=agent.did, url="https://agent.test/"),
+        {"q": "find EU contacts"},
+        [Grant(CRM, pol=CRM_POLICY)],
+        deadline=datetime.fromtimestamp(clock() + 10, tz=UTC),
+    )
+    caller = new_task_id()
+    headers, body = agent.signed_http(
+        construct.did,
+        opened.delegations,
+        CRM,
+        {"region": "EU", "limit": 10},
+        caller,
+        now=int(clock()),
+    )
+    response = await app.handle(HttpRequest("POST", "/", headers, body))
+    assert response.status == 200
+    call_task = json.loads(response.body)["atp_metadata"]["responder_task_id"]
+    closed = await construct.close_task(opened.task_id, None, error={"code": "e", "message": "m"})
+    assert closed.omissions.pending == [caller]
+    system_id = construct.client.system_id
+    stored = stored_object(any_archive, system_id, call_task)
+    expires_at = datetime.fromisoformat(json.loads(stored)["storage"]["expires_at"]).timestamp()
+    used_at = construct.task_record(opened.task_id)["uses"][0]["used_at"]
+
+    async def run_until(at: float) -> None:
+        clock.advance(at - clock())
+        await scheduler.run_due()
+
+    # 15: pending; held until the next run (45) plus the margin.
+    await run_until(used_at + 15)
+    assert object_lock(any_archive, system_id, call_task) == pytest.approx(used_at + 47, abs=1)
+    # Past its own expiry, the check not settled: the archive answers with it.
+    any_archive.clock.now = expires_at + 5
+    answer = await any_archive.challenge(challenger, construct.did, call_task)
+    assert answer.get("result") == json.loads(stored)
+
+    if commits:
+        clock.advance(used_at + 40 - clock())
+        await agent.record(
+            caller, "q", "r", [Dependency(system_uri=construct.system_uri, task_id=call_task)]
+        )
+    await run_until(used_at + 45)
+    if commits:
+        # Settled without a finding at 45: held until 47, nothing more.
+        assert exchange.assessments == []
+        assert f"omission-{opened.task_id}" not in scheduler.pending
+        assert object_lock(any_archive, system_id, call_task) == pytest.approx(used_at + 47, abs=1)
+        any_archive.clock.now = used_at + 48
+        answer = await any_archive.challenge(challenger, construct.did, call_task)
+        assert answer["error"]["code"] == -32002
+        return
+    # 45: still pending; the next run is at the end of the caller's window.
+    assert object_lock(any_archive, system_id, call_task) == pytest.approx(used_at + 92, abs=1)
+
+    await run_until(used_at + CALLER_TTL)
+    [finding] = exchange.assessments
+    assert (finding["assessed_task_id"], finding["assessor_task_id"]) == (caller, call_task)
+    assert finding["evidence_hash"] == evidence_hash(json.loads(stored))
+    recorded = datetime.fromisoformat(finding["recorded_at"].replace("Z", "+00:00")).timestamp()
+    assert recorded == pytest.approx(used_at + CALLER_TTL, abs=1)
+    assert stored_object(any_archive, system_id, call_task) == stored
+    assert object_lock(any_archive, system_id, call_task) == pytest.approx(
+        recorded + EVIDENCE_TTL, abs=1
+    )
+    any_archive.clock.now = recorded + EVIDENCE_TTL - 1
+    answer = await any_archive.challenge(challenger, construct.did, call_task)
+    assert answer.get("result") == json.loads(stored)
+    any_archive.clock.now = recorded + EVIDENCE_TTL + 1
+    answer = await any_archive.challenge(challenger, construct.did, call_task)
+    assert answer["error"]["code"] == -32002

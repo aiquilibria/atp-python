@@ -1067,3 +1067,93 @@ async def test_a_later_end_recorded_before_a_proof_is_stored_applies_when_it_is(
     assert lock is not None and lock.timestamp() == pytest.approx(until.timestamp())
     clock.advance(3600)
     assert (await store.get_record(task_id))["atp_metadata"]["task_id"] == task_id
+
+
+# ---------------------------------------------------------------------------
+# The evidence is kept until the omission check is settled (spec v0.3 §9.5)
+# ---------------------------------------------------------------------------
+
+
+async def held_gateway(make_gateway, router, own_ttl: int):
+    from atp.construct import asgi
+
+    from .conftest import CONSTRUCT_HOST
+
+    gateway = await make_gateway(omission_recheck_seconds=15, omission_hold_margin_seconds=2)
+    gateway.construct.client.config.proof_ttl_seconds = own_ttl
+    router.mount_asgi(CONSTRUCT_HOST, asgi(gateway.app))
+    return gateway
+
+
+async def test_the_evidence_is_held_in_the_store_until_the_callers_window_ends(
+    make_gateway, router, agent, exchange, clock
+):
+    """The Construct keeps Proofs 30 s, the caller 90 s and never commits: the call's
+    Proof is held in the Construct's own store past its own expiry, in steps up to each
+    next run of the check; the finding is filed at 90 with it as evidence, and it is
+    served until one Construct window after the finding's recorded_at."""
+    exchange.clock = clock
+    exchange.systems[agent.system_id]["proof_ttl_seconds"] = 90
+    gateway = await held_gateway(make_gateway, router, 30)
+    construct = gateway.construct
+    opened = await open_crm(gateway, agent, clock)
+    never = new_task_id()
+    _, body = await call(gateway, agent, opened.delegations, caller=never, clock=clock)
+    call_task = body["atp_metadata"]["responder_task_id"]
+    stored = construct.proofs.stored_bytes(call_task)
+    used_at = construct.task_record(opened.task_id)["uses"][0]["used_at"]
+    # Held until R's deadline (600 s away), its close, capped at the caller's window.
+    held = await construct.proofs.retained_until(call_task)
+    assert held is not None and held.timestamp() == pytest.approx(used_at + 92, abs=1)
+    await construct.close_task(opened.task_id, None, error={"code": "e", "message": "m"})
+    clock.freeze()
+
+    clock.advance(used_at + 60 - clock())  # past its own expiry, the check pending
+    assert (await construct.proofs.get_record(call_task)) == json.loads(stored)
+    clock.advance(used_at + 90 - clock())
+    while not exchange.assessments:
+        assert await gateway.scheduler.run_due() >= 1
+    [finding] = exchange.assessments
+    assert (finding["assessed_task_id"], finding["assessor_task_id"]) == (never, call_task)
+    assert finding["evidence_hash"] == evidence_hash(json.loads(stored))
+    recorded = datetime.fromisoformat(finding["recorded_at"].replace("Z", "+00:00")).timestamp()
+    clock.advance(recorded + 29 - clock())
+    assert (await construct.proofs.get_record(call_task)) == json.loads(stored)
+    clock.advance(2)
+    with pytest.raises(ATPProofExpiredError):
+        await construct.proofs.get_record(call_task)
+    assert construct.proofs.stored_bytes(call_task) == stored  # never rewritten
+
+
+async def test_an_unreadable_caller_window_holds_nothing(
+    make_gateway, router, agent, exchange, clock
+):
+    """§9.5: a caller whose proof_ttl_seconds cannot be read: its window is never
+    counted and nothing is held; the record is read again at each check, and the check
+    ends without a finding once the Proof's own window is about to end."""
+    exchange.clock = clock
+    exchange.systems[agent.system_id]["proof_ttl_seconds"] = None
+    gateway = await held_gateway(make_gateway, router, 30)
+    construct = gateway.construct
+    opened = await open_crm(gateway, agent, clock)
+    never = new_task_id()
+    _, body = await call(gateway, agent, opened.delegations, caller=never, clock=clock)
+    call_task = body["atp_metadata"]["responder_task_id"]
+    used_at = construct.task_record(opened.task_id)["uses"][0]["used_at"]
+    closed = await construct.close_task(opened.task_id, None, error={"code": "e", "message": "m"})
+    assert closed.omissions.pending == [never]
+    name = "omission-" + opened.task_id
+    clock.freeze()
+    clock.advance(used_at + 16 - clock())
+    assert await gateway.scheduler.run_due() == 1
+    at, _ = gateway.scheduler.pending[name]
+    assert at == pytest.approx(used_at + 28, abs=0.5)  # the last read, before its own end
+    clock.advance(at - clock() + 0.01)
+    assert await gateway.scheduler.run_due() == 1
+    assert name not in gateway.scheduler.pending
+    assert exchange.assessments == []
+    assert await construct.proofs.retained_until(call_task) is None
+    report = await construct.check_omissions(
+        opened.task_id, construct.task_record(opened.task_id)["uses"]
+    )
+    assert report.unreadable == [never] and report.pending == [] and report.omitted == {}
