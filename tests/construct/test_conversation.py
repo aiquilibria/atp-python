@@ -990,10 +990,17 @@ async def test_a_conversation_with_an_agent_with_token_access(
     assert [t["integrity"] for t in turn["tools"]] == ["neutral"]
     running = [t for e, d in events if e == "view" for u in turns_of(d) for t in u["tools"]]
     assert running and all(t["integrity"] == "neutral" for t in running)
-    # R records the answer and is committed when the request ends (no close); its
-    # neutral calls change neither its icons nor the conversation's flag.
-    assert turn["commit"] == "green" and turn["integrity"] == "green"
+    # R records the answer and is committed when the request ends (no close). Served
+    # with a token, R itself is recorded by the Construct for an agent outside ATP:
+    # its integrity is neutral too, never a problem, and the conversation not flagged.
+    assert turn["commit"] == "green" and turn["integrity"] == "neutral"
     assert not view["flagged"]
+    # Read again from storage (not the cached view): the same.
+    status, again = await page.json("GET", f"conversations/{view['id']}", query="known=-1")
+    assert status == 200
+    (read,) = turns_of(again)
+    assert read["integrity"] == "neutral" and read["commit"] == "green"
+    assert not again["flagged"]
     token = bot.requests[-1].metadata["mcp_servers"][0]["authorization_token"]
     # The token-access shape (§8.5): the call's Task names R; R lists it.
     task_id = world.kv.get(conv.CONVERSATION_KEY + view["id"]).value["requests"][0]["task_id"]
@@ -1007,6 +1014,12 @@ async def test_a_conversation_with_an_agent_with_token_access(
     stored = (Path(world.objects.root) / index["key"]).read_text()
     assert token not in stored and token not in json.dumps(view)
     assert turn["turn"] == 1
+    # A record that does not match is red and flagged, served with a token or not.
+    path = Path(world.objects.root) / index["key"]
+    os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+    path.write_bytes(path.read_bytes().replace(b"Echo: hello bot", b"Echo: hello you"))
+    status, changed = await page.json("GET", f"conversations/{view['id']}", query="known=-1")
+    assert changed["flagged"] and turns_of(changed)[0]["integrity"] == "red"
 
 
 def test_a_lenient_token_only_where_the_organization_enabled_it():
@@ -1190,8 +1203,9 @@ async def test_a_request_whose_commit_waits_is_amber_then_green(
 ):
     """The platform does not take the commit of the call's Task for a while (it answers
     429, as at a rate limit), so R's commit waits behind it: when the answer arrives the
-    request shows the answer with amber icons ("not committed yet"), never "nothing to
-    commit"; once R is committed the conversation's version changes and it is green."""
+    request shows the answer with an amber commit icon ("not committed yet"), never
+    "nothing to commit"; once R is committed the conversation's version changes and its
+    commit is green. Served with a token, its integrity is neutral throughout."""
     bot = StandinTokenAgent(tool=NOTE_TOOL)
     mount_app(router, BOT_HOST, bot)
     target = AgentTarget(url=f"https://{BOT_HOST}/", token=TokenAccess("Support bot"))
@@ -1214,7 +1228,7 @@ async def test_a_request_whose_commit_waits_is_amber_then_green(
     view = last_view(events)
     (turn,) = turns_of(view)
     assert turn["answer"] == "Echo: hello bot" and turn["error"] is None
-    assert (turn["commit"], turn["integrity"]) == ("amber", "amber")
+    assert (turn["commit"], turn["integrity"]) == ("amber", "neutral")
     conversation_id = view["id"]
     task_id = world.kv.get(conv.CONVERSATION_KEY + conversation_id).value["requests"][0]["task_id"]
     assert not world.construct.is_committed(task_id)
@@ -1230,7 +1244,7 @@ async def test_a_request_whose_commit_waits_is_amber_then_green(
     assert record["version"] > view["version"]  # a page waiting on the version is woken
     status, again = await page.json("GET", f"conversations/{conversation_id}", query="known=-1")
     (turn,) = turns_of(again)
-    assert (turn["commit"], turn["integrity"]) == ("green", "green")
+    assert (turn["commit"], turn["integrity"]) == ("green", "neutral")
     assert turn["answer"] == "Echo: hello bot"
 
 

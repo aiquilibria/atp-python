@@ -68,7 +68,11 @@ does not match turns the request's integrity red and flags the conversation.
 **A request's icons and number.** A request in which the agent answered without
 committing its Task (§8.2: ``R`` records the answer and lists the Task with Integrity
 ``compromised``) has ``uncommitted: true`` and a red integrity icon (the conversation is
-not flagged for it). A request that ended before the agent answered has nothing of the
+not flagged for it). A request served for an agent with token access (§8.5) has
+``integrity: "neutral"``: the Construct recorded it, its calls included, for an agent
+outside ATP, so no other party can verify it (neither green nor amber, and not a
+problem: the conversation is not flagged for it; a record that does not match is red
+still). A request that ended before the agent answered has nothing of the
 agent's to commit: both icons ``none``, final. ``turn`` is 1 when ``R`` lists the agent's
 Task, else ``null`` (not shown). The view's ``status`` is ``idle`` or ``working`` (a request
 in progress); there is nothing to close and no divider (no Task spans requests, and a
@@ -1140,6 +1144,11 @@ class Conversations:
                 logger.warning(f"Conversation request {n}: {p}")
         elif checked["uncommitted"]:
             done["integrity"] = "red"
+        elif checked["token"]:
+            # Served for an agent with token access: the Construct recorded R and its
+            # calls for an agent outside ATP, so no other party can verify them
+            # (HOSTED.md, "integrity": "neutral"). Not a problem; not flagged.
+            done["integrity"] = "neutral"
         elif checked["verified"]:
             done["integrity"] = "green"
         else:
@@ -1286,7 +1295,9 @@ class Conversations:
         ``R``'s Proof against its commit; the agent's answer, which ``R``'s outcome
         records as received, against the agent Task's commit (an ATP agent); the
         integrity ``R`` records for the agent's Task. Returns ``{request, answer,
-        answered, committed, verified, uncommitted, error, problems, content}``.
+        answered, committed, verified, uncommitted, token, error, problems, content}``;
+        ``token`` is true for a request served for an agent with token access, as ``R``'s
+        own record of its agent says (no DID).
         """
         construct = self.construct
         n, task_id = int(entry["n"]), str(entry["task_id"])
@@ -1299,6 +1310,7 @@ class Conversations:
             "committed": False,
             "verified": False,
             "uncommitted": False,
+            "token": False,
             "error": None,
             "problems": [problem] if problem else [],
             "content": transcript is not None,
@@ -1336,6 +1348,7 @@ class Conversations:
         dependencies = [d for d in (proof or {}).get("dependencies") or []]
         if agent is None or agent.did is None:
             # An agent with token access: R records its answer; committed with R.
+            result["token"] = True
             result["committed"] = construct.is_committed(task_id)
             result["verified"] = result["committed"] and not result["problems"]
             return result

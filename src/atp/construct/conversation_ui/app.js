@@ -69,7 +69,9 @@
 //   icons                 the two icons of a turn (a button)
 //   icon-commit           the commit icon (data-color green|amber|red|none: none when the turn has nothing
 //                         to commit)
-//   icon-integrity        the integrity icon (data-color green|amber|red|none)
+//   icon-integrity        the integrity icon (data-color green|amber|red|none|neutral: neutral, gray, for a
+//                         request served for an agent with token access on a hosted Construct's page, which
+//                         the Construct recorded for an agent outside ATP: TOKEN_CALL. Not a problem)
 //   icons-popover         their explanation; view-record inside it ("View record ↗": the Construct's Task of
 //                         that request on the platform)
 //   view-record           "View the record on the platform ↗" (of the conversation: its latest Task)
@@ -216,7 +218,10 @@ export const NOT_COMMITTED_YET = 'Not committed yet: the platform could not be r
 export const NOTHING_TO_COMMIT = 'Nothing to commit: the request ended before the agent answered. Tools it used are committed.';
 
 // TOKEN_CALL: what the integrity icon of a call made with a token says (a
-// tool with integrity "neutral", HOSTED.md). The Construct recorded the call
+// tool with integrity "neutral", HOSTED.md), and what the icons of a request
+// served for an agent with token access say (its integrity "neutral": the
+// Construct recorded the request and its calls, and nothing in them comes
+// from another party). The Construct recorded the call
 // for an agent outside ATP: its Task names the Construct's own Task of the
 // request, which lists it, so no other party can verify it. Neither amber
 // (nothing is waiting) nor green (no one else verified it); and not a
@@ -233,6 +238,7 @@ export function explain(commit, integrity, item) {
   if (item && item.uncommitted && AGENT_COMMIT[item.agent_commit] && integrity !== 'red') return AGENT_COMMIT[item.agent_commit];
   if (item && item.uncommitted && !item.agent_commit) return UNCOMMITTED;
   if (integrity === 'red') return 'A record does not match what was committed. The conversation is flagged, and the record on the platform shows where.';
+  if (integrity === 'neutral') return commit === 'green' ? TOKEN_CALL : 'Not committed yet. ' + TOKEN_CALL;
   if (commit === 'green' && integrity === 'green') return 'This Task is committed and verified.';
   if (commit === 'green') return 'This Task is committed. It is not yet verified against the platform\'s record.';
   if (integrity === 'green') return NOT_COMMITTED_YET;
