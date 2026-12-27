@@ -446,7 +446,7 @@ async def test_a_crash_is_an_error_use_and_the_next_call_notes_the_restart(
     assert outcome["status"] == "error"
     assert outcome["error"]["code"] == "server_exited"
     assert "status 7" in outcome["error"]["message"]
-    assert "session" not in outcome
+    assert "process" not in outcome
     crashed_use = crashed["atp_metadata"]["responder_task_id"]
     sketch(exchange, gateway.construct.system_id, crashed_use)  # committed
 
@@ -455,7 +455,7 @@ async def test_a_crash_is_an_error_use_and_the_next_call_notes_the_restart(
     context = recorded(answer)
     assert value(answer)["pid"] != first
     assert context["outcome"]["status"] == "success"
-    assert context["outcome"]["session"] == {
+    assert context["outcome"]["process"] == {
         "restarted": True,
         "start": 2,
         "previous": {"reason": "exited", "exit_code": 7, "signal": None, "during": crashed_use},
@@ -464,7 +464,7 @@ async def test_a_crash_is_an_error_use_and_the_next_call_notes_the_restart(
     committed = sketch(exchange, gateway.construct.system_id, use_id)
     assert committed["cryptography"]["outcome_hash"] == hash_with_prefix(context["outcome"])
     # Only the first call after the restart carries the note.
-    assert "session" not in recorded(await tool(gateway, token, "where"))["outcome"]
+    assert "process" not in recorded(await tool(gateway, token, "where"))["outcome"]
     assert len(starts(tmp_path)) == 2
 
 
@@ -487,7 +487,7 @@ async def test_a_process_killed_between_calls_is_restarted_with_its_signal(gatew
     context = recorded(await tool(gateway, token, "where"))
 
     assert context["outcome"]["status"] == "success"
-    assert context["outcome"]["session"]["previous"] == {
+    assert context["outcome"]["process"]["previous"] == {
         "reason": "exited",
         "exit_code": None,
         "signal": signal.SIGKILL,
@@ -507,8 +507,8 @@ async def test_a_silent_server_times_out_and_is_restarted(make_gateway, clock, t
     assert hung["outcome"]["error"]["code"] == "server_timeout"
     assert await gone(pid)
     after = recorded(await tool(gateway, token, "where"))["outcome"]
-    assert after["session"]["previous"]["reason"] == "timed_out"
-    assert after["session"]["previous"]["during"] == hung["atp_metadata"]["responder_task_id"]
+    assert after["process"]["previous"]["reason"] == "timed_out"
+    assert after["process"]["previous"]["during"] == hung["atp_metadata"]["responder_task_id"]
     await gateway.construct.close()
 
 
@@ -527,7 +527,7 @@ async def test_a_caller_that_goes_away_ends_the_process(gateway, clock, exchange
     assert proof is not None and proof.outcome["error"]["code"] == "stream_interrupted"
     sketch(exchange, gateway.construct.system_id, interrupted)  # committed
     after = recorded(await tool(gateway, token, "where"))["outcome"]
-    assert after["session"]["previous"] == {
+    assert after["process"]["previous"] == {
         "reason": "interrupted",
         "exit_code": None,
         "signal": None,

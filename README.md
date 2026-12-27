@@ -558,10 +558,10 @@ standard input and output. It has no network port: the Construct is its only cli
   `server_exited` or `server_timeout`; `stream_interrupted` when messages of its stream
   had been received) and what is left of the process group is ended. The next call starts
   a fresh process, and its recorded outcome says so:
-  `"session": {"restarted": true, "start": 2, "previous": {"reason": "exited", "exit_code": 1,
+  `"process": {"restarted": true, "start": 2, "previous": {"reason": "exited", "exit_code": 1,
   "signal": null, "during": "<task_id of the Task for the call in flight, or null>"}}` (`reason` is `exited`,
   `timed_out`, `interrupted`, `protocol_error`, or `failed_to_start`). Only the Task for the first
-  call after a restart carries `outcome.session`.
+  call after a restart carries `outcome.process`.
 - **A limit on processes.** At most `max_local_servers` (default 8) are held at once, over
   all open Tasks. A call that would need one more is refused before it is recorded as a
   Task (JSON-RPC `-32603`, HTTP 503), and may be tried again when a Task has closed.

@@ -101,7 +101,7 @@ class ForwardContext:
 class Forwarded:
     """
     The result of forwarding: the response returned to the caller, and any
-    dependency. ``session`` is recorded as ``outcome.session`` when given: a local
+    dependency. ``process`` is recorded as ``outcome.process`` when given: a local
     server notes there that its process was restarted (``atp.construct.stdio``).
     ``received`` is recorded as ``outcome.received`` when given: the answers whose
     commit could not be read within the bound of §8.2, each as received.
@@ -111,7 +111,7 @@ class Forwarded:
     status: str = "success"
     error: dict[str, str] | None = None
     dependencies: list[Dependency] = field(default_factory=list)
-    session: dict[str, Any] | None = None
+    process: dict[str, Any] | None = None
     received: list[dict[str, Any]] | None = None
 
 

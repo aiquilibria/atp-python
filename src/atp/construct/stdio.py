@@ -45,9 +45,9 @@ seconds, or whose call is interrupted (the caller went away, §7.8) is ended as 
 and the Task recorded for the call in flight has an error outcome (``outcome.error.code``
 ``"server_exited"`` or ``"server_timeout"``; ``"stream_interrupted"`` when messages of
 its stream had been received). The next call within the Task starts a fresh process,
-and the outcome of the Task recorded for it carries the member ``session``::
+and the outcome of the Task recorded for it carries the member ``process``::
 
-    "session": {
+    "process": {
       "restarted": true,
       "start": 2,                       # this is the 2nd process of (R, route)
       "previous": {
@@ -59,9 +59,8 @@ and the outcome of the Task recorded for it carries the member ``session``::
       }
     }
 
-``outcome.session`` is present only on the Task of that first call after a restart (§5.1 lets a
-system add members to ``outcome``); state a server kept in memory (the shell's jobs)
-is gone, which is why the record says so.
+``outcome.process`` is present only on the Task of that first call after a restart (§5.6);
+state a server kept in memory (the shell's jobs) is gone, which is why the record says so.
 
 **Limit.** At most ``Settings.max_local_servers`` (default 8) processes are held at
 once, over all open Tasks; a call or listing that would need one more is refused
@@ -231,10 +230,10 @@ class StdioServer:
             # A stream that broke off is recorded with every message received (§7.8).
             code = STREAM_INTERRUPTED if ctx.recorder.received_any else e.code
             failed = Forwarded(None, "error", {"code": code, "message": str(e)})
-            failed.session = session.take_note()
+            failed.process = session.take_note()
             return failed
         forwarded = mcp_forwarded(body)
-        forwarded.session = session.take_note()
+        forwarded.process = session.take_note()
         return forwarded
 
 
@@ -297,7 +296,7 @@ class StdioSession:
     # -- the process -----------------------------------------------------
 
     def take_note(self) -> dict[str, Any] | None:
-        """The ``outcome.session`` of the call just made, if its process is a restart."""
+        """The ``outcome.process`` of the call just made, if its process is a restart."""
         note, self._note = self._note, None
         return note
 

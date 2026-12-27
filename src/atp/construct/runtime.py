@@ -1753,8 +1753,8 @@ class Construct:
         outcome = context.recorder.outcome(
             build_outcome(forwarded.response, status=forwarded.status, error=forwarded.error)
         )
-        if forwarded.session is not None:
-            outcome = {**outcome, "session": forwarded.session}
+        if forwarded.process is not None:
+            outcome = {**outcome, "process": forwarded.process}
         if forwarded.received:
             outcome = {**outcome, "received": list(forwarded.received)}
         proof = self._build(
