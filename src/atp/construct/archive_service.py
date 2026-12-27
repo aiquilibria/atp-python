@@ -20,6 +20,7 @@ and Challenge it cannot verify (503, ``-32005``); it never accepts one unverifie
 ==============================  =====================================================
 ``PUT {url}/proofs/{task_id}``  store a Proof (the upload of ``HttpProofArchive`` and
                                 of aiquilibria-desktop's ``HTTPArchive``)
+``PUT {url}/proofs/{task_id}/retention``  keep a stored Proof longer (below)
 ``POST {url}``                  JSON-RPC ``atp.challenge`` for any system whose
                                 Proofs are stored here (spec v0.3 §12.2)
 ``GET {url}/did.json``          the archive's DID document (no keys)
@@ -46,6 +47,26 @@ The bytes are stored unchanged under ``proofs/<system_id>/<task_id>``, where the
 object store keeps them from deletion and change until the Proof's ``expires_at``.
 The same bytes again are answered ``200``; other bytes for a stored ``task_id``, or
 a Proof that has already expired, ``409``.
+
+**Keeping a Proof longer.** A system that files an assessment citing one of its
+Proofs as evidence (``assessor_task_id`` and ``evidence_hash``) keeps that Proof at least
+its ``proof_ttl_seconds`` from the assessment's ``recorded_at`` (spec v0.3 §5.1,
+"Evidence restarts retention"). The archive is where its Proofs are kept, so it asks
+the archive: ``PUT {url}/proofs/{task_id}/retention`` with the body
+``{"retain_until": "<RFC 3339 timestamp>"}`` and a signed request in the HTTP binding
+as for an upload, with ``cmd`` ``/atp/proofs/retain`` and ``args`` the digest of that
+body. This is an operation of this archive, not an ATP method. The archive runs the
+same checks of the request and of its sender, and then requires that it holds a
+Proof of the Task uploaded by that system (``404`` otherwise), whose bytes it still
+holds (``409`` when its retention ended and the object is gone), and that
+``retain_until`` lies within its retention from now (``422``). It moves the object's
+lock to ``retain_until`` (``ObjectStore.extend_retention``: on AWS,
+``PutObjectRetention`` on the recorded version, which S3's lifecycle respects) and
+records the later end beside the Proof (``retained_until`` in its record, whose item
+is kept that long plus the tombstone); the stored bytes, and so the ``evidence_hash``
+of the Proof as stored, are unchanged. An earlier date changes nothing. It answers
+``200`` with ``{"task_id", "system_id", "retain_until"}``, the end of retention now.
+Challenges are answered with the Proof until then, and ``-32002`` after.
 
 **Challenges.** The Challenge names its target in the signed invocation (``aud`` and
 ``sub``, §10), so one address serves every system: a local Construct and its agents
@@ -76,7 +97,7 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
-from atp.construct.archive import ARCHIVE_COMMAND
+from atp.construct.archive import ARCHIVE_COMMAND, ARCHIVE_RETAIN_COMMAND
 from atp.construct.ports import (
     ConditionFailedError,
     HttpRequest,
@@ -84,7 +105,7 @@ from atp.construct.ports import (
     KeyValueStore,
     ObjectStore,
 )
-from atp.construct.stores import TOMBSTONE_SECONDS, KVReplayCache
+from atp.construct.stores import TOMBSTONE_SECONDS, KVReplayCache, retention_end
 from atp.core.challenge import (
     CHALLENGE_DENIED,
     EXCHANGE_NOT_RECOGNIZED,
@@ -130,6 +151,8 @@ logger = logging.getLogger(__name__)
 MAX_PROOF_BYTES = 4 * 1024 * 1024
 MAX_CHALLENGE_BYTES = 64 * 1024  # a Challenge is a task_id and one signed invocation
 PROOFS_PATH = "/proofs/"
+RETENTION_SUFFIX = "/retention"
+MAX_RETENTION_BYTES = 1024  # {"retain_until": "<timestamp>"}
 DID_DOCUMENT_PATH = "/did.json"
 SYSTEM_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 # How long a system's record is reused: a removed Construct (its system
@@ -149,6 +172,14 @@ UNAVAILABLE = "unavailable"
 
 class ProofConflictError(ATPError):
     """Other bytes are stored for the Task, or its Proof has expired."""
+
+
+class ProofGoneError(ATPError):
+    """The archive holds no Proof of the Task (``held`` false) or no longer its bytes."""
+
+    def __init__(self, message: str, *, held: bool):
+        super().__init__(message)
+        self.held = held
 
 
 class ArchiveRefusedError(Exception):
@@ -361,7 +392,9 @@ class SystemProofs(ProofStore):
     The archived Proofs of one system: the object ``proofs/<system_id>/<task_id>``
     holds the bytes, and the item ``proof:<system_id>:<task_id>`` records its
     ``expires_at``, SHA-256, and the version the object store wrote (``version``,
-    when the store keeps versions), kept ``tombstone_seconds`` past the expiry. The
+    when the store keeps versions), and ``retained_until`` once an assessment citing
+    the Proof as evidence restarted its retention (``keep_until``, spec v0.3 §5.1), kept
+    ``tombstone_seconds`` past the end of retention, the later of the two. The
     record alone says whether a Proof exists and whether it has expired; the object
     store is read only for a recorded Proof that has not (it need not tell a missing
     object from a refused read), and by the recorded version, so a delete marker
@@ -424,7 +457,7 @@ class SystemProofs(ProofStore):
         digest = hashlib.sha256(data).hexdigest()
         record = self._record(task_id)
         if record is not None:
-            if float(record["expires_at"]) < self._clock():
+            if retention_end(record) < self._clock():
                 raise ProofConflictError(f"the Proof of {task_id} has expired")
             if record.get("sha256") != digest:
                 raise ProofConflictError(f"another Proof of {task_id} is stored")
@@ -470,9 +503,61 @@ class SystemProofs(ProofStore):
         record = self._record(task_id)
         if record is None:
             return None
-        if float(record["expires_at"]) < self._clock():
+        if retention_end(record) < self._clock():
             raise ATPProofExpiredError(f"Proof for task {task_id} has expired")
         return self._stored(task_id, record)
+
+    def keep_until(self, task_id: str, until: float) -> float:
+        """
+        Keep the Proof of ``task_id`` at least until ``until`` (seconds; spec v0.3
+        §5.1): the object's lock is moved there and ``retained_until`` recorded, the
+        bytes unchanged. Returns the end of retention now (an earlier ``until``
+        changes nothing).
+
+        Raises:
+            ProofGoneError: no Proof of the Task is recorded (``held`` false), or its
+                retention has ended and the object store no longer holds its bytes.
+        """
+        for _ in range(16):
+            item = self.index.get(self.index_key(task_id))
+            if item is None:
+                raise ProofGoneError(f"no Proof of {task_id} is stored here", held=False)
+            record = dict(item.value)
+            end = retention_end(record)
+            if until <= end:
+                return end
+            version = record.get("version")
+            try:
+                self.objects.extend_retention(
+                    self.key(task_id),
+                    datetime.fromtimestamp(until, tz=UTC),
+                    version=str(version) if version else None,
+                )
+            except KeyError as e:
+                raise ProofGoneError(
+                    f"the retention of the Proof of {task_id} has ended and it is gone", held=True
+                ) from e
+            record["retained_until"] = until
+            try:
+                self.index.put(
+                    self.index_key(task_id),
+                    record,
+                    expect=item.version,
+                    expires_at=until + self.tombstone_seconds,
+                )
+            except ConditionFailedError:
+                continue
+            return until
+        raise ATPStorageError(f"the record of {task_id} stayed contended")
+
+    async def retain(self, task_id: str, until: datetime) -> None:
+        """``keep_until`` (the ``ProofStore`` interface)."""
+        self.keep_until(task_id, (until if until.tzinfo else until.replace(tzinfo=UTC)).timestamp())
+
+    async def retained_until(self, task_id: str) -> datetime | None:
+        record = self._record(task_id)
+        later = record.get("retained_until") if record is not None else None
+        return datetime.fromtimestamp(float(later), tz=UTC) if later is not None else None
 
     async def get_record(self, task_id: str) -> dict[str, Any] | None:
         data = self.stored_bytes(task_id)
@@ -487,11 +572,12 @@ class SystemProofs(ProofStore):
         return proof_from_record(dict(record)) if record is not None else None
 
     async def expired_at(self, task_id: str) -> datetime | None:
-        """The expiry of a recorded Proof whose retention has ended (§12.2)."""
+        """The end of retention of a recorded Proof whose retention has ended (§12.2),
+        a retention an assessment citing it as evidence restarted included (§5.1)."""
         record = self._record(task_id)
-        if record is None or float(record["expires_at"]) >= self._clock():
+        if record is None or retention_end(record) >= self._clock():
             return None
-        return datetime.fromtimestamp(float(record["expires_at"]), tz=UTC)
+        return datetime.fromtimestamp(retention_end(record), tz=UTC)
 
     async def save(self, proof: Proof) -> None:
         raise ATPStorageError("The archive stores Proofs as uploaded (put)")
@@ -701,6 +787,17 @@ class ArchiveService:
             if method != "GET":
                 return self._not_allowed("GET")
             return self._did_document()
+        if (
+            rest.startswith(PROOFS_PATH)
+            and rest.endswith(RETENTION_SUFFIX)
+            and "/" not in rest[len(PROOFS_PATH) : -len(RETENTION_SUFFIX)]
+        ):
+            if method != "PUT":
+                return self._not_allowed("PUT")
+            try:
+                return await self._retain(request, rest[len(PROOFS_PATH) : -len(RETENTION_SUFFIX)])
+            except ArchiveRefusedError as e:
+                return _refusal(e.status, e.code, str(e))
         if rest.startswith(PROOFS_PATH) and "/" not in rest[len(PROOFS_PATH) :]:
             if method != "PUT":
                 return self._not_allowed("PUT")
@@ -781,7 +878,61 @@ class ArchiveService:
             },
         )
 
-    async def _verify_upload(self, request: HttpRequest, task_id: str) -> str:
+    # -- PUT {url}/proofs/{task_id}/retention -------------------------------------
+
+    async def _retain(self, request: HttpRequest, task_id: str) -> HttpResponse:
+        body = request.body
+        if not is_valid_task_id(task_id):
+            raise ArchiveRefusedError(
+                400, BAD_REQUEST, "the task_id of the path is a version 4 UUID"
+            )
+        if len(body) > MAX_RETENTION_BYTES:
+            raise ArchiveRefusedError(413, TOO_LARGE, "the body is too large")
+        iss = await self._verify_upload(request, task_id, cmd=ARCHIVE_RETAIN_COMMAND)
+        system_id = await self.member(iss)
+        try:
+            value = json.loads(body.decode("utf-8"))
+            text = value["retain_until"]
+            if not isinstance(text, str):
+                raise TypeError
+            at = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            until = (at if at.tzinfo else at.replace(tzinfo=UTC)).timestamp()
+        except (ValueError, UnicodeDecodeError, KeyError, TypeError) as e:
+            raise ArchiveRefusedError(
+                400, BAD_REQUEST, 'the body is {"retain_until": "<RFC 3339 timestamp>"}'
+            ) from e
+        if until > self._clock() + self.settings.retention_seconds:
+            raise ArchiveRefusedError(
+                422,
+                BEYOND_RETENTION,
+                "retain_until is beyond this archive's retention of "
+                f"{int(self.settings.retention_seconds)} seconds",
+            )
+        try:
+            end = self.proofs(system_id).keep_until(task_id, until)
+        except ProofGoneError as e:
+            raise ArchiveRefusedError(
+                409 if e.held else 404, CONFLICT if e.held else NOT_FOUND, str(e)
+            ) from e
+        except Exception as e:
+            logger.exception(f"Keeping the Proof of {task_id} longer failed")
+            raise ArchiveRefusedError(
+                503, UNAVAILABLE, "the retention could not be recorded; retry"
+            ) from e
+        return _json(
+            200,
+            {
+                "task_id": task_id,
+                "system_id": system_id,
+                "retain_until": datetime.fromtimestamp(end, tz=UTC)
+                .isoformat()
+                .replace("+00:00", "Z"),
+            },
+        )
+
+    async def _verify_upload(
+        self, request: HttpRequest, task_id: str, *, cmd: str = ARCHIVE_COMMAND
+    ) -> str:
         """The receiver checks of §7.5 and the upload's own; returns ``iss`` (a DID)."""
         try:
             signed = from_http_headers(request.headers)
@@ -793,9 +944,7 @@ class ArchiveService:
                 raise ArchiveRefusedError(
                     401, INVALID_SIGNED_REQUEST, "an upload carries no delegations (ATP-Proofs)"
                 )
-            verified = await self.upload_verifier.verify(
-                signed, body=request.body, cmd=ARCHIVE_COMMAND
-            )
+            verified = await self.upload_verifier.verify(signed, body=request.body, cmd=cmd)
         except SignedRequestError as e:
             status = {
                 INVALID_SIGNED_REQUEST: 401,

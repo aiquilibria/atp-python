@@ -38,9 +38,20 @@ systems that registered the archive's address as their ``url``):
 - Any ``2xx`` means the Proof is stored durably. A repeat with the same bytes is
   answered ``2xx``; other bytes for a ``task_id`` already stored, ``409``. ``408``,
   ``429``, and ``5xx`` (and a failed connection) are retried; other statuses are not.
+
+**Keeping a Proof longer** (``retain``). A Proof cited as evidence by an assessment its
+Task filed is kept at least ``proof_ttl_seconds`` from the assessment's ``recorded_at``
+(spec v0.3 §5.1). ``PUT {archive_url}/proofs/{task_id}/retention`` with the body
+``{"retain_until": "<RFC 3339 timestamp>"}`` and a signed request as above with
+``cmd`` ``/atp/proofs/retain`` and ``args`` the digest of that body (an operation of
+the archive, not an ATP method; ``atp.construct.archive_service``). ``2xx``: the Proof
+is kept until then, unchanged; ``404`` (no such Proof), ``409`` (its bytes are gone),
+and ``422`` (beyond the archive's retention) are not retried.
 """
 
+import json
 import os
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
@@ -53,6 +64,7 @@ from atp.core.signed_requests import SignedEnvelopes, body_digest, http_headers,
 from atp.core.transport import transport_security_error
 
 ARCHIVE_COMMAND = "/atp/proofs/put"
+ARCHIVE_RETAIN_COMMAND = "/atp/proofs/retain"
 RETRIED_STATUSES = (408, 429)
 
 
@@ -90,13 +102,35 @@ class HttpProofArchive:
         headers = {"content-type": "application/json", **http_headers(SignedEnvelopes.of(signed))}
         return f"{self.url}/proofs/{task_id}", headers
 
+    async def retain(self, task_id: str, until: datetime) -> None:
+        """Keep the archived Proof of ``task_id`` at least until ``until`` (above)."""
+        until = until if until.tzinfo else until.replace(tzinfo=UTC)
+        text = until.astimezone(UTC).isoformat().replace("+00:00", "Z")
+        body = json.dumps({"retain_until": text}, separators=(",", ":")).encode("utf-8")
+        iss = self.client.did
+        if iss is None:
+            raise ArchiveError("the Construct is not registered", retryable=False)
+        signed = invoke(
+            self.signer,
+            iss=iss,
+            aud=self.did,
+            cmd=ARCHIVE_RETAIN_COMMAND,
+            args=body_digest(body),
+            caller_task_id=task_id,
+        )
+        headers = {"content-type": "application/json", **http_headers(SignedEnvelopes.of(signed))}
+        await self._send(f"{self.url}/proofs/{task_id}/retention", body, headers)
+
     async def put(self, task_id: str, proof: bytes) -> None:
         url, headers = self.request(task_id, proof)
+        await self._send(url, proof, headers)
+
+    async def _send(self, url: str, body: bytes, headers: dict[str, str]) -> None:
         try:
             async with httpx.AsyncClient(
                 timeout=self.timeout, verify=self.client.tls_verify(url)
             ) as http:
-                response = await http.put(url, content=proof, headers=headers)
+                response = await http.put(url, content=body, headers=headers)
         except (httpx.HTTPError, ATPError) as e:
             reason = transport_security_error(e, url) or e
             raise ArchiveError(f"{url}: {reason or type(e).__name__}") from e
@@ -124,6 +158,33 @@ class DirectoryProofArchive:
         except FileNotFoundError:
             return None
 
+    def retained_until(self, task_id: str) -> datetime | None:
+        """The later end of retention ``retain`` recorded for ``task_id``, if any."""
+        path = self.path(task_id).with_suffix(".retention")
+        try:
+            return datetime.fromtimestamp(float(json.loads(path.read_text())["until"]), tz=UTC)
+        except FileNotFoundError, ValueError, KeyError, TypeError:
+            return None
+
+    async def retain(self, task_id: str, until: datetime) -> None:
+        """
+        Keep the Proof of ``task_id`` at least until ``until``: recorded beside it in
+        ``<task_id>.retention`` (the later end only); ``<task_id>.json`` is unchanged.
+        """
+        if self.get(task_id) is None:
+            raise ArchiveError(f"no Proof of {task_id} is stored", retryable=False)
+        until = until if until.tzinfo else until.replace(tzinfo=UTC)
+        current = self.retained_until(task_id)
+        if current is not None and current >= until:
+            return
+        path = self.path(task_id).with_suffix(".retention")
+        tmp = path.with_name(path.name + ".tmp")
+        try:
+            tmp.write_text(json.dumps({"until": until.timestamp()}))
+            os.replace(tmp, path)
+        except OSError as e:
+            raise ArchiveError(f"{path}: {e.strerror or e}") from e
+
     async def put(self, task_id: str, proof: bytes) -> None:
         path = self.path(task_id)
         stored = self.get(task_id)
@@ -142,4 +203,9 @@ class DirectoryProofArchive:
             raise ArchiveError(f"{path}: {e.strerror or e}") from e
 
 
-__all__ = ["ARCHIVE_COMMAND", "DirectoryProofArchive", "HttpProofArchive"]
+__all__ = [
+    "ARCHIVE_COMMAND",
+    "ARCHIVE_RETAIN_COMMAND",
+    "DirectoryProofArchive",
+    "HttpProofArchive",
+]

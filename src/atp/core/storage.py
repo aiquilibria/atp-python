@@ -10,8 +10,19 @@ the Proof exactly as recorded and never rewrites it (§12.2). ``get`` parses the
 record into a ``Proof`` for local use.
 
 When a Proof is deleted because its retention window ended, the store keeps a
-tombstone (task_id, expires_at) so that a later Challenge can be answered with
+tombstone (task_id, end of retention) so that a later Challenge can be answered with
 ``-32002`` (expired) rather than ``-32001`` (never existed), as §12.2 requires.
+
+**Evidence restarts retention** (spec v0.3 §5.1). A system that files an assessment
+whose ``assessor_task_id`` names one of its Tasks and which carries an
+``evidence_hash`` keeps that Task's Proof at least ``proof_ttl_seconds`` from the
+assessment's ``recorded_at``: ``retain(task_id, until)`` keeps that later end of
+retention *beside* the Proof. The stored record is never rewritten, so
+``storage.expires_at`` keeps its value and the ``evidence_hash`` of the Proof as stored
+stays valid. A Proof is served, and kept, until the later of ``storage.expires_at``
+and the end ``retain`` recorded; its tombstone records that later end. ``retain`` may
+come before the Proof is saved (a Task that files a finding and then commits): the
+end is kept and applies once it is.
 """
 
 import asyncio
@@ -75,6 +86,23 @@ class ProofStore(ABC):
         """
         return None
 
+    async def retain(self, task_id: str, until: datetime) -> None:
+        """
+        Keep the Proof of ``task_id`` at least until ``until`` (spec v0.3 §5.1,
+        "Evidence restarts retention"), without rewriting it: the later end is kept
+        beside the Proof, never an earlier one. It may be called before the Proof is
+        saved. The built-in stores implement it; this default, for custom stores,
+        logs that it cannot.
+        """
+        logger.warning(
+            f"{type(self).__name__} keeps no later end of retention: the Proof of "
+            f"{task_id} must be kept until {until.isoformat()} (spec §5.1)"
+        )
+
+    async def retained_until(self, task_id: str) -> datetime | None:
+        """The later end of retention ``retain`` recorded for ``task_id``, if any."""
+        return None
+
 
 def record_layout(data: dict[str, Any]) -> dict[str, Any]:
     """
@@ -114,6 +142,15 @@ def _record_expires_at(record: dict[str, Any]) -> datetime:
     return expires_at if expires_at.tzinfo else expires_at.replace(tzinfo=UTC)
 
 
+def _aware(at: datetime) -> datetime:
+    return at if at.tzinfo else at.replace(tzinfo=UTC)
+
+
+def _iso_after(a: str, b: str) -> bool:
+    """Whether the timestamp ``a`` is later than ``b`` (ISO 8601)."""
+    return _aware(datetime.fromisoformat(a)) > _aware(datetime.fromisoformat(b))
+
+
 class InMemoryProofStore(ProofStore):
     """
     In-memory implementation of ProofStore.
@@ -139,7 +176,9 @@ class InMemoryProofStore(ProofStore):
         """
         # task_id -> the Proof as recorded (JSON), returned unchanged
         self.proofs: dict[str, dict[str, Any]] = {}
-        self.tombstones: dict[str, datetime] = {}  # task_id -> expires_at
+        self.tombstones: dict[str, datetime] = {}  # task_id -> end of retention
+        # task_id -> a later end of retention (§5.1, evidence), beside the record
+        self.retention: dict[str, datetime] = {}
         self.config = config
         self.lock = asyncio.Lock()
         self._gc_task: asyncio.Task | None = None
@@ -208,6 +247,10 @@ class InMemoryProofStore(ProofStore):
                 return None
 
             expires_at = _record_expires_at(record)
+            async with self.lock:
+                later = self.retention.get(task_id)
+            if later is not None and later > expires_at:
+                expires_at = later
             if expires_at < datetime.now(UTC):
                 logger.warning(f"Proof for task {task_id} has expired")
                 # Delete expired proof, keeping a tombstone
@@ -259,6 +302,18 @@ class InMemoryProofStore(ProofStore):
         """Return the expiry of a Proof deleted at the end of its retention window."""
         async with self.lock:
             return self.tombstones.get(task_id)
+
+    async def retain(self, task_id: str, until: datetime) -> None:
+        """Keep the Proof of ``task_id`` at least until ``until`` (§5.1), unchanged."""
+        until = _aware(until)
+        async with self.lock:
+            current = self.retention.get(task_id)
+            if current is None or until > current:
+                self.retention[task_id] = until
+
+    async def retained_until(self, task_id: str) -> datetime | None:
+        async with self.lock:
+            return self.retention.get(task_id)
 
     async def garbage_collect(self) -> None:
         """
@@ -328,7 +383,10 @@ class SQLiteProofStore(ProofStore):
         expires_at TEXT NOT NULL        -- ISO-8601 UTC, used for TTL queries
 
     and ``atp_proof_tombstones (task_id, expires_at)`` recording Proofs deleted
-    at the end of their retention window. Rows written by SDK 0.2.0 (the
+    at the end of their retention window, and ``atp_proof_retention (task_id,
+    retain_until)`` the later ends of retention ``retain`` recorded (§5.1). The
+    ``expires_at`` column is the end of retention, the later of the Proof's
+    ``storage.expires_at`` and its ``retain_until``; ``proof_json`` is never rewritten. Rows written by SDK 0.2.0 (the
     earlier ``proof_data`` record) are still read (``proof_from_record``).
 
     Concurrency
@@ -361,6 +419,12 @@ class SQLiteProofStore(ProofStore):
         CREATE TABLE IF NOT EXISTS atp_proof_tombstones (
             task_id    TEXT PRIMARY KEY,
             expires_at TEXT NOT NULL
+        )
+    """
+    _CREATE_RETENTION = """
+        CREATE TABLE IF NOT EXISTS atp_proof_retention (
+            task_id      TEXT PRIMARY KEY,
+            retain_until TEXT NOT NULL
         )
     """
     _TOMBSTONE_EXPIRED = (
@@ -418,6 +482,7 @@ class SQLiteProofStore(ProofStore):
                 await conn.execute(self._CREATE_TABLE)
                 await conn.execute(self._CREATE_INDEX)
                 await conn.execute(self._CREATE_TOMBSTONES)
+                await conn.execute(self._CREATE_RETENTION)
                 await conn.commit()
             finally:
                 await conn.close()
@@ -458,6 +523,12 @@ class SQLiteProofStore(ProofStore):
         expires_at = proof.expires_at.astimezone(UTC).isoformat()
         conn = await self._open()
         try:
+            async with conn.execute(
+                "SELECT retain_until FROM atp_proof_retention WHERE task_id = ?", (task_id,)
+            ) as cursor:
+                row = await cursor.fetchone()
+            if row is not None and _iso_after(row["retain_until"], expires_at):
+                expires_at = row["retain_until"]
             await conn.execute(
                 "INSERT OR REPLACE INTO atp_proofs (task_id, proof_json, expires_at) "
                 "VALUES (?, ?, ?)",
@@ -569,6 +640,50 @@ class SQLiteProofStore(ProofStore):
             raise ATPStorageError(f"Failed to list proofs: {exc}") from exc
         finally:
             await conn.close()
+
+    async def retain(self, task_id: str, until: datetime) -> None:
+        """
+        Keep the Proof of ``task_id`` at least until ``until`` (§5.1): recorded in
+        ``atp_proof_retention`` and as the row's ``expires_at`` when later; the
+        stored ``proof_json`` is unchanged.
+        """
+        at = _aware(until).astimezone(UTC).isoformat()
+        conn = await self._open()
+        try:
+            async with conn.execute(
+                "SELECT retain_until FROM atp_proof_retention WHERE task_id = ?", (task_id,)
+            ) as cursor:
+                row = await cursor.fetchone()
+            if row is None or _iso_after(at, row["retain_until"]):
+                await conn.execute(
+                    "INSERT OR REPLACE INTO atp_proof_retention (task_id, retain_until) "
+                    "VALUES (?, ?)",
+                    (task_id, at),
+                )
+            async with conn.execute(
+                "SELECT expires_at FROM atp_proofs WHERE task_id = ?", (task_id,)
+            ) as cursor:
+                stored = await cursor.fetchone()
+            if stored is not None and _iso_after(at, stored["expires_at"]):
+                await conn.execute(
+                    "UPDATE atp_proofs SET expires_at = ? WHERE task_id = ?", (at, task_id)
+                )
+            await conn.commit()
+        except Exception as exc:
+            raise ATPStorageError(f"Failed to record retention: {exc}") from exc
+        finally:
+            await conn.close()
+
+    async def retained_until(self, task_id: str) -> datetime | None:
+        conn = await self._open()
+        try:
+            async with conn.execute(
+                "SELECT retain_until FROM atp_proof_retention WHERE task_id = ?", (task_id,)
+            ) as cursor:
+                row = await cursor.fetchone()
+        finally:
+            await conn.close()
+        return _aware(datetime.fromisoformat(row["retain_until"])) if row is not None else None
 
     async def expired_at(self, task_id: str) -> datetime | None:
         """Return the expiry of a Proof deleted at the end of its retention window."""

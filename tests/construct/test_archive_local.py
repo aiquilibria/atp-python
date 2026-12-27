@@ -96,6 +96,30 @@ def test_retention_refuses_deletion_until_its_date(tmp_path, clock):
     store.delete("b")  # absent: nothing to do
 
 
+@pytest.mark.parametrize("immutable", [False, True])
+def test_a_retention_is_extended_never_shortened_and_the_bytes_kept(tmp_path, clock, immutable):
+    """Spec v0.3 §5.1: a Proof cited as evidence is kept longer; what S3's
+    PutObjectRetention does in COMPLIANCE mode. The object's bytes and its recorded
+    SHA-256 are unchanged; the sweep keeps it until the later date."""
+    store = DirectoryObjectStore(tmp_path, clock=clock, immutable=immutable)
+    store.put("proofs/s/t", b"evidence", retain_until=later(100))
+    lock = json.loads((tmp_path / "proofs/s/t.retention").read_text())
+    store.extend_retention("proofs/s/t", later(1000))
+    store.extend_retention("proofs/s/t", later(10))  # never earlier
+    extended = json.loads((tmp_path / "proofs/s/t.retention").read_text())
+    assert extended["sha256"] == lock["sha256"] and extended["size"] == lock["size"]
+    assert abs((store.retain_until("proofs/s/t") - later(1000)).total_seconds()) < 2
+    clock.advance(200)
+    assert store.sweep() == 0
+    with pytest.raises(PermissionError):
+        store.delete("proofs/s/t")
+    assert store.get("proofs/s/t") == b"evidence"
+    clock.advance(1000)
+    assert store.sweep() == 1
+    with pytest.raises(KeyError):
+        store.extend_retention("proofs/s/t", later(5000))
+
+
 def test_an_object_without_a_recorded_date_is_kept(tmp_path, clock):
     store = DirectoryObjectStore(tmp_path, clock=clock)
     store.put("a", b"kept", retain_until=later(10))

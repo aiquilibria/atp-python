@@ -171,6 +171,20 @@ class FileObjectStore:
             return None
         return datetime.fromtimestamp(seconds, tz=UTC)
 
+    def extend_retention(self, key: str, until: datetime, *, version: str | None = None) -> None:
+        """Move the retention lock of ``key`` to ``until`` when later; the bytes stay."""
+        path = self._path(key)
+        if not path.exists():
+            raise KeyError(key)
+        until = until if until.tzinfo else until.replace(tzinfo=UTC)
+        current = self.retain_until(key)
+        if current is not None and current >= until:
+            return
+        lock = Path(str(path) + _RETENTION_SUFFIX)
+        tmp = lock.with_name(lock.name + ".tmp")
+        tmp.write_text(str(until.timestamp()))
+        os.replace(tmp, lock)
+
     def delete(self, key: str) -> None:
         """Delete ``key``; refused (``PermissionError``) while its retention lock holds."""
         until = self.retain_until(key)

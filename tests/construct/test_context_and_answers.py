@@ -15,7 +15,7 @@ import pytest
 
 from atp.adapters.base import MinimalAdapter
 from atp.core.assessment_signature import evidence_hash
-from atp.core.hashing import hash_with_prefix
+from atp.core.hashing import canonical_timestamp, hash_with_prefix
 from atp.core.identity import same_system
 from atp.core.models import Dependency, sketch_from_record
 from atp.core.proof import (
@@ -323,6 +323,9 @@ async def test_an_uncommitted_answer_is_recorded_listed_compromised_and_reported
     assert assessment["assessment"] == "compromised"
     assert assessment["assessor_task_id"] == caller_task
     assert assessment["evidence_hash"] == evidence_hash(response_of(proof))
+    # The time the caller keeps its Task's Proof from (§5.1): the recorded_at.
+    assert check.recorded_at is not None
+    assert canonical_timestamp(check.recorded_at) == assessment["recorded_at"]
 
 
 async def test_an_uncommitted_streamed_answer_is_recorded_with_every_message(caller, callee):
@@ -382,6 +385,14 @@ async def test_an_agent_that_receives_an_uncommitted_answer_records_it_and_commi
         check = await task.receive_answer(response_of(proof), sleep=time.sleep, clock=time.clock)
         task.set_response("relied on an answer without a commit")
     assert check.uncommitted
+    # Its Proof, the finding's evidence, is kept proof_ttl_seconds from the finding's
+    # recorded_at (§5.1), the Proof as stored unchanged.
+    [finding] = exchange.assessments
+    assert finding["assessor_task_id"] == task.atp_task_id
+    ttl = timedelta(seconds=caller.config.proof_ttl_seconds)
+    assert caller.store.retained[task.atp_task_id] == check.recorded_at + ttl
+    assert canonical_timestamp(check.recorded_at) == finding["recorded_at"]
+    assert caller.store.records[task.atp_task_id] == task.proof.model_dump(mode="json")
     sketch = exchange.sketch(caller.system_id, task.atp_task_id)
     assert sketch is not None  # committed, not held
     [entry] = sketch["dependencies"]
@@ -442,6 +453,13 @@ async def test_omission_check_with_a_signed_request_files_a_finding(caller, call
     assert finding["assessed_task_id"] == caller_task
     assert finding["assessor_task_id"] == own.task_id
     assert finding["evidence_hash"] == evidence_hash(evidence)
+    assert canonical_timestamp(check.recorded_at) == finding["recorded_at"]
+    # Filed again (a duplicate, 409): counted from the time the response arrived.
+    again = await callee.client.check_omission(
+        caller.system_uri, caller_task, own.task_id, evidence=evidence, signed=True
+    )
+    assert not again.reported and again.recorded_at is not None
+    assert again.recorded_at >= check.recorded_at
 
 
 async def test_omission_check_with_an_unsigned_request_files_no_finding(caller, callee, exchange):

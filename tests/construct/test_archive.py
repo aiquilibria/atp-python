@@ -514,3 +514,24 @@ async def test_a_construct_with_a_directory_archive(world, clock, tmp_path, exch
     use_id = answer["result"]["_meta"]["atp/response"]["atp_metadata"]["responder_task_id"]
     for task in (use_id, task_id):
         assert archive.get(task) == gateway.objects.get(gateway.construct.proofs.key(task))
+
+
+async def test_a_directory_archive_keeps_a_later_end_beside_the_proof(tmp_path):
+    """Spec v0.3 §5.1: the later end of retention is kept beside the Proof, which is
+    not rewritten; a Proof it does not hold cannot be kept longer."""
+    from datetime import UTC, datetime, timedelta
+
+    from atp.construct import DirectoryProofArchive
+    from atp.construct.ports import ArchiveError
+
+    archive = DirectoryProofArchive(tmp_path)
+    task_id = new_task_id()
+    await archive.put(task_id, b'{"atp_metadata": {}}')
+    until = datetime.now(UTC) + timedelta(hours=1)
+    await archive.retain(task_id, until)
+    await archive.retain(task_id, until - timedelta(minutes=30))  # never earlier
+    assert archive.retained_until(task_id) == until
+    assert archive.get(task_id) == b'{"atp_metadata": {}}'
+    with pytest.raises(ArchiveError) as refused:
+        await archive.retain(new_task_id(), until)
+    assert refused.value.retryable is False

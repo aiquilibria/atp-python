@@ -94,9 +94,18 @@ class ObjectStore(Protocol):
     store without versions), ``read`` returns the bytes with their version, and both
     reads take ``version`` to read that version, hidden or not. Whoever records an
     object records its version and reads by it.
+
+    ``extend_retention`` moves the retention lock of ``key`` (of ``version``, in a
+    store that keeps versions) to ``until`` when that is later, never earlier, and
+    leaves the object's bytes as they are: a Proof cited as evidence is kept longer
+    (spec v0.3 §5.1). It raises ``KeyError`` when the object is no longer held.
     """
 
     def put(self, key: str, data: bytes, *, retain_until: datetime) -> str | None: ...
+
+    def extend_retention(
+        self, key: str, until: datetime, *, version: str | None = None
+    ) -> None: ...
 
     def get(self, key: str, *, version: str | None = None) -> bytes | None: ...
 
@@ -144,6 +153,12 @@ class ProofArchive(Protocol):
     stored. Storing the same bytes again succeeds. It raises ``ArchiveError``
     otherwise; the Construct then commits nothing for the Task until a later ``put``
     succeeds.
+
+    An archive that answers Challenges for the Proofs it keeps also offers
+    ``async retain(task_id, until: datetime)``: keep the stored Proof of ``task_id``
+    at least until ``until``, unchanged (spec v0.3 §5.1, "Evidence restarts
+    retention"); it raises ``ArchiveError`` when it cannot. The Construct calls it
+    when it has one (``HttpProofArchive``, ``DirectoryProofArchive``).
     """
 
     async def put(self, task_id: str, proof: bytes) -> None: ...

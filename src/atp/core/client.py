@@ -130,6 +130,10 @@ class AnswerCheck:
     - ``answer``: the answer as received, complete (``answer_as_received``), for the
       caller's Proof: the response exactly as the caller received it and, for a streamed
       answer, the list of every message as received, the final message last;
+    - ``recorded_at``: when a finding was filed, the time its retention counts from
+      (its ``recorded_at``; the time the response arrived for a duplicate, ``409``): the
+      caller keeps the Proof of its Task at least ``proof_ttl_seconds`` from then
+      (spec v0.3 §5.1, "Evidence restarts retention"; ``ProofStore.retain``);
     - ``message``: why, in words.
     """
 
@@ -141,6 +145,7 @@ class AnswerCheck:
     answer: Any = None
     names_task: bool = True
     evaluations: list[str] = field(default_factory=list)
+    recorded_at: datetime | None = None
 
     def received_entry(self) -> dict[str, Any]:
         """The answer as a caller's Proof records it when its commit could not be read."""
@@ -158,12 +163,18 @@ class OmissionCheck:
     The result of ``ATPClient.check_omission`` (spec §9.5): ``state`` is ``listed``,
     ``omitted`` (a missing listing, or no commit by the end of the caller's retention
     window), ``pending`` (not committed yet, the window still open), or ``unreadable``;
-    ``reported``: a finding was filed (only with a signed request as evidence).
+    ``reported``: a finding was filed (only with a signed request as evidence);
+    ``recorded_at``: the time its retention counts from (its ``recorded_at``; the time
+    the response arrived for a duplicate, ``409``): the system keeps the Proof it cited
+    as evidence at least ``proof_ttl_seconds`` from then (spec v0.3 §5.1,
+    ``ProofStore.retain``), and files a finding due at the end of a window before it
+    deletes that Proof.
     """
 
     state: str
     message: str
     reported: bool = False
+    recorded_at: datetime | None = None
 
 
 def _network_error(message: str, error: httpx.RequestError) -> ATPError:
@@ -1238,20 +1249,20 @@ class ATPClient:
                 ],
             )
             reported = False
+            recorded_at: datetime | None = None
             if report:
                 try:
-                    reported = (
-                        await self.report_assessment(
-                            assessed_system_id=system_id,
-                            assessed_task_id=task_id,
-                            dimension=AssessmentDimension.INTEGRITY,
-                            assessment=IntegrityAssessment.COMPROMISED.value,
-                            assessed_at=datetime.now(UTC),
-                            assessor_task_id=caller_task_id,
-                            evidence=answer,
-                        )
-                        is not None
+                    record = await self.report_assessment(
+                        assessed_system_id=system_id,
+                        assessed_task_id=task_id,
+                        dimension=AssessmentDimension.INTEGRITY,
+                        assessment=IntegrityAssessment.COMPROMISED.value,
+                        assessed_at=datetime.now(UTC),
+                        assessor_task_id=caller_task_id,
+                        evidence=answer,
                     )
+                    reported = record is not None
+                    recorded_at = (record.recorded_at if record else None) or datetime.now(UTC)
                 except (ATPError, RuntimeError) as e:
                     logger.warning(f"Reporting the uncommitted answer of {task_id} failed: {e}")
             why = "marked commit_pending and " if pending else ""
@@ -1263,6 +1274,7 @@ class ATPClient:
                 uncommitted=True,
                 reported=reported,
                 answer=answer,
+                recorded_at=recorded_at if caller_task_id else None,
             )
         verified, message = verify_outcome(context.get("outcome"), commit.proof_sketch)
         if verified:
@@ -1353,23 +1365,25 @@ class ATPClient:
                 "finding is filed (spec §9.5)",
             )
         reported = False
+        recorded_at: datetime | None = None
         if report:
             try:
-                reported = (
-                    await self.report_assessment(
-                        assessed_system_id=system_id,
-                        assessed_task_id=caller_task_id,
-                        dimension=AssessmentDimension.INTEGRITY,
-                        assessment=IntegrityAssessment.COMPROMISED.value,
-                        assessed_at=datetime.now(UTC),
-                        assessor_task_id=own_task_id,
-                        evidence=evidence,
-                    )
-                    is not None
+                record = await self.report_assessment(
+                    assessed_system_id=system_id,
+                    assessed_task_id=caller_task_id,
+                    dimension=AssessmentDimension.INTEGRITY,
+                    assessment=IntegrityAssessment.COMPROMISED.value,
+                    assessed_at=datetime.now(UTC),
+                    assessor_task_id=own_task_id,
+                    evidence=evidence,
                 )
+                reported = record is not None
+                recorded_at = (record.recorded_at if record else None) or datetime.now(UTC)
             except (ATPError, RuntimeError) as e:
                 logger.warning(f"Reporting the omission by {caller_task_id} failed: {e}")
-        return OmissionCheck("omitted", "The caller's commitment omits this Task", reported)
+        return OmissionCheck(
+            "omitted", "The caller's commitment omits this Task", reported, recorded_at
+        )
 
     async def check_token_call_listing(self, proof: dict[str, Any]) -> tuple[bool, str]:
         """

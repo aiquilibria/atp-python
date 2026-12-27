@@ -9,7 +9,7 @@ import logging
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import wraps
 from typing import Any, TypeVar
 
@@ -225,7 +225,9 @@ class ATPTaskContext:
         entry is added to this Task's dependencies. An answer whose commit could not be
         read is recorded as received in this Task's outcome (``outcome["received"]``),
         its Task listed with Integrity ``compromised``, and reported; this Task is
-        committed all the same. Returns the ``AnswerCheck``.
+        committed all the same, and its Proof, the finding's evidence, is kept at least
+        ``proof_ttl_seconds`` from the finding's ``recorded_at`` (spec v0.3 §5.1,
+        ``ProofStore.retain``). Returns the ``AnswerCheck``.
         """
         check = await self.client.receive_answer(
             response, caller_task_id=self.atp_task_id, **kwargs
@@ -234,6 +236,9 @@ class ATPTaskContext:
             self._dependencies.append(check.dependency)
         if check.uncommitted:
             self._received.append(check.received_entry())
+        if check.recorded_at is not None:
+            ttl = timedelta(seconds=self.client.config.proof_ttl_seconds)
+            await self.proof_store.retain(self.atp_task_id, check.recorded_at + ttl)
         return check
 
     def request_context(

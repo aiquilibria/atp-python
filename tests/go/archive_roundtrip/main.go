@@ -94,6 +94,16 @@ func roundTrip(ctx context.Context, ex *exchange.Client, s, challenger *system, 
 	if _, err := ex.Commit(ctx, s.key, s.reg.SystemID, p.Sketch()); err != nil {
 		return nil, fmt.Errorf("commit: %w", err)
 	}
+	// Evidence restarts retention (spec v0.3 §5.1): the archive keeps the Proof longer,
+	// unchanged; a Task it holds no Proof of cannot be kept longer (not retried).
+	retainUntil := time.Now().UTC().Add(2 * time.Hour).Truncate(time.Second)
+	if err := archive.Retain(ctx, taskID, retainUntil); err != nil {
+		return nil, fmt.Errorf("retain: %w", err)
+	}
+	var unknown *construct.ArchiveError
+	if err := archive.Retain(ctx, proof.NewTaskID(), retainUntil); !errors.As(err, &unknown) || unknown.Retryable {
+		return nil, fmt.Errorf("retain of an unknown task: want a refusal that is not retried, got %v", err)
+	}
 
 	client := &challenge.Client{Signer: challenger.key, DID: challenger.reg.DID}
 	registered, err := ex.System(ctx, s.reg.SystemID)
@@ -120,6 +130,7 @@ func roundTrip(ctx context.Context, ex *exchange.Client, s, challenger *system, 
 	}
 	return map[string]any{
 		"system_id": s.reg.SystemID, "task_id": taskID, "proof": string(raw), "refused": refused.Message,
+		"retain_until": retainUntil.Unix(),
 	}, nil
 }
 

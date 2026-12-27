@@ -85,6 +85,17 @@ committed, so that no committed Task lacks an archived Proof. An upload is retri
 returned), and the upload and then the commit are retried in the background, as a
 pending commit is. ``close_task`` may be called again for an ``R`` left that way.
 
+**Evidence restarts retention** (spec v0.3 §5.1). A finding the Construct files by one
+of its Tasks with evidence (an omission, §9.5; an answer without a commit, §8.2; a
+stream that does not match, §7.8) cites that Task's Proof: it is kept at least
+``proof_ttl_seconds`` from the assessment's ``recorded_at`` (the time the response
+arrived when the Exchange answers ``409`` or the time cannot be read), in the
+Construct's own store (``ObjectProofStore.retain``) and in its archive
+(``ProofArchive.retain``), the stored Proof unchanged. An archive that cannot be
+reached is asked again (event ``retain``). A finding that becomes due when a retention
+window ends reads its evidence from the bytes still stored, so it is filed before the
+store's lifecycle removes them.
+
 The Construct's Tasks use the methods of §5.4: ``R``'s invocation has
 ``trigger.source: "construct"`` and carries the UCAN delegations (or the token's label
 and permitted ``cmd``/``pol``) and the request to the agent as content parts; each call
@@ -152,7 +163,15 @@ from atp.construct.streams import (
 )
 from atp.core.client import ATPClient
 from atp.core.dagcbor import DagCborError
-from atp.core.exceptions import ATPChallengeError, ATPCommitError, ATPError, ATPNotFoundError
+from atp.core.exceptions import (
+    ATPChallengeError,
+    ATPCommitError,
+    ATPError,
+    ATPNetworkError,
+    ATPNotFoundError,
+    ATPProofExpiredError,
+    ATPStorageError,
+)
 from atp.core.hashing import parse_json
 from atp.core.identity import (
     ExchangeResolver,
@@ -2474,7 +2493,14 @@ class Construct:
         holds the signed request) as evidence. Without that Proof there is no
         evidence, and no finding is filed.
         """
-        evidence = await self.proofs.get_record(call_task_id)
+        try:
+            evidence = await self.proofs.get_record(call_task_id)
+        except ATPProofExpiredError:
+            # Due when the window ends, the finding may run a moment after the Proof's
+            # own retention ended: its bytes are still stored (the store's lifecycle
+            # removes them later), and the finding restarts its retention (§5.1).
+            data = self.proofs.stored_bytes(call_task_id)
+            evidence = json.loads(data) if data is not None else None
         if evidence is None:
             logger.warning(
                 f"Omission by {caller_task_id}: the Proof of {call_task_id} is not stored; "
@@ -2500,7 +2526,9 @@ class Construct:
         for an omission (§9.5, by the Task recorded for the call, ``evidence`` its
         Proof), an answer without a commit (§8.2, ``evidence`` the answer as received),
         or a stream that does not match its record (§7.8). ``evidence``, when given, is
-        sent as ``evidence_hash``.
+        sent as ``evidence_hash``, and the Proof of ``task_id`` is then kept at least
+        ``proof_ttl_seconds`` from the assessment's ``recorded_at`` (§5.1,
+        ``retain_evidence``).
         """
         caller_task_id = assessed_task_id
         try:
@@ -2513,8 +2541,9 @@ class Construct:
                 "Exchange is not reachable with this Construct's API key; not reported"
             )
             return
+        recorded_at: datetime | None = None
         try:
-            await self.client.report_assessment(
+            record = await self.client.report_assessment(
                 assessed_system_id=system_id,
                 assessed_task_id=caller_task_id,
                 dimension=AssessmentDimension.INTEGRITY,
@@ -2523,8 +2552,76 @@ class Construct:
                 assessor_task_id=task_id,
                 evidence=evidence,
             )
+            # None: a duplicate (409), recorded before; counted from the response.
+            recorded_at = record.recorded_at if record is not None else None
+            recorded_at = recorded_at or self._now()
+        except ATPNetworkError as e:
+            # The Exchange may have recorded it: keep the evidence as if it had.
+            logger.error(f"Reporting {what} by {caller_task_id} failed: {e}")
+            recorded_at = self._now()
         except ATPError as e:
             logger.error(f"Reporting {what} by {caller_task_id} failed: {e}")
+        if evidence is not None and recorded_at is not None:
+            await self.retain_evidence(task_id, recorded_at)
+
+    async def retain_evidence(self, task_id: str, recorded_at: datetime) -> datetime:
+        """
+        Keep the Proof of the Construct's Task ``task_id``, cited as evidence by an
+        assessment the Exchange recorded at ``recorded_at``, at least
+        ``proof_ttl_seconds`` from then (spec v0.3 §5.1): in the Construct's store,
+        and in its archive (a Proof archived later is asked for when its upload
+        succeeds, ``_archive_once``). The Proof is not rewritten. Returns the
+        end of retention asked for.
+        """
+        recorded_at = recorded_at if recorded_at.tzinfo else recorded_at.replace(tzinfo=UTC)
+        until = datetime.fromtimestamp(recorded_at.timestamp() + self._ttl(), tz=UTC)
+        try:
+            await self.proofs.retain(task_id, until)
+        except ATPStorageError as e:
+            logger.error(f"Keeping the Proof of {task_id} until {until.isoformat()} failed: {e}")
+        if self.archive is not None and self.proofs.stored_bytes(task_id) is not None:
+            # Stored, so archived or being archived (store, then commit); a Proof not
+            # archived yet is asked for when its upload succeeds (``_archive_once``).
+            await self._archive_retain(task_id, until.timestamp(), attempt=0)
+        return until
+
+    async def _archive_retain(self, task_id: str, until: float, *, attempt: int) -> bool:
+        """Ask the archive to keep the Proof of ``task_id`` until ``until``; on a failure
+        that may pass, ask again later (event ``retain``)."""
+        retain = getattr(self.archive, "retain", None)
+        if retain is None:
+            if self.archive is not None:
+                logger.error(
+                    f"The archive cannot keep the Proof of {task_id} longer (no retain): "
+                    "it must be kept until "
+                    f"{datetime.fromtimestamp(until, tz=UTC).isoformat()} (spec §5.1)"
+                )
+            return False
+        try:
+            await retain(task_id, datetime.fromtimestamp(until, tz=UTC))
+            return True
+        except ArchiveError as e:
+            error: Exception = e
+            retryable = e.retryable
+        except Exception as e:  # an archive's own failure may pass
+            error, retryable = e, True
+        logger.warning(f"The archive did not keep the Proof of {task_id} longer: {error}")
+        if retryable:
+            delay = min(self.settings.retry_initial * 2**attempt, self.settings.retry_max)
+            event = {EVENT: "retain", "task_id": task_id, "until": until, "attempt": attempt + 1}
+            if self.scheduler is not None:
+                self.scheduler.schedule(
+                    f"retain-{task_id}",
+                    datetime.fromtimestamp(self._clock() + delay, tz=UTC),
+                    event,
+                )
+            else:
+                self._spawn(self._retain_after(task_id, until, attempt + 1, delay))
+        return False
+
+    async def _retain_after(self, task_id: str, until: float, attempt: int, delay: float) -> None:
+        await asyncio.sleep(delay)
+        await self._archive_retain(task_id, until, attempt=attempt)
 
     async def _challenge(self, agent_did: str, dependency: Dependency, task_id: str) -> bool:
         """Challenge the agent's Task (§8.3); a failed check marks it compromised."""
@@ -2666,6 +2763,11 @@ class Construct:
                 expect=None,
                 expires_at=self._clock() + self._ttl(),
             )
+        # A finding filed before the upload restarted the Proof's retention (§5.1):
+        # the archive keeps it as long as the Construct's own store does.
+        later = await self.proofs.retained_until(task_id)
+        if later is not None:
+            await self._archive_retain(task_id, later.timestamp(), attempt=0)
 
     async def _archive(self, task_id: str) -> None:
         """
@@ -2844,7 +2946,8 @@ class Construct:
         """
         Handle a scheduled event: ``deadline`` (close an ``R`` whose agent never
         returned), ``commit`` (retry a pending commit), ``omission`` (check again
-        the caller Tasks not yet committed), or an invocation by the principal:
+        the caller Tasks not yet committed), ``retain`` (ask the archive again to keep
+        a Proof cited as evidence until ``until``, §5.1), or an invocation by the principal:
         ``run_task`` (open, invoke, close), ``open_task`` (open ``R`` without invoking
         the agent; answers ``{task_id, deadline, delegations, access}``, ``access``
         the issued token and its endpoints for an agent with token access), and
@@ -2878,6 +2981,11 @@ class Construct:
             return {"committed": await self.retry_commit(task_id, event.get("delay"))}
         if kind == "stream":
             return {"recovered": await self.recover_stream(task_id)}
+        if kind == "retain":
+            retained = await self._archive_retain(
+                task_id, float(event["until"]), attempt=int(event.get("attempt", 1))
+            )
+            return {"retained": retained}
         if kind == "recover_streams":
             return {"recovered": await self.recover_streams()}
         if kind == "omission":

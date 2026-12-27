@@ -278,6 +278,43 @@ class DirectoryObjectStore:
         """When the retention of ``key`` ends; ``None`` if absent or not recorded."""
         return self._until(self._path(key))
 
+    def extend_retention(self, key: str, until: datetime, *, version: str | None = None) -> None:
+        """
+        Move the retention date of ``key`` to ``until`` when later (what S3's
+        ``PutObjectRetention`` does in ``COMPLIANCE`` mode): the record beside the
+        object is replaced with the later date, its SHA-256 and size kept; the
+        object's bytes are not touched. ``KeyError`` when the object is gone.
+        """
+        path = self._path(key)
+        if not path.exists():
+            raise KeyError(key)
+        until = until if until.tzinfo else until.replace(tzinfo=UTC)
+        current = self._until(path)
+        if current is not None and current >= until:
+            return
+        lock = dict(self._lock(path) or {})
+        if not lock.get("sha256"):
+            lock["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+            lock["size"] = path.stat().st_size
+        lock["retain_until"] = until.timestamp()
+        lock_path = self._lock_path(path)
+        tmp = lock_path.with_name(f"{_TMP_PREFIX}{secrets.token_hex(8)}")
+        self._write_synced(tmp, json.dumps(lock).encode("utf-8"))
+        if self._flags and lock_path.exists():
+            try:
+                flags = os.stat(lock_path).st_flags
+                if flags & stat.UF_IMMUTABLE:
+                    os.chflags(lock_path, flags & ~stat.UF_IMMUTABLE)
+            except OSError:
+                pass
+        os.replace(tmp, lock_path)
+        self._sync_dir(path.parent)
+        if self.immutable:
+            try:
+                os.chflags(lock_path, os.stat(lock_path).st_flags | stat.UF_IMMUTABLE)
+            except OSError as e:
+                logger.warning(f"could not set the immutable flag on {lock_path}: {e}")
+
     def _until(self, path: Path) -> datetime | None:
         lock = self._lock(path)
         try:

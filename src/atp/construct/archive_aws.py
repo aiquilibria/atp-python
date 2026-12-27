@@ -9,7 +9,9 @@ Proofs                     the archive bucket, ``proofs/<system_id>/<task_id>``:
                            date, the Proof's ``expires_at``, under Object Lock in
                            ``COMPLIANCE`` mode, as a hosted Construct's Proofs are;
                            encrypted with the archive's KMS key (SSE-KMS); removed
-                           by the bucket's lifecycle after that date
+                           by the bucket's lifecycle after that date, or after the
+                           later date its lock was moved to when the Proof is cited
+                           as evidence (``PutObjectRetention``, spec v0.3 §5.1)
 Records and nonces         the organization's table, under the keys ``archive#…``;
                            a Proof's record names the S3 version written, and the
                            Proof is read by it (a delete marker hides nothing)

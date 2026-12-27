@@ -330,12 +330,14 @@ def _proof_bucket(
       (``S3ObjectStore.put``), so a stored Proof is not overwritten by a newer
       version, whoever writes; and no retention date in ``GOVERNANCE`` mode, which
       can be bypassed and shortened.
-    - The lifecycle, on ``retention`` days as well: a Proof's retention date is never
-      later than that after it is written (the Constructs register a
+    - The lifecycle, on ``retention`` days as well: a Proof's retention date as written
+      is never later than that after it is written (the Constructs register a
       ``proof_ttl_seconds`` within it; the archive refuses an ``expires_at`` beyond
       it), so its lock has ended when the lifecycle makes its version noncurrent
       (behind a delete marker) and, a day later, removes that version. The lifecycle
-      never removes a version still under its lock, and a Challenge for a removed
+      never removes a version still under its lock: a Proof cited as evidence, whose
+      lock was moved later (``s3:PutObjectRetention``, spec v0.3 §5.1), stays behind
+      the marker, read by its version, until its moved date. A Challenge for a removed
       Proof is answered -32002 from the table's record (§12.2).
     """
     bucket = s3.CfnBucket

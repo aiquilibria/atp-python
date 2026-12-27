@@ -13,6 +13,7 @@ the order of commits and every assessment.
 """
 
 import json
+import time
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
@@ -74,6 +75,8 @@ class FakeExchange:
         self.down = False  # answer every commit with 503
         self.rejected: list[str] = []
         self.key_proofs: set[str] = set()
+        # The Exchange's clock: the recorded_at of an assessment (a test moves it).
+        self.clock: Any = time.time
         # Spec v0.3 §4.6, §11.4: an Exchange MAY serve a system's record, DID document,
         # and key history, and its countersignature keys, only with its credential; this
         # one does, as the AIquilibria Exchange does, unless ``open_reads`` (an Exchange
@@ -400,7 +403,7 @@ class FakeExchange:
             for a in self.assessments
         ):
             return _json(409, {"error": "duplicate"})
-        now = canonical_timestamp(datetime.now(UTC))
+        now = canonical_timestamp(datetime.fromtimestamp(self.clock(), tz=UTC))
         assessment_id = str(uuid.uuid4())
         self.assessments.append(
             {
@@ -459,9 +462,17 @@ class MemoryStore(ProofStore):
 
     def __init__(self) -> None:
         self.records: dict[str, dict[str, Any]] = {}
+        self.retained: dict[str, datetime] = {}  # later ends of retention (§5.1)
 
     async def save(self, proof: Proof) -> None:
         self.records[proof.task_id] = proof.model_dump(mode="json")
+
+    async def retain(self, task_id: str, until: datetime) -> None:
+        if task_id not in self.retained or until > self.retained[task_id]:
+            self.retained[task_id] = until
+
+    async def retained_until(self, task_id: str) -> datetime | None:
+        return self.retained.get(task_id)
 
     async def get_record(self, task_id: str) -> dict[str, Any] | None:
         record = self.records.get(task_id)

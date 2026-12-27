@@ -1,6 +1,7 @@
 """The Proof archive against the Go implementation's clients (cross-implementation):
 aiquilibria-desktop's ``construct.HTTPArchive`` uploads Proofs it built to
-``ArchiveService`` served over HTTP on this host, and its ``challenge.Client``
+``ArchiveService`` served over HTTP on this host and asks it to keep them longer
+(``Retain``, spec v0.3 §5.1), and its ``challenge.Client``
 retrieves and verifies them against the commits at a local Exchange.
 
 Skipped unless ``ATP_GO_REPO`` names a checkout of aiquilibria-desktop and ``go`` is
@@ -80,6 +81,10 @@ def test_atp_go_uploads_and_challenges(tmp_path: Path) -> None:
         assert objects.get(key) == entry["proof"].encode("utf-8")
         assert exchange.sketch(entry["system_id"], entry["task_id"]) is not None
         assert "409" in entry["refused"]
+        # Kept longer at its request (construct.HTTPArchive.Retain, spec v0.3 §5.1):
+        # the lock moved, the bytes unchanged.
+        lock = objects.retain_until(key)
+        assert lock is not None and lock.timestamp() == entry["retain_until"]
     # Only the two systems of the organization stored anything.
     systems = sorted(p.name for p in (tmp_path / "objects" / "proofs").iterdir())
     assert systems == sorted(s["system_id"] for s in stored)

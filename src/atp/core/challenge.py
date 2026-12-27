@@ -41,7 +41,9 @@ plus the standard ``-32700``, ``-32600``, ``-32601``, ``-32602``, and ``-32603``
 An expired Proof stays distinguishable from one that never existed after it is
 deleted: the store's tombstone answers first, and otherwise the handler looks up
 its own commit for the ``task_id`` at the Exchange and compares the retention
-window (sketch ``timestamp`` + ``proof_ttl_seconds``).
+window (sketch ``timestamp`` + ``proof_ttl_seconds``). A Proof is answered with until
+its retention ends, a retention that an assessment citing it as evidence restarted
+included (``ProofStore.retain``, spec v0.3 §5.1), and ``-32002`` only after.
 """
 
 import inspect
@@ -225,14 +227,29 @@ class ChallengeHandler:
     async def _expired(self, task_id: str) -> bool:
         """
         True when an absent Proof existed and its retention window has ended
-        (spec §12.2): from the store's tombstone, else from this system's own
-        commit at the Exchange (sketch timestamp + proof_ttl_seconds).
+        (spec §12.2): from the store's tombstone, which records the end of
+        retention an assessment citing the Proof as evidence restarted (§5.1), else
+        from this system's own commit at the Exchange (sketch timestamp +
+        proof_ttl_seconds), unless the store keeps a later end of retention for
+        the Task that has not passed: the Proof should then be held, and is
+        reported not found.
         """
         try:
             if await self.proof_store.expired_at(task_id) is not None:
                 return True
         except ATPStorageError as e:
             logger.warning(f"Tombstone lookup for task {task_id} failed: {e}")
+        try:
+            later = await self.proof_store.retained_until(task_id)
+        except ATPStorageError as e:
+            logger.warning(f"Retention lookup for task {task_id} failed: {e}")
+            later = None
+        if later is not None and later > datetime.now(UTC):
+            logger.error(
+                f"Task {task_id} is retained until {later.isoformat()} as evidence (§5.1), "
+                "but its Proof is missing from the local store"
+            )
+            return False
 
         system_id = self.system_id or next(iter(self.exchange._registered_systems.values()), None)
         if not system_id:

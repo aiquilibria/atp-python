@@ -577,3 +577,71 @@ async def test_body_that_canonical_json_refuses_is_a_parse_error(handler, mutate
     changed = mutate(json.dumps(_request()))
     response = await handler.handle(changed)
     assert response["error"]["code"] == -32700
+
+
+# Evidence restarts retention (spec v0.3 §5.1, §12.2)
+
+RETAINED_TASK = "5d1c3b2a-7e6f-4a8b-9c0d-1e2f3a4b5c6d"
+
+
+@pytest.mark.parametrize("kind", ["memory", "sqlite"])
+async def test_a_retained_proof_is_answered_until_the_later_end_then_32002(
+    kind, config, exchange, tmp_path
+):
+    from atp.core.storage import SQLiteProofStore
+
+    store = (
+        InMemoryProofStore(config)
+        if kind == "memory"
+        else SQLiteProofStore(config, db_path=str(tmp_path / "proofs.db"))
+    )
+    proof = _stored_proof(task_id=RETAINED_TASK, ttl=timedelta(seconds=-5))  # already past
+    await store.save(proof)
+    recorded = proof.model_dump(mode="json")
+    until = datetime.now(UTC) + timedelta(seconds=0.6)
+    await store.retain(RETAINED_TASK, until)
+    await store.retain(RETAINED_TASK, until - timedelta(days=1))  # never shortened
+    assert await store.retained_until(RETAINED_TASK) == until
+    handler = ChallengeHandler(store, exchange)
+    answer = await handler.handle(_request(task_id=RETAINED_TASK))
+    # Answered past storage.expires_at, with the Proof as stored: not rewritten.
+    assert answer["result"] == recorded
+    assert answer["result"]["storage"]["expires_at"] == recorded["storage"]["expires_at"]
+    await asyncio.sleep(0.8)
+    answer = await handler.handle(_request(task_id=RETAINED_TASK))
+    assert answer["error"]["code"] == -32002
+    # The record kept of the deleted Proof has the later end.
+    assert await store.expired_at(RETAINED_TASK) == until
+    again = await handler.handle(_request(task_id=RETAINED_TASK))
+    assert again["error"]["code"] == -32002
+    if kind == "memory":
+        await store.stop()
+
+
+@pytest.mark.parametrize("kind", ["memory", "sqlite"])
+async def test_a_later_end_recorded_before_the_proof_is_saved_applies(kind, config, tmp_path):
+    from atp.core.storage import SQLiteProofStore
+
+    store = (
+        InMemoryProofStore(config)
+        if kind == "memory"
+        else SQLiteProofStore(config, db_path=str(tmp_path / "proofs.db"))
+    )
+    until = datetime.now(UTC) + timedelta(hours=1)
+    await store.retain(RETAINED_TASK, until)  # a finding filed before the Task commits
+    proof = _stored_proof(task_id=RETAINED_TASK, ttl=timedelta(seconds=-5))
+    await store.save(proof)
+    assert await store.get_record(RETAINED_TASK) == proof.model_dump(mode="json")
+    if kind == "memory":
+        await store.stop()
+
+
+async def test_an_absent_proof_retained_as_evidence_is_not_reported_expired(store, exchange):
+    """Past its commit's window but within the later end its store recorded, a missing
+    Proof is not expired (-32001: the target cannot produce what it must hold)."""
+    old = datetime.now(UTC) - timedelta(days=100)
+    exchange.get_commit_by_system_and_task = AsyncMock(return_value=_own_commit(old))
+    handler = ChallengeHandler(store, exchange, system_id="a1b2b3")
+    assert (await handler.handle(_request(task_id=OTHER_TASK)))["error"]["code"] == -32002
+    await store.retain(OTHER_TASK, datetime.now(UTC) + timedelta(hours=1))
+    assert (await handler.handle(_request(task_id=OTHER_TASK)))["error"]["code"] == -32001

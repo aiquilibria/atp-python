@@ -229,6 +229,35 @@ class S3ObjectStore:
             raise
         return _version_id(response)
 
+    def extend_retention(self, key: str, until: datetime, *, version: str | None = None) -> None:
+        """
+        Move the ``COMPLIANCE`` retention date of ``key`` (of ``version`` when given)
+        to ``until`` (``s3:PutObjectRetention``, which in ``COMPLIANCE`` mode only
+        ever extends a date): the version's bytes are not rewritten, and S3's
+        lifecycle does not remove a version while it is locked, so the Proof is kept
+        until the new date even past the bucket's lifecycle expiry (its version then
+        sits behind a delete marker, and is read by its version id). The caller asks
+        only for a date later than the one it recorded (S3 refuses to shorten a
+        ``COMPLIANCE`` date); the store reads no retention (no
+        ``s3:GetObjectRetention``). Without Object Lock, nothing to do.
+        """
+        if self.mode is None:
+            return
+        until = until if until.tzinfo else until.replace(tzinfo=UTC)
+        if until.microsecond:
+            until = until.replace(microsecond=0) + timedelta(seconds=1)
+        where: dict[str, Any] = {"Bucket": self.bucket, "Key": self.prefix + key}
+        if version is not None:
+            where["VersionId"] = version
+        try:
+            self.client.put_object_retention(
+                **where, Retention={"Mode": self.mode, "RetainUntilDate": until}
+            )
+        except ClientError as e:
+            if _code(e) in ("NoSuchKey", "NoSuchVersion", "404"):
+                raise KeyError(key) from e
+            raise
+
     def read(self, key: str, *, version: str | None = None) -> StoredObject | None:
         """
         The bytes of ``key`` and their version id: of ``version`` when given (a

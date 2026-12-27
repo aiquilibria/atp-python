@@ -78,7 +78,15 @@ def test_file_object_store_is_create_only_and_retained(tmp_path):
     with pytest.raises(PermissionError):
         store.delete("proofs/a.json")
     assert store.retain_until("proofs/a.json") == until
+    # Kept longer (spec v0.3 §5.1), never shorter; the bytes stay.
+    store.extend_retention("proofs/a.json", until + timedelta(seconds=100))
+    store.extend_retention("proofs/a.json", until - timedelta(seconds=50))
+    assert store.retain_until("proofs/a.json") == until + timedelta(seconds=100)
     clock.now += 101
+    with pytest.raises(PermissionError):
+        store.delete("proofs/a.json")
+    assert store.get("proofs/a.json") == b"one"
+    clock.now += 100
     store.delete("proofs/a.json")
     assert store.get("proofs/a.json") is None
     with pytest.raises(ValueError):

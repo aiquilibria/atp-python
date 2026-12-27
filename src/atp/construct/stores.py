@@ -6,7 +6,10 @@ The SDK's stores over the Construct's ports.
 expires with the request, so two instances receiving the same request cannot both
 accept it. ``ObjectProofStore`` keeps the Construct's Proofs in an ``ObjectStore``
 under a retention lock until each Proof's ``expires_at`` (§5.1) and answers
-Challenges with each Proof exactly as recorded (§12.2).
+Challenges with each Proof exactly as recorded (§12.2). A Proof cited as evidence by an
+assessment its Task filed is kept longer (``retain``, spec v0.3 §5.1): the later end is
+recorded in the index beside the Proof (``retained_until``, the index item kept that
+long plus the tombstone) and the object's lock is moved to it, the object unchanged.
 
 With an index (a ``KeyValueStore``), whether a Proof exists and when it expires is
 read from the index, never inferred from the object store: an object store may be
@@ -53,6 +56,8 @@ from atp.core.storage import ProofStore, proof_from_record
 NONCE_PREFIX = "nonce:"
 PROOF_PREFIX = "proofs/"
 PROOF_INDEX_PREFIX = "proof:"
+# A later end of retention recorded before the Proof is saved (§5.1): applied by save.
+PROOF_RETAIN_PREFIX = "proof-retain:"
 # How long the index remembers a Proof after its expires_at, so that a Challenge
 # then is answered -32002 (expired) rather than -32001 (never existed), §12.2.
 TOMBSTONE_SECONDS = 90 * 86400
@@ -82,6 +87,17 @@ class KVReplayCache:
 def _expires_at(record: dict[str, Any]) -> datetime:
     value = datetime.fromisoformat(record["storage"]["expires_at"].replace("Z", "+00:00"))
     return value if value.tzinfo else value.replace(tzinfo=UTC)
+
+
+def retention_end(record: dict[str, Any]) -> float:
+    """
+    The end of retention of an indexed Proof, in seconds: the later of its
+    ``expires_at`` (the Proof's ``storage.expires_at``) and the ``retained_until`` an
+    assessment citing it as evidence restarted (spec v0.3 §5.1).
+    """
+    end = float(record["expires_at"])
+    later = record.get("retained_until")
+    return max(end, float(later)) if later is not None else end
 
 
 class ObjectProofStore(ProofStore):
@@ -134,25 +150,115 @@ class ObjectProofStore(ProofStore):
         until = (
             proof.expires_at if proof.expires_at.tzinfo else proof.expires_at.replace(tzinfo=UTC)
         )
+        later = self._pending_retention(proof.task_id)
+        lock = (
+            datetime.fromtimestamp(later, tz=UTC)
+            if later is not None and later > until.timestamp()
+            else until
+        )
         try:
             version = self.objects.put(
                 self.key(proof.task_id),
                 proof.model_dump_json().encode("utf-8"),
-                retain_until=until,
+                retain_until=lock,
             )
             if self.index is not None:
                 expires_at = until.timestamp()
                 record: dict[str, Any] = {"key": self.key(proof.task_id), "expires_at": expires_at}
                 if version is not None:
                     record["version"] = version
+                if lock is not until:
+                    record["retained_until"] = lock.timestamp()
                 self.index.put(
                     self.index_key(proof.task_id),
                     record,
                     expect=None,
-                    expires_at=expires_at + self.tombstone_seconds,
+                    expires_at=retention_end(record) + self.tombstone_seconds,
                 )
         except ConditionFailedError as e:
             raise ATPStorageError(f"Proof {proof.task_id} is already stored") from e
+
+    def _pending_retention(self, task_id: str) -> float | None:
+        if self.index is None:
+            return None
+        item = self.index.get(PROOF_RETAIN_PREFIX + task_id)
+        return float(item.value["until"]) if item is not None else None
+
+    async def retain(self, task_id: str, until: datetime) -> None:
+        """
+        Keep the Proof of ``task_id`` at least until ``until`` (spec v0.3 §5.1): the
+        index records the later end beside the Proof (``retained_until``; the item is
+        kept that long plus the tombstone), and the object's lock is moved to it
+        (``ObjectStore.extend_retention``), the object's bytes unchanged. Before the
+        Proof is saved, the end is kept under ``proof-retain:<task_id>`` and ``save``
+        applies it. Without an index, only the object's lock is moved.
+        """
+        at = (until if until.tzinfo else until.replace(tzinfo=UTC)).timestamp()
+        if self.index is None:
+            self._extend_object(task_id, at, None)
+            return
+        for _ in range(16):
+            item = self.index.get(self.index_key(task_id))
+            if item is None:
+                self._record_pending(task_id, at)
+                if self.index.get(self.index_key(task_id)) is None:
+                    return
+                continue  # saved meanwhile: record it on the Proof's own item
+            record = dict(item.value)
+            if at <= retention_end(record):
+                return
+            self._extend_object(task_id, at, record.get("version"))
+            record["retained_until"] = at
+            try:
+                self.index.put(
+                    self.index_key(task_id),
+                    record,
+                    expect=item.version,
+                    expires_at=at + self.tombstone_seconds,
+                )
+                return
+            except ConditionFailedError:
+                continue
+        raise ATPStorageError(f"the index record of {task_id} stayed contended")
+
+    def _record_pending(self, task_id: str, at: float) -> None:
+        assert self.index is not None
+        key = PROOF_RETAIN_PREFIX + task_id
+        for _ in range(16):
+            item = self.index.get(key)
+            if item is not None and float(item.value["until"]) >= at:
+                return
+            try:
+                self.index.put(
+                    key,
+                    {"until": at},
+                    expect=item.version if item is not None else None,
+                    expires_at=at + self.tombstone_seconds,
+                )
+                return
+            except ConditionFailedError:
+                continue
+        raise ATPStorageError(f"the later retention of {task_id} stayed contended")
+
+    def _extend_object(self, task_id: str, at: float, version: Any) -> None:
+        extend = getattr(self.objects, "extend_retention", None)
+        if extend is None:
+            raise ATPStorageError(f"{type(self.objects).__name__} cannot extend a retention lock")
+        try:
+            extend(
+                self.key(task_id),
+                datetime.fromtimestamp(at, tz=UTC),
+                version=str(version) if version else None,
+            )
+        except KeyError as e:
+            raise ATPStorageError(f"the Proof of {task_id} is no longer held") from e
+
+    async def retained_until(self, task_id: str) -> datetime | None:
+        indexed = self._indexed(task_id)
+        later = indexed.get("retained_until") if indexed is not None else None
+        if later is None:
+            later = self._pending_retention(task_id)
+        return datetime.fromtimestamp(float(later), tz=UTC) if later is not None else None
 
     def stored_bytes(self, task_id: str) -> bytes | None:
         """
@@ -172,7 +278,7 @@ class ObjectProofStore(ProofStore):
 
     def _indexed_expiry(self, task_id: str) -> float | None:
         indexed = self._indexed(task_id)
-        return float(indexed["expires_at"]) if indexed is not None else None
+        return retention_end(indexed) if indexed is not None else None
 
     def _read(self, task_id: str, indexed: dict[str, Any]) -> bytes | None:
         """The object of an indexed Proof: the recorded version, else the current one."""
@@ -186,7 +292,7 @@ class ObjectProofStore(ProofStore):
             indexed = self._indexed(task_id)
             if indexed is None:
                 return None
-            if float(indexed["expires_at"]) < self._clock():
+            if retention_end(indexed) < self._clock():
                 raise ATPProofExpiredError(f"Proof for task {task_id} has expired")
             data = self._read(task_id, indexed)
             if data is None:
@@ -206,7 +312,8 @@ class ObjectProofStore(ProofStore):
         return proof_from_record(record) if record is not None else None
 
     async def expired_at(self, task_id: str) -> datetime | None:
-        """The expiry of an indexed Proof whose retention has ended (§12.2)."""
+        """The end of retention of an indexed Proof whose retention has ended (§12.2):
+        a retention an assessment citing it as evidence restarted included (§5.1)."""
         expires_at = self._indexed_expiry(task_id)
         if expires_at is None or expires_at >= self._clock():
             return None
@@ -362,6 +469,8 @@ class StreamStore:
 
 __all__ = [
     "PROOF_PREFIX",
+    "PROOF_RETAIN_PREFIX",
+    "retention_end",
     "STREAM_PREFIX",
     "StreamStore",
     "KVReplayCache",

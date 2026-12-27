@@ -20,6 +20,7 @@ from atp.construct import (
 from atp.construct.local import SQLiteKeyValueStore
 from atp.core.assessment_signature import evidence_hash
 from atp.core.challenge import ChallengeHandler
+from atp.core.exceptions import ATPProofExpiredError
 from atp.core.identity import ExchangeResolver
 from atp.core.models import Dependency
 from atp.core.parts import delegations_of, invocations_of
@@ -959,3 +960,110 @@ async def test_a_caller_of_another_exchange_cannot_be_verified(
     report = await gateway.construct.check_omissions(opened.task_id, [use])
     assert report.checked == [] and report.pending == [] and report.omitted == {}
     assert not [r for r in router.requests[before:] if r.url.host == "other.test"]
+
+
+# ---------------------------------------------------------------------------
+# Evidence restarts retention (spec v0.3 §5.1)
+# ---------------------------------------------------------------------------
+
+
+class FlakyArchive:
+    """An archive that keeps Proofs and their later ends; ``down`` refuses retains."""
+
+    def __init__(self) -> None:
+        self.proofs: dict[str, bytes] = {}
+        self.retained: dict[str, datetime] = {}
+        self.down = 0
+
+    async def put(self, task_id: str, proof: bytes) -> None:
+        self.proofs[task_id] = proof
+
+    async def retain(self, task_id: str, until: datetime) -> None:
+        from atp.construct.ports import ArchiveError
+
+        if self.down:
+            self.down -= 1
+            raise ArchiveError("the archive answered 503")
+        if task_id not in self.proofs:
+            raise ArchiveError(f"no Proof of {task_id}", retryable=False)
+        self.retained[task_id] = until
+
+
+async def test_a_finding_due_at_the_end_of_the_window_is_filed_after_its_evidence_expired(
+    gateway, agent, exchange, clock
+):
+    """The finding becomes due when the caller's window ends, the moment its evidence
+    expires; the check runs a little later (a scheduler's latency). The Proof's bytes are
+    still stored (the store's lifecycle removes them later), so the finding is filed
+    with them as evidence, and restarts their retention: the Proof is kept, unchanged,
+    proof_ttl_seconds from the finding's recorded_at, in the store and the archive. An
+    archive that cannot be reached is asked again."""
+    exchange.clock = clock
+    archive = FlakyArchive()
+    archive.down = 1
+    gateway.construct.archive = archive
+    opened = await open_crm(gateway, agent, clock)
+    never = new_task_id()
+    _, body = await call(gateway, agent, opened.delegations, caller=never, clock=clock)
+    use = body["atp_metadata"]["responder_task_id"]
+    await gateway.construct.close_task(opened.task_id, None, error={"code": "e", "message": "m"})
+    stored = gateway.construct.proofs.stored_bytes(use)
+    assert archive.proofs[use] == stored
+    expires_at = datetime.fromisoformat(json.loads(stored)["storage"]["expires_at"]).timestamp()
+
+    clock.advance(expires_at + 5 - clock())  # past the evidence's own expiry
+    while not exchange.assessments:
+        assert await gateway.scheduler.run_due() >= 1
+    [finding] = exchange.assessments
+    assert (finding["assessed_task_id"], finding["assessor_task_id"]) == (never, use)
+    assert finding["evidence_hash"] == evidence_hash(json.loads(stored))
+    recorded = datetime.fromisoformat(finding["recorded_at"].replace("Z", "+00:00")).timestamp()
+    ttl = gateway.construct.client.config.proof_ttl_seconds
+
+    assert gateway.construct.proofs.stored_bytes(use) == stored  # not rewritten
+    assert (await gateway.construct.proofs.get_record(use)) == json.loads(stored)
+    later = await gateway.construct.proofs.retained_until(use)
+    assert later is not None and later.timestamp() == pytest.approx(recorded + ttl, abs=1)
+    lock = gateway.objects.retain_until(gateway.construct.proofs.key(use))
+    assert lock is not None and lock.timestamp() == pytest.approx(recorded + ttl, abs=1)
+
+    # The archive was down: asked again by the scheduler.
+    assert use not in archive.retained and f"retain-{use}" in gateway.scheduler.pending
+    clock.advance(1)
+    await gateway.scheduler.run_due()
+    assert archive.retained[use].timestamp() == pytest.approx(recorded + ttl, abs=1)
+
+    clock.advance(recorded + ttl - 1 - clock())
+    assert (await gateway.construct.proofs.get_record(use)) == json.loads(stored)
+    clock.advance(2)
+    with pytest.raises(ATPProofExpiredError):
+        await gateway.construct.proofs.get_record(use)
+    assert (await gateway.construct.proofs.expired_at(use)).timestamp() == pytest.approx(
+        recorded + ttl, abs=1
+    )
+
+
+async def test_a_later_end_recorded_before_a_proof_is_stored_applies_when_it_is(gateway, clock):
+    """A finding filed by a Task before it commits (§8.2) restarts the retention of a
+    Proof not yet stored: the store applies the later end when the Proof is saved."""
+    from atp.core.proof import build_invocation, build_outcome, build_proof
+
+    store = gateway.construct.proofs
+    task_id = new_task_id()
+    until = datetime.fromtimestamp(clock() + 7200, tz=UTC)
+    await store.retain(task_id, until)
+    proof = build_proof(
+        system_uri=gateway.construct.system_uri,
+        task_id=task_id,
+        invocation=build_invocation("q"),
+        outcome=build_outcome("r"),
+        ttl_seconds=60,
+        timestamp=datetime.fromtimestamp(clock(), tz=UTC),
+    )
+    await store.save(proof)
+    assert store.stored_bytes(task_id) == proof.model_dump_json().encode()
+    assert (await store.retained_until(task_id)) == until
+    lock = gateway.objects.retain_until(store.key(task_id))
+    assert lock is not None and lock.timestamp() == pytest.approx(until.timestamp())
+    clock.advance(3600)
+    assert (await store.get_record(task_id))["atp_metadata"]["task_id"] == task_id

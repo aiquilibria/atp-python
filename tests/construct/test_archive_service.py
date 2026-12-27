@@ -1378,3 +1378,273 @@ async def test_concurrent_uploads_of_one_task(archive, construct):
         archive.put(construct, task_id, other),
     )
     assert sorted(r[0] for r in results) == [200, 201, 409]
+
+
+# ---------------------------------------------------------------------------
+# Evidence restarts retention (spec v0.3 §5.1)
+# ---------------------------------------------------------------------------
+
+EVIDENCE_TTL = 30
+CRM = "/crm/contacts/read"
+CRM_POLICY = [["==", ".region", "EU"], ["<=", ".limit", 100]]
+
+
+@pytest.fixture(params=["local", "aws"])
+def any_archive(request, router, exchange, clock, tmp_path) -> Archive:
+    """The archive on a directory and SQLite (``archive_local``), and on S3 and DynamoDB."""
+    if request.param == "local":
+        from atp.construct.archive_local import DirectoryObjectStore
+        from atp.construct.local import SQLiteKeyValueStore
+
+        service = ArchiveService(
+            ArchiveSettings(url=URL, retention_seconds=RETENTION_DAYS * 86400),
+            ExchangeReader(EXCHANGE, api_key=ARCHIVE_KEY),
+            DirectoryObjectStore(tmp_path / "archive", clock=clock),
+            SQLiteKeyValueStore(tmp_path / "archive.db", clock=clock),
+            clock=clock,
+        )
+        archive = Archive(service, {"kind": "local", "root": tmp_path / "archive"}, clock)
+    else:
+        stores = request.getfixturevalue("stores")
+        archive = Archive(make_service(stores, clock), {**stores, "kind": "aws"}, clock)
+    router.mount(HOST, archive)
+    return archive
+
+
+def stored_object(archive: Archive, system_id: str, task_id: str) -> bytes:
+    if archive.stores["kind"] == "local":
+        return (archive.stores["root"] / "proofs" / system_id / task_id).read_bytes()
+    return archive.stored(system_id, task_id)
+
+
+def object_lock(archive: Archive, system_id: str, task_id: str) -> float:
+    """When the object store's lock on the stored Proof ends (seconds)."""
+    if archive.stores["kind"] == "local":
+        path = archive.stores["root"] / "proofs" / system_id / (task_id + ".retention")
+        return float(json.loads(path.read_text())["retain_until"])
+    version = archive.object(system_id, task_id)["VersionId"]
+    # The lock of the version written (moto answers GetObjectRetention with 500).
+    head = archive.stores["s3"].head_object(
+        Bucket=BUCKET, Key=f"proofs/{system_id}/{task_id}", VersionId=version
+    )
+    assert head["ObjectLockMode"] == "COMPLIANCE"
+    return float(head["ObjectLockRetainUntilDate"].timestamp())
+
+
+def retention_put(
+    who: Participant, task_id: str, until: float, clock: Clock, **changes: Any
+) -> tuple[str, dict[str, str], bytes]:
+    """The request of ``HttpProofArchive.retain``, as it signs it."""
+    from atp.construct.archive import ARCHIVE_RETAIN_COMMAND
+
+    text = datetime.fromtimestamp(until, tz=UTC).isoformat().replace("+00:00", "Z")
+    body = json.dumps({"retain_until": text}).encode()
+    url, headers = upload(
+        who, task_id, body, clock, cmd=changes.pop("cmd", ARCHIVE_RETAIN_COMMAND), **changes
+    )
+    return url + "/retention", headers, body
+
+
+async def evidence_construct(router, services, clock, tmp_path):
+    """A local Construct whose Proofs, kept EVIDENCE_TTL seconds, go to the archive."""
+    from atp.construct import Construct, ConstructApp, Settings
+    from atp.construct.local import (
+        FileObjectStore,
+        LocalScheduler,
+        SQLiteKeyValueStore,
+        StaticSecrets,
+    )
+    from atp.core.client import ATPClient
+    from atp.core.config import ATPConfig
+    from atp.core.keys import SigningKey
+
+    from .conftest import CRM_TOKEN, make_routes
+
+    key = SigningKey.generate()
+    client = ATPClient(
+        ATPConfig(
+            api_key="test-key",
+            exchange_url=EXCHANGE,
+            signing_key=key,
+            proof_ttl_seconds=EVIDENCE_TTL,
+        )
+    )
+    scheduler = LocalScheduler(auto=False, clock=clock)
+    construct = Construct(
+        client=client,
+        signer=key,
+        kv=SQLiteKeyValueStore(tmp_path / "construct.db", clock=clock),
+        objects=FileObjectStore(tmp_path / "construct-objects", clock=clock),
+        secrets=StaticSecrets({"crm": CRM_TOKEN}),
+        scheduler=scheduler,
+        routes=make_routes(services),
+        settings=Settings(hold_seconds=0.2, retry_initial=0.02),
+        clock=clock,
+        archive=HttpProofArchive(URL, DID, client=client, signer=key),
+    )
+    await construct.start("laptop-construct", url=URL)
+    return construct, ConstructApp(construct), scheduler
+
+
+async def test_an_omission_finding_at_the_end_of_the_window_restarts_its_evidence_retention(
+    any_archive, router, services, exchange, clock, tmp_path, challenger
+):
+    """Spec v0.3 §5.1, §9.5: the caller's and the Construct's retention are 30 seconds,
+    and the caller never commits. The omission finding becomes due when the caller's
+    window ends, the moment the call's Proof (its evidence) would expire, and is filed
+    then; the archive answers a Challenge for that Proof until one full window after the
+    finding's recorded_at, and -32002 only after. The stored bytes are not rewritten."""
+    from atp.construct import AgentTarget, Grant, HttpRequest
+    from atp.core.assessment_signature import evidence_hash
+
+    exchange.clock = clock
+    agent = Participant("agent", "agent", url="https://agent.test/challenge")
+    agent.config.proof_ttl_seconds = EVIDENCE_TTL
+    await agent.register()
+    assert exchange.systems[agent.system_id]["proof_ttl_seconds"] == EVIDENCE_TTL
+    construct, app, scheduler = await evidence_construct(router, services, clock, tmp_path)
+
+    opened = await construct.open_task(
+        AgentTarget(did=agent.did, url="https://agent.test/"),
+        {"q": "find EU contacts"},
+        [Grant(CRM, pol=CRM_POLICY)],
+        deadline=datetime.fromtimestamp(clock() + 10, tz=UTC),
+    )
+    never = new_task_id()  # the caller's Task: never committed
+    headers, body = agent.signed_http(
+        construct.did,
+        opened.delegations,
+        CRM,
+        {"region": "EU", "limit": 10},
+        never,
+        now=int(clock()),
+    )
+    response = await app.handle(HttpRequest("POST", "/", headers, body))
+    assert response.status == 200
+    use = json.loads(response.body)["atp_metadata"]["responder_task_id"]
+    closed = await construct.close_task(opened.task_id, None, error={"code": "e", "message": "m"})
+    assert closed.omissions.pending == [never]
+
+    system_id = construct.client.system_id
+    before = stored_object(any_archive, system_id, use)
+    expires_at = datetime.fromisoformat(json.loads(before)["storage"]["expires_at"]).timestamp()
+    used_at = construct.task_record(opened.task_id)["uses"][0]["used_at"]
+    assert used_at <= expires_at <= used_at + EVIDENCE_TTL + 5
+    assert object_lock(any_archive, system_id, use) == pytest.approx(expires_at, abs=1)
+
+    # The end of the caller's window: the finding is due, and filed.
+    clock.advance(used_at + EVIDENCE_TTL - clock())
+    while exchange.assessments == []:
+        assert await scheduler.run_due() == 1
+    [finding] = exchange.assessments
+    assert (finding["assessed_task_id"], finding["assessor_task_id"]) == (never, use)
+    recorded_at = datetime.fromisoformat(finding["recorded_at"].replace("Z", "+00:00"))
+    recorded = recorded_at.timestamp()
+    assert recorded == pytest.approx(used_at + EVIDENCE_TTL, abs=1)
+
+    # The stored Proof is unchanged, and so its evidence_hash stays valid.
+    after = stored_object(any_archive, system_id, use)
+    assert after == before
+    assert finding["evidence_hash"] == evidence_hash(json.loads(before))
+    assert construct.proofs.stored_bytes(use) == before
+    # Its lock and its record moved to one window after the finding's recorded_at.
+    assert object_lock(any_archive, system_id, use) == pytest.approx(recorded + EVIDENCE_TTL, abs=1)
+    if any_archive.stores["kind"] == "aws":
+        item = any_archive.item(f"proof:{system_id}:{use}")
+        record = json.loads(item["value"]["S"])
+        assert record["expires_at"] == pytest.approx(expires_at)
+        assert record["retained_until"] == pytest.approx(recorded + EVIDENCE_TTL)
+        assert float(item["expires_at"]["N"]) == pytest.approx(
+            recorded + EVIDENCE_TTL + any_archive.service.settings.tombstone_seconds
+        )
+
+    # Challenged afterward, the evidence is still served, exactly as stored...
+    any_archive.clock.now = recorded + EVIDENCE_TTL - 1
+    answer = await any_archive.service.handle(
+        HttpRequest("POST", "/archive", {}, challenge(challenger, construct.did, use, clock))
+    )
+    assert answer.body == b'{"jsonrpc":"2.0","result":' + before + b',"id":7}'
+    assert (await construct.proofs.get_record(use)) == json.loads(before)
+    # ...and expires one full window after the finding's recorded_at, not before.
+    any_archive.clock.now = recorded + EVIDENCE_TTL + 1
+    answer = await any_archive.challenge(challenger, construct.did, use)
+    assert answer["error"]["code"] == -32002
+
+
+async def test_the_archive_keeps_a_proof_longer_unchanged(any_archive, construct, challenger):
+    """PUT {url}/proofs/{task_id}/retention: the object's lock and the record move to
+    retain_until, the stored bytes do not change, Challenges are answered until then
+    and -32002 after; an earlier date changes nothing."""
+    archive, clock = any_archive, any_archive.clock
+    task_id = new_task_id()
+    proof = proof_bytes(construct, task_id, ttl=EVIDENCE_TTL)
+    assert (await archive.put(construct, task_id, proof))[0] == 201
+    expires_at = datetime.fromisoformat(json.loads(proof)["storage"]["expires_at"]).timestamp()
+    until = clock() + 3 * EVIDENCE_TTL
+
+    url, headers, body = retention_put(construct, task_id, until, clock)
+    status, answer = await archive.request("PUT", httpx.URL(url).path, headers, body)
+    assert status == 200
+    assert answer["task_id"] == task_id and answer["system_id"] == construct.system_id
+    assert datetime.fromisoformat(answer["retain_until"].replace("Z", "+00:00")).timestamp() == (
+        pytest.approx(until)
+    )
+    assert stored_object(archive, construct.system_id, task_id) == proof
+    assert object_lock(archive, construct.system_id, task_id) == pytest.approx(until, abs=1)
+
+    # An earlier date: answered with the end of retention as it stands.
+    url, headers, body = retention_put(construct, task_id, expires_at, clock)
+    status, answer = await archive.request("PUT", httpx.URL(url).path, headers, body)
+    assert status == 200
+    assert datetime.fromisoformat(answer["retain_until"].replace("Z", "+00:00")).timestamp() == (
+        pytest.approx(until)
+    )
+
+    clock.now = expires_at + 1  # past the Proof's own storage.expires_at
+    assert "result" in await archive.challenge(challenger, construct.did, task_id)
+    if archive.stores["kind"] == "local":
+        assert archive.service.objects.sweep() == 0  # still locked: kept
+    clock.now = until + 1
+    assert (await archive.challenge(challenger, construct.did, task_id))["error"]["code"] == -32002
+
+
+async def test_keeping_a_proof_longer_is_refused_unless_its_uploader_asks_within_retention(
+    any_archive, construct, local_agent, challenger
+):
+    archive, clock = any_archive, any_archive.clock
+    task_id = new_task_id()
+    proof = proof_bytes(construct, task_id, ttl=EVIDENCE_TTL)
+    assert (await archive.put(construct, task_id, proof))[0] == 201
+    path = httpx.URL(f"{URL}/proofs/{task_id}/retention").path
+    until = clock() + 3 * EVIDENCE_TTL
+
+    status, _ = await archive.request("PUT", path, {}, b'{"retain_until":"2030-01-01T00:00:00Z"}')
+    assert status == 401  # unsigned
+    _, headers, body = retention_put(construct, task_id, until, clock, cmd=ARCHIVE_COMMAND)
+    status, _ = await archive.request("PUT", path, headers, body)
+    assert status in (401, 403)  # an upload's command is not this one
+    _, headers, body = retention_put(local_agent, task_id, until, clock)
+    status, answer = await archive.request("PUT", path, headers, body)
+    assert status == 404  # not a Proof that system stored
+    other = new_task_id()
+    _, headers, body = retention_put(construct, other, until, clock)
+    status, _ = await archive.request(
+        "PUT", httpx.URL(f"{URL}/proofs/{other}/retention").path, headers, body
+    )
+    assert status == 404
+    beyond = clock() + RETENTION_DAYS * 86400 + 60
+    _, headers, body = retention_put(construct, task_id, beyond, clock)
+    status, answer = await archive.request("PUT", path, headers, body)
+    assert status == 422 and answer["error"]["code"] == "beyond_retention"
+    status, _ = await archive.request("POST", path, {}, b"")
+    assert status == 405
+    assert stored_object(archive, construct.system_id, task_id) == proof
+
+    if archive.stores["kind"] == "local":
+        # Its retention ended and the object was removed: it cannot be kept longer.
+        expires_at = datetime.fromisoformat(json.loads(proof)["storage"]["expires_at"])
+        clock.now = expires_at.timestamp() + 1
+        assert archive.service.objects.sweep() == 1
+        _, headers, body = retention_put(construct, task_id, clock() + EVIDENCE_TTL, clock)
+        status, answer = await archive.request("PUT", path, headers, body)
+        assert status == 409 and answer["error"]["code"] == "conflict"

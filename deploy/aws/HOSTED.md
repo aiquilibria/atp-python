@@ -337,6 +337,18 @@ recorded, unexpired Proof, by the recorded version. Every Construct registers
 `ProofRetentionDays` after they are written (Object Lock keeps each one at least until
 its retention date).
 
+**Evidence restarts retention** (spec v0.3 §5.1). A Proof cited as evidence by an
+assessment its Task filed (an omission finding, §9.5) is kept at least
+`proof_ttl_seconds` from the assessment's `recorded_at`. The runtime moves the lock of
+the version written to that date (`PutObjectRetention` with the recorded `VersionId`;
+in `COMPLIANCE` mode it can only move a date later) and records the later end beside
+the Proof (`retained_until` in its record, whose item, and so its DynamoDB TTL
+`expires_at`, then lasts until that end plus the 90 days). The object is not written
+again: its bytes, and so the `evidence_hash` of the Proof as stored, are unchanged.
+Challenges are answered with the Proof until the later end and `-32002` after. No
+permission is added: `s3:PutObjectRetention` and `dynamodb:PutItem` are already the
+runtime's.
+
 **How a stored Proof is protected.** What follows holds for `Proofs` and, word for
 word, for the [Proof archive's](#storage-encryption-and-permissions) bucket `Archive`:
 one function of `hosted.py` (`_proof_bucket`) builds both buckets and both bucket
@@ -369,7 +381,11 @@ encryption.
   `ProofRetentionDays` after it was written, has passed by then; S3 does not remove a
   version still locked), and a delete marker with no version left behind it is removed
   too, as is an upload never completed (1 day). A version made noncurrent early, by an
-  administrator's delete marker, stays until its retention date all the same.
+  administrator's delete marker, stays until its retention date all the same. So does
+  a Proof whose lock was moved later because it is cited as evidence (above): its
+  version goes behind the lifecycle's delete marker `ProofRetentionDays` after it was
+  written, is still read by its `VersionId`, and is removed only once its moved date
+  has passed.
 
 What the lock costs: a stored Proof cannot be withdrawn before its date by anyone, the
 bucket cannot be emptied or deleted before the last date has passed, and
@@ -1282,6 +1298,18 @@ For an upload this means:
 - A Proof whose `expires_at` has already passed is refused (`409`): a retention date
   lies ahead.
 
+**Keeping a Proof longer.** A system that files an assessment citing one of its
+archived Proofs as evidence keeps it `proof_ttl_seconds` from the assessment's
+`recorded_at` (spec v0.3 §5.1), and asks the archive to:
+`PUT {archive_url}/proofs/{task_id}/retention` with `{"retain_until": "<RFC 3339>"}`,
+signed as an upload is but with `cmd` `/atp/proofs/retain` (an operation of the
+archive, not an ATP method; `atp.construct.archive_service`). The archive moves the
+lock of the recorded version to that date (`PutObjectRetention`) and records
+`retained_until` in the item, whose TTL moves with it; the object is not written
+again. `404` when it holds no such Proof of that system, `409` when its retention ended
+and the object is gone, `422` beyond `ProofRetentionDays` from now. The archive's role
+needs nothing more than it has.
+
 A local Construct registers a `proof_ttl_seconds` within the retention (the Exchange's
 `run-config` gives the value).
 
@@ -1308,7 +1336,8 @@ no member's key admits it) may:
   its own Proofs (`s3:GetObjectVersion` reads the version a record names, under a
   delete marker or not; S3 asks `s3:PutObjectRetention` of a put that carries a
   retention date, and in `COMPLIANCE` mode, the only one the bucket policy admits, it
-  can move a date later and never earlier), and no `s3:ListBucket`,
+  can move a date later and never earlier, which is how a Proof cited as evidence is
+  kept longer), and no `s3:ListBucket`,
   `s3:ListBucketVersions`, `s3:DeleteObject`, `s3:DeleteObjectVersion`,
   `s3:BypassGovernanceRetention`, `s3:PutObjectLegalHold`, or any action on the bucket's
   lock, lifecycle, versioning, or policy;
