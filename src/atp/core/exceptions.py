@@ -4,6 +4,13 @@ ATP Exception Classes
 Custom exceptions for ATP operations.
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from atp.core.silence import Silence
+
 
 class ATPError(Exception):
     """Base exception for all ATP-related errors."""
@@ -88,14 +95,18 @@ class ATPNetworkError(ATPError):
     Raised when network communication with backend fails.
 
     Attributes:
-        unproducible: Set by ``ATPClient.challenge`` for a target that gave no answer:
-            ``True`` when its Proof Sketch for the task is committed and the retention
-            window has not elapsed (counted from the findings given, spec §12.2), as for
-            ``ATPChallengeError.unproducible``; ``False`` when not; ``None`` when not
-            determined.
+        unproducible: Set by ``ATPClient.challenge`` for a target that gave no answer
+            to any attempt over the whole period (``silence.established``, spec
+            §12.2): ``True`` when its Proof Sketch for the task is committed and the
+            retention window (counted from the findings given) had not ended at the last
+            attempt; ``False`` when not; ``None`` when not determined, and always while
+            the period runs: a single unanswered attempt establishes nothing.
+        silence: Set by ``ATPClient.challenge``: the record of the unanswered attempts
+            (``atp.core.silence.Silence``), to journal and to resume from.
     """
 
     unproducible: bool | None = None
+    silence: Silence | None = None
 
 
 class ATPAuthError(ATPError):

@@ -549,6 +549,75 @@ async def test_challenge_detects_a_mismatched_object(make_gateway, router, agent
     )
 
 
+async def flaky_challengeable(router, agent, answers: list[bool]):
+    """The agent's challenge endpoint: no answer (a 503 page) while ``answers`` says
+    False, then the ChallengeHandler. Returns the count of attempts received."""
+    handler = ChallengeHandler(agent.store, agent.client)
+    received: list[int] = []
+
+    async def endpoint(request: httpx.Request) -> httpx.Response:
+        received.append(1)
+        if answers and not answers.pop(0):
+            return httpx.Response(503, text="<html>down</html>")
+        return httpx.Response(200, json=await handler.handle(request.content))
+
+    router.mount("agent.test", endpoint)
+    return received
+
+
+async def test_a_silent_agent_does_not_hold_the_principals_answer(
+    make_gateway, router, agent, exchange, clock
+):
+    """No answer to the Challenge coin establishes nothing (§12.2): R is committed with
+    the agent's entry as its commit's verification left it, and the Challenge goes on
+    as scheduled events; silence over the whole period inside the window is then
+    reported, once, as Integrity compromised."""
+    clock.freeze()
+    gateway = await make_gateway(challenge_probability=1.0)
+    received = await flaky_challengeable(router, agent, [False] * 10)
+    opened = await open_crm(gateway, agent, clock)
+    a_task, _, response = await agent_task(agent, gateway, opened, clock)
+    closed = await gateway.construct.close_task(opened.task_id, response)
+    assert not closed.challenged and not closed.commit_pending
+    assert closed.dependencies[0].evaluations[0].evaluation_result == "verified"
+    name = f"challenge-{a_task}"
+    assert name in gateway.scheduler.pending and len(received) == 1
+    compromised = [
+        a
+        for a in exchange.assessments
+        if a["assessed_task_id"] == a_task and a["assessment"] == "compromised"
+    ]
+    assert compromised == []
+    for wait in (50, 100, 150):
+        clock.advance(wait)
+        assert await gateway.scheduler.run_due() == 1
+    assert len(received) == 4 and name not in gateway.scheduler.pending
+    compromised = [
+        a
+        for a in exchange.assessments
+        if a["assessed_task_id"] == a_task and a["assessment"] == "compromised"
+    ]
+    assert len(compromised) == 1
+    assert compromised[0]["assessor_task_id"] == opened.task_id
+    assert not compromised[0].get("evidence_hash")  # no Proof was produced
+
+
+async def test_a_blip_then_an_answer_is_not_compromised(
+    make_gateway, router, agent, exchange, clock
+):
+    clock.freeze()
+    gateway = await make_gateway(challenge_probability=1.0)
+    received = await flaky_challengeable(router, agent, [False])
+    opened = await open_crm(gateway, agent, clock)
+    a_task, _, response = await agent_task(agent, gateway, opened, clock)
+    await gateway.construct.close_task(opened.task_id, response)
+    clock.advance(50)
+    assert await gateway.scheduler.run_due() == 1
+    assert len(received) == 2 and f"challenge-{a_task}" not in gateway.scheduler.pending
+    verdicts = [a["assessment"] for a in exchange.assessments if a["assessed_task_id"] == a_task]
+    assert verdicts == ["verified"]
+
+
 async def test_tampered_outcome_in_the_response_is_compromised(gateway, agent, exchange, clock):
     opened = await open_crm(gateway, agent, clock)
     _, _, response = await agent_task(agent, gateway, opened, clock)

@@ -236,6 +236,7 @@ from atp.core.signed_requests import (
     mcp_args,
     verify_chain,
 )
+from atp.core.silence import Silence
 from atp.core.transport import transport_security_error
 from atp.core.ucan import (
     Delegation,
@@ -2712,7 +2713,18 @@ class Construct:
         await self._archive_retain(task_id, until, attempt=attempt)
 
     async def _challenge(self, agent_did: str, dependency: Dependency, task_id: str) -> bool:
-        """Challenge the agent's Task (§8.3); a failed check marks it compromised."""
+        """
+        Challenge the agent's Task (§8.3); a failed check marks it compromised.
+
+        One attempt, so that the principal's answer never waits on the period of
+        retries (§12.2): a Proof, or a ``-32001``/``-32002`` inside the window, is
+        decisive and recorded in ``R``'s dependency entry. No answer establishes
+        nothing: the entry stays as the commit's verification left it, and the
+        Challenge continues in the background (``_continue_challenge``), journaled
+        with the scheduler's events; silence that persists over the whole period
+        inside the window is then reported as a signed assessment (``R`` is
+        committed by then).
+        """
         try:
             system = await self.resolver.system(agent_did)
             system_id = self.resolver.system_id(agent_did)
@@ -2729,12 +2741,27 @@ class Construct:
                 assessor_task_id=task_id,
                 target_system_id=system_id,
                 target_did=agent_did,
+                wait=False,
+                clock=self._clock,
             )
         except ATPChallengeError as e:
             if e.unproducible:
                 _set_integrity(dependency, IntegrityAssessment.COMPROMISED)
             logger.warning(f"Challenge of {dependency.task_id} failed: {e}")
             return True
+        except ATPNetworkError as e:
+            logger.warning(f"Challenge of {dependency.task_id}: {e}")
+            if e.silence is not None and not e.silence.established:
+                self._continue_challenge(
+                    {
+                        EVENT: "challenge",
+                        "task_id": task_id,
+                        "agent_did": agent_did,
+                        "agent_task_id": dependency.task_id,
+                        "silence": e.silence.to_json(),
+                    }
+                )
+            return False
         except ATPError as e:
             logger.warning(f"Challenge of {dependency.task_id} failed: {e}")
             return False
@@ -2742,6 +2769,92 @@ class Construct:
             logger.warning(f"Challenge of {dependency.task_id}: {message}")
             _set_integrity(dependency, IntegrityAssessment.COMPROMISED)
         return True
+
+    def _continue_challenge(self, event: dict[str, Any]) -> None:
+        """
+        Make the next attempt of a Challenge that got no answer when it is due (event
+        ``challenge``, §12.2). With a scheduler the event carries the record of the
+        attempts, so a restart resumes the period where it stood; without one it runs
+        in this process.
+        """
+        silence = Silence.from_json(event["silence"])
+        due = silence.next_at()
+        if due is None:
+            return
+        if self.scheduler is not None:
+            self.scheduler.schedule(
+                f"challenge-{event['agent_task_id']}",
+                datetime.fromtimestamp(due, tz=UTC),
+                event,
+            )
+        else:
+            self._spawn(self._challenge_after(event, max(0.0, due - self._clock())))
+
+    async def _challenge_after(self, event: dict[str, Any], delay: float) -> None:
+        await asyncio.sleep(delay)
+        await self.continue_challenge(event)
+
+    async def continue_challenge(self, event: dict[str, Any]) -> dict[str, Any]:
+        """
+        The next attempt of a Challenge of the agent's Task ``agent_task_id`` made
+        within ``R`` (``task_id``) that got no answer (§12.2), from the record of its
+        attempts (``silence``). An answer decides it at once: a Proof is verified and
+        its assessment reported by the client; a ``-32001``/``-32002`` inside the
+        window is reported as Integrity ``compromised``; any other code leaves it
+        undetermined. No answer schedules the next attempt until the silence is
+        established; silence over the whole period, every attempt inside the
+        retention window, is reported as Integrity ``compromised``, with the times of
+        the attempts logged as the Construct's evidence (no ``evidence_hash``: no
+        Proof was produced).
+        """
+        task_id = str(event["task_id"])
+        agent_did = str(event["agent_did"])
+        agent_task_id = str(event["agent_task_id"])
+        try:
+            system = await self.resolver.system(agent_did)
+            system_id = self.resolver.system_id(agent_did)
+        except ATPError as e:
+            logger.warning(f"Cannot challenge {agent_did}: {e}")
+            return {"challenge": "undetermined"}
+        if not system.url:
+            return {"challenge": "undetermined"}
+        try:
+            _, verified, _ = await self.client.challenge(
+                system.url,
+                agent_task_id,
+                assessor_task_id=task_id,
+                target_system_id=system_id,
+                target_did=agent_did,
+                silence=Silence.from_json(event["silence"]),
+                wait=False,
+                clock=self._clock,
+            )
+        except ATPChallengeError as e:
+            logger.warning(f"Challenge of {agent_task_id} failed: {e}")
+            if e.unproducible:
+                await self.report_compromised(
+                    agent_did, agent_task_id, task_id, "a Proof it cannot produce"
+                )
+            return {"challenge": "answered", "code": e.code, "unproducible": e.unproducible}
+        except ATPNetworkError as e:
+            silence = e.silence
+            if silence is not None and not silence.established:
+                self._continue_challenge({**event, "silence": silence.to_json()})
+                return {"challenge": "pending", "attempts": len(silence.attempts)}
+            attempts = silence.attempts if silence is not None else []
+            if e.unproducible and silence is not None:
+                logger.warning(f"Challenge of {agent_task_id}: {silence.describe()}")
+                await self.report_compromised(
+                    agent_did,
+                    agent_task_id,
+                    task_id,
+                    "no answer to any Challenge over the period",
+                )
+            return {"challenge": "silent", "unproducible": e.unproducible, "attempts": attempts}
+        except ATPError as e:
+            logger.warning(f"Challenge of {agent_task_id} failed: {e}")
+            return {"challenge": "undetermined"}
+        return {"challenge": "answered", "verified": verified}
 
     async def _await_uses_committed(self, uses: list[dict[str, Any]]) -> None:
         """Wait, bounded, until every Task recorded for a call within ``R`` is committed."""
@@ -3035,7 +3148,8 @@ class Construct:
         Handle a scheduled event: ``deadline`` (close an ``R`` whose agent never
         returned), ``commit`` (retry a pending commit), ``omission`` (check again
         the caller Tasks not yet committed), ``retain`` (ask the archive again to keep
-        a Proof cited as evidence until ``until``, §5.1), or an invocation by the principal:
+        a Proof cited as evidence until ``until``, §5.1), ``challenge`` (the next attempt
+        of a Challenge that got no answer, §12.2), or an invocation by the principal:
         ``run_task`` (open, invoke, close), ``open_task`` (open ``R`` without invoking
         the agent; answers ``{task_id, deadline, delegations, access}``, ``access``
         the issued token and its endpoints for an agent with token access), and
@@ -3074,6 +3188,8 @@ class Construct:
                 task_id, float(event["until"]), attempt=int(event.get("attempt", 1))
             )
             return {"retained": retained}
+        if kind == "challenge":
+            return await self.continue_challenge(event)
         if kind == "recover_streams":
             return {"recovered": await self.recover_streams()}
         if kind == "omission":

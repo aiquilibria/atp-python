@@ -106,6 +106,7 @@ from atp.core.signed_requests import (
     invoke,
     verify_chain,
 )
+from atp.core.silence import Silence
 from atp.core.storage import InMemoryProofStore, ProofStore, SQLiteProofStore
 from atp.core.transport import TransportSecurityError, pq_ssl_context
 from atp.core.ucan import Delegation, Invocation, decode_token
@@ -118,6 +119,8 @@ __all__ = [
     # Challenge (target side)
     "ChallengeHandler",
     "ChallengePolicy",
+    # Silence on a Challenge (challenger side, §12.2)
+    "Silence",
     "challenge_result",
     # Config
     "ATPConfig",

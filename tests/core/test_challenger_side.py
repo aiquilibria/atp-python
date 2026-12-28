@@ -67,6 +67,46 @@ def _agent_answers(body: dict):
     )
 
 
+class _Time:
+    """A clock and a sleep that advances it: no real waiting."""
+
+    def __init__(self, start: float):
+        self.now = start
+        self.slept: list[float] = []
+
+    def clock(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        self.now += seconds
+
+
+def _agent_script(answers: list, sent: list | None = None):
+    """Patch the agent-facing HTTP client to answer the n-th POST with ``answers[n]``:
+    ``"none"`` (the connection fails), ``"html"`` (a 503 that is not JSON-RPC), or a
+    JSON-RPC body. Each request sent is appended to ``sent``."""
+    real = httpx.AsyncClient
+    queue = list(answers)
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if sent is not None:
+            sent.append(json.loads(request.content))
+        step = queue.pop(0)
+        if step == "none":
+            raise httpx.ConnectError("connection refused", request=request)
+        if step == "html":
+            return httpx.Response(503, text="<html>Service Unavailable</html>")
+        status, body = step if isinstance(step, tuple) else (200, step)
+        return httpx.Response(status, json=body)
+
+    transport = httpx.MockTransport(answer)
+    return patch(
+        "atp.core.client.httpx.AsyncClient",
+        lambda **kwargs: real(transport=transport, **kwargs),
+    )
+
+
 # ---------------------------------------------------------------------------
 # committed_within_retention
 # ---------------------------------------------------------------------------
@@ -313,33 +353,34 @@ async def test_a_finding_on_another_task_is_not_counted():
     assert await client.committed_within_retention(TARGET, TASK_ID, findings=[other]) is False
 
 
-@pytest.mark.parametrize("recorded_ago, expected", [(5, True), (15, False)])
+@pytest.mark.parametrize(
+    "recorded_ago, expected",
+    [
+        (50, True),  # the finding restarted the window: it ends 350 s from now
+        (200, False),  # it ends 200 s from now, during the period of retries
+    ],
+)
 async def test_no_answer_within_the_window_is_unproducible(recorded_ago, expected):
+    """Retention 400 s; committed 500 s ago (the commitment's window has ended). Silence
+    over the whole period (300 s) counts when the window, restarted by the finding,
+    holds every attempt; when it ends during the period, the silence does not count."""
     now = datetime.now(UTC)
     client = _client()
-    client.get_system = AsyncMock(return_value=_system(TARGET, ttl=10))
+    client.get_system = AsyncMock(return_value=_system(TARGET, ttl=400))
     client.get_commit_by_system_and_task = AsyncMock(
-        return_value=_commit(timestamp=now - timedelta(seconds=20))
+        return_value=_commit(timestamp=now - timedelta(seconds=500))
     )
-    real = httpx.AsyncClient
-
-    def refuse(request):
-        raise httpx.ConnectError("connection refused", request=request)
-
-    transport = httpx.MockTransport(refuse)
-    with (
-        patch(
-            "atp.core.client.httpx.AsyncClient",
-            lambda **kwargs: real(transport=transport, **kwargs),
-        ),
-        pytest.raises(ATPNetworkError) as info,
-    ):
+    t = _Time(now.timestamp())
+    with _agent_script(["none"] * 4), pytest.raises(ATPNetworkError) as info:
         await client.challenge(
             "https://agent.example.com",
             TASK_ID,
             target_did=f"{X}{TARGET}",
             findings=[_finding(now - timedelta(seconds=recorded_ago))],
+            clock=t.clock,
+            sleep=t.sleep,
         )
+    assert info.value.silence is not None and info.value.silence.established
     assert info.value.unproducible is expected
 
 
@@ -362,3 +403,221 @@ async def test_the_proof_returned_must_be_the_evidence():
                 findings=[_finding(now, evidence)],
             )
         assert verified is expected, message
+
+
+# ---------------------------------------------------------------------------
+# Silence counts only after persistence (spec v0.3 §12.2)
+# ---------------------------------------------------------------------------
+
+
+def _error(code: int) -> dict:
+    return {"jsonrpc": "2.0", "error": {"code": code, "message": "m"}, "id": 1}
+
+
+def _nonces(sent: list) -> list[str]:
+    """The signed invocations sent: each attempt is a freshly signed Challenge."""
+    return [r["params"]["atp_invocation"] for r in sent]
+
+
+async def test_one_blip_then_an_answer_is_not_compromised():
+    """The first attempt gets no answer, the second gets the Proof: verified."""
+    proof = make_proof(task_id=TASK_ID, system_uri=f"https://exchange.example.com/systems/{TARGET}")
+    raw = proof.model_dump(mode="json")
+    client = _client()
+    client.get_commit_by_system_and_task = AsyncMock(return_value=_commit(raw))
+    t = _Time(datetime.now(UTC).timestamp())
+    start = t.now
+    sent: list = []
+    with _agent_script(["none", {"jsonrpc": "2.0", "result": raw, "id": 1}], sent):
+        _, verified, _ = await client.challenge(
+            "https://agent.example.com",
+            TASK_ID,
+            target_system_id=TARGET,
+            clock=t.clock,
+            sleep=t.sleep,
+        )
+    assert verified
+    assert t.now == pytest.approx(start + 50)  # retried after a sixth of the period
+    assessment = client.report_assessment.call_args.kwargs["assessment"]
+    assert client.report_assessment.await_count == 1 and assessment == "verified"
+    assert len(set(_nonces(sent))) == 2  # each attempt freshly signed
+
+
+async def test_silence_over_the_whole_period_inside_the_window_is_unproducible():
+    client = _client()
+    client.get_commit_by_system_and_task = AsyncMock(return_value=_commit())
+    t = _Time(datetime.now(UTC).timestamp())
+    start = t.now
+    sent: list = []
+    journal: list = []
+
+    async def on_attempt(silence) -> None:
+        journal.append(silence.to_json())
+
+    with (
+        _agent_script(["none", "html", "none", "none"], sent),
+        pytest.raises(ATPNetworkError) as info,
+    ):
+        await client.challenge(
+            "https://agent.example.com",
+            TASK_ID,
+            target_system_id=TARGET,
+            on_attempt=on_attempt,
+            clock=t.clock,
+            sleep=t.sleep,
+        )
+    silence = info.value.silence
+    assert info.value.unproducible is True
+    assert silence.attempts == pytest.approx([start, start + 50, start + 150, start + 300])
+    assert t.slept == pytest.approx([50, 100, 150])  # backing off, never more than half the period
+    assert [len(j["attempts"]) for j in journal] == [1, 2, 3, 4]
+    assert len(set(_nonces(sent))) == 4
+    client.report_assessment.assert_not_awaited()  # a reported condition only
+
+
+async def test_silence_does_not_count_when_the_window_ends_during_the_period():
+    """Committed now, retention 100 s: the window ends before the last attempt."""
+    client = _client()
+    client.get_system = AsyncMock(return_value=_system(TARGET, ttl=100))
+    t = _Time(datetime.now(UTC).timestamp())
+    client.get_commit_by_system_and_task = AsyncMock(
+        return_value=_commit(timestamp=datetime.fromtimestamp(t.now, tz=UTC))
+    )
+    with _agent_script(["none"] * 4), pytest.raises(ATPNetworkError) as info:
+        await client.challenge(
+            "https://agent.example.com",
+            TASK_ID,
+            target_system_id=TARGET,
+            clock=t.clock,
+            sleep=t.sleep,
+        )
+    assert info.value.silence.established
+    assert info.value.unproducible is False
+
+
+async def test_an_explicit_32002_inside_the_window_is_decisive_at_once():
+    client = _client()
+    client.get_commit_by_system_and_task = AsyncMock(return_value=_commit())
+    t = _Time(datetime.now(UTC).timestamp())
+    sent: list = []
+    with _agent_script([_error(-32002)], sent), pytest.raises(ATPChallengeError) as info:
+        await client.challenge(
+            "https://agent.example.com",
+            TASK_ID,
+            target_system_id=TARGET,
+            clock=t.clock,
+            sleep=t.sleep,
+        )
+    assert info.value.unproducible is True
+    assert len(sent) == 1 and t.slept == []  # not retried
+
+
+@pytest.mark.parametrize("code", [-32003, -32004, -32005, -32006, -32007])
+async def test_an_access_refusal_after_silence_is_undetermined(code):
+    client = _client()
+    client.get_commit_by_system_and_task = AsyncMock(return_value=_commit())
+    t = _Time(datetime.now(UTC).timestamp())
+    # -32005 as an archive sends it: a JSON-RPC answer with status 503 is an answer.
+    with _agent_script(["none", (503, _error(code))]), pytest.raises(ATPChallengeError) as info:
+        await client.challenge(
+            "https://agent.example.com",
+            TASK_ID,
+            target_system_id=TARGET,
+            clock=t.clock,
+            sleep=t.sleep,
+        )
+    assert info.value.code == code and info.value.unproducible is None
+
+
+@pytest.mark.parametrize("configured", ["argument", "config"])
+async def test_the_period_is_never_more_than_300_seconds(configured):
+    client = _client()
+    if configured == "config":
+        client.config = ATPConfig(
+            api_key="k",
+            exchange_url="https://exchange.example.com",
+            challenge_silence_seconds=900,
+        )
+    client.get_commit_by_system_and_task = AsyncMock(return_value=_commit())
+    t = _Time(datetime.now(UTC).timestamp())
+    start = t.now
+    with _agent_script(["none"] * 4), pytest.raises(ATPNetworkError) as info:
+        await client.challenge(
+            "https://agent.example.com",
+            TASK_ID,
+            target_system_id=TARGET,
+            silence_period=900 if configured == "argument" else None,
+            clock=t.clock,
+            sleep=t.sleep,
+        )
+    assert info.value.silence.period == 300
+    assert info.value.silence.attempts[-1] == pytest.approx(start + 300)
+    assert info.value.unproducible is True
+
+
+async def test_one_attempt_at_a_time_resumes_from_the_journal():
+    """wait=False: each call makes one attempt; the record, journaled, resumes the
+    period where it stood (a restart neither restarts nor counts it)."""
+    from atp.core.silence import Silence
+
+    client = _client()
+    client.get_commit_by_system_and_task = AsyncMock(return_value=_commit())
+    t = _Time(datetime.now(UTC).timestamp())
+    start = t.now
+    journal = None
+    for n in range(4):
+        with _agent_script(["none"]), pytest.raises(ATPNetworkError) as info:
+            await client.challenge(
+                "https://agent.example.com",
+                TASK_ID,
+                target_system_id=TARGET,
+                silence=Silence.from_json(journal) if journal else None,
+                wait=False,
+                clock=t.clock,
+            )
+        silence = info.value.silence
+        journal = silence.to_json()  # what a crash leaves behind
+        if n < 3:
+            assert not silence.established and info.value.unproducible is None
+            t.now = silence.next_at()
+    assert silence.established and info.value.unproducible is True
+    assert silence.attempts == pytest.approx([start, start + 50, start + 150, start + 300])
+
+
+async def test_a_canceled_challenge_counts_nothing():
+    import asyncio
+
+    client = _client()
+    client.get_commit_by_system_and_task = AsyncMock(return_value=_commit())
+    t = _Time(datetime.now(UTC).timestamp())
+
+    async def canceled(_: float) -> None:
+        raise asyncio.CancelledError
+
+    with _agent_script(["none"]), pytest.raises(asyncio.CancelledError):
+        await client.challenge(
+            "https://agent.example.com",
+            TASK_ID,
+            target_system_id=TARGET,
+            clock=t.clock,
+            sleep=canceled,
+        )
+    client.get_commit_by_system_and_task.assert_not_awaited()
+    client.report_assessment.assert_not_awaited()
+
+
+def test_an_attempt_after_a_long_stop_starts_a_new_period():
+    from atp.core.silence import Silence, silence_period
+
+    s = Silence(TASK_ID)
+    s.record(0)
+    s.record(50)
+    assert s.next_at() == 150
+    s.record(250)  # 200 s after the last: the silence between is not shown
+    assert s.attempts == [250] and s.next_at() == 300
+    assert silence_period(None) == 300 and silence_period(900) == 300
+    assert silence_period(60) == 60 and silence_period(0) == 300
+    # A minimal schedule meets the rule: three attempts, half a period apart.
+    m = Silence(TASK_ID, period=60, attempts=[0, 30, 60])
+    assert m.established and m.next_at() is None
+    assert not Silence(TASK_ID, attempts=[0]).established

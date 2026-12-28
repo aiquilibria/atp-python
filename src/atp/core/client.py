@@ -79,6 +79,8 @@ from atp.core.signed_requests import (
     challenge_invocation,
     with_jsonrpc_params,
 )
+from atp.core.silence import Silence
+from atp.core.silence import silence_period as bounded_silence_period
 from atp.core.streams import verify_stream
 from atp.core.transport import is_loopback, pq_ssl_context, transport_security_error
 from atp.core.verification import (
@@ -214,6 +216,15 @@ def evidence_findings(
             continue
         out.append((str(evidence), recorded if recorded.tzinfo else recorded.replace(tzinfo=UTC)))
     return out
+
+
+class _NoAnswerError(Exception):
+    """One attempt of a Challenge got no answer (spec §12.2): ``cause``, when given, is
+    the failure of the request."""
+
+    def __init__(self, message: str, cause: BaseException | None = None):
+        super().__init__(message)
+        self.cause = cause
 
 
 def _network_error(message: str, error: httpx.RequestError) -> ATPError:
@@ -1508,6 +1519,13 @@ class ATPClient:
         target_system_id: str | None = None,
         target_did: str | None = None,
         findings: Any = None,
+        *,
+        silence: Silence | None = None,
+        silence_period: float | None = None,
+        wait: bool = True,
+        on_attempt: Callable[[Silence], Awaitable[None]] | None = None,
+        clock: Callable[[], float] | None = None,
+        sleep: Callable[[float], Awaitable[Any]] | None = None,
     ) -> tuple[Proof, bool, str]:
         """
         Challenge an ATP-compliant agent to provide proof for a task and verify it.
@@ -1551,6 +1569,31 @@ class ATPClient:
                 ``target_system_id`` defaults to their ``assessor_system_id``. Without
                 findings the window is the commitment's alone: lenient by design, it
                 never calls a Proof unproducible before the target's window has ended.
+            silence: The record of earlier unanswered attempts of this Challenge, as
+                journaled (``Silence.from_json``), to resume a period where it stood
+                after a restart: still counted from its first attempt.
+            silence_period: The period of retries in seconds (default
+                ``ATPConfig.challenge_silence_seconds``, 300); never more than 300: a
+                larger value behaves as 300 (spec §12.2).
+            wait: True (default): retry an unanswered Challenge over the period, with
+                backoff, until it is answered or the silence is established. False: make
+                one attempt; on no answer, raise ``ATPNetworkError`` with ``silence``
+                pending (``silence.next_at()`` says when to try again, passing it back
+                as ``silence``). A caller that must not block on the period (a
+                principal waiting for an answer) uses False and continues in the
+                background.
+            on_attempt: Awaited with the record after each unanswered attempt, to
+                journal it with the caller's pending work.
+            clock, sleep: The clock (epoch seconds) and the wait (for tests).
+
+        No answer — the connection fails or times out, or what comes back is not a
+        JSON-RPC response — establishes nothing by itself (spec §12.2). Silence counts
+        as a Proof the target cannot produce only when every attempt of the period was
+        unanswered, at least three, the last at the period's end, and the last inside
+        the retention window. An answer ends the period at once: the Proof (verified),
+        or a JSON-RPC error (``-32001``/``-32002`` decisive; any other code
+        undetermined). A transport refused by this client's own policy (§7.7), and a
+        canceled call, count for nothing.
 
         Returns:
             ``(proof, verified, message)`` — always a 3-tuple.
@@ -1559,9 +1602,11 @@ class ATPClient:
         Raises:
             ATPChallengeError: If the target answers with a JSON-RPC error
             ATPQueryError: If the challenge request fails or the proof is unparseable
-            ATPNetworkError: If network communication fails (no answer); its
-                ``unproducible`` is set as for ``ATPChallengeError`` when the target
-                system is known
+            ATPNetworkError: If the target gave no answer: with ``silence``, the
+                record of the attempts. Once ``silence.established``, its
+                ``unproducible`` is set when the target system is known: ``True`` when
+                the Task is committed and its retention window had not ended at the last
+                attempt. Before then (``wait=False``) ``unproducible`` is ``None``.
             ValueError: If neither ``target_system_id`` nor ``target_did`` is given
             RuntimeError: If no system has been registered (challenger identity required)
 
@@ -1592,140 +1637,216 @@ class ATPClient:
                     "target_system_id or target_did"
                 )
             target_did = self.target_did(target_system_id)
-        request_payload = self.challenge_request(
-            task_id, target_did, caller_task_id=assessor_task_id
-        )
+        clock = clock or time.time
+        sleep = sleep or asyncio.sleep
+        if silence is None:
+            configured = (
+                silence_period
+                if silence_period is not None
+                else getattr(self.config, "challenge_silence_seconds", None)
+            )
+            silence = Silence(task_id, period=bounded_silence_period(configured))
+
+        async def no_answer_error(cause: BaseException | None) -> ATPNetworkError:
+            assert silence is not None
+            if silence.established:
+                error = ATPNetworkError(
+                    f"No answer to the Challenge for task {task_id} over "
+                    f"{silence.period:g} s: {silence.describe()} (spec §12.2)"
+                )
+                if target_system_id:
+                    # Silence counts only when every attempt fell inside the retention
+                    # window: checked at the last one (§12.2).
+                    error.unproducible = await self.committed_within_retention(
+                        target_system_id, task_id, findings=findings, at=silence.last
+                    )
+                    if error.unproducible:
+                        logger.warning(
+                            f"{target_system_id} gave no answer to any Challenge for task "
+                            f"{task_id} over the period, inside its retention window: it "
+                            "cannot produce the Proof it committed to (spec §12.2)"
+                        )
+            else:
+                due = silence.next_at()
+                when = datetime.fromtimestamp(due, tz=UTC).isoformat() if due is not None else "?"
+                error = ATPNetworkError(
+                    f"No answer to the Challenge for task {task_id} "
+                    f"({len(silence.attempts)} attempt(s)); a single unanswered attempt "
+                    f"establishes nothing: the next attempt is due at {when} (spec §12.2)"
+                )
+            error.silence = silence
+            if cause is not None:
+                error.__cause__ = cause
+            return error
+
+        if silence.established:
+            raise await no_answer_error(None)
+
+        logger.info(f"Challenging agent at {agent_url} for task {task_id}...")
+        while True:
+            due = silence.next_at()
+            if wait and due is not None and clock() < due:
+                await sleep(due - clock())
+            attempted_at = clock()
+            try:
+                data = await self._challenge_once(agent_url, task_id, target_did, assessor_task_id)
+            except _NoAnswerError as e:
+                silence.record(attempted_at)
+                if on_attempt is not None:
+                    await on_attempt(silence)
+                if silence.established or not wait:
+                    raise await no_answer_error(e.cause) from e.cause
+                logger.warning(f"{e}; retrying (spec §12.2)")
+                continue
+            break
 
         try:
-            logger.info(f"Challenging agent at {agent_url} for task {task_id}...")
-
-            # Create a temporary client for the agent URL
-            async with httpx.AsyncClient(
-                timeout=self.config.commit_timeout, verify=self.tls_verify(agent_url)
-            ) as agent_client:
-                response = await agent_client.post(agent_url, json=request_payload)
-
-                if response.status_code != 200:
-                    error_detail = response.text if response.text else "Unknown error"
-                    raise ATPQueryError(
-                        f"Challenge failed with status {response.status_code}: {error_detail}"
-                    )
-
-                data = _json(response)
-
-                # Check for JSON-RPC error
-                if "error" in data and data.get("error"):
-                    error = data["error"]
-                    error_message = error.get("message", "Unknown error")
-                    error_code = error.get("code", -1)
-                    error_data = error.get("data")
-                    error_reason = (
-                        error_data.get("reason", "unknown")
-                        if isinstance(error_data, dict)
-                        else "unknown"
-                    )
-
-                    unproducible = None
-                    if target_system_id and error_code in (-32001, -32002):
-                        unproducible = await self.committed_within_retention(
-                            target_system_id, task_id, findings=findings
-                        )
-                        if unproducible:
-                            logger.warning(
-                                f"{target_system_id} cannot produce the Proof it committed for "
-                                f"task {task_id} within its retention window (spec §12.2)"
-                            )
-                    raise ATPChallengeError(
-                        f"Challenge failed (code {error_code}): {error_message} (reason: {error_reason})",
-                        code=error_code,
-                        reason=error_reason,
-                        unproducible=unproducible,
-                    )
-
-                # Extract result
-                if "result" not in data:
-                    raise ATPQueryError("Invalid JSON-RPC response: missing 'result' field")
-
-                # The result is the full Proof of spec §5.1. Verification hashes the
-                # raw JSON as received; the parsed model is what the caller gets back.
-                raw_proof = data["result"]
-                try:
-                    proof = Proof.model_validate(raw_proof)
-                except Exception as e:
-                    logger.error(f"Failed to parse Proof: {e}")
-                    raise ATPQueryError(f"Invalid proof structure from agent: {e}") from e
-
-                logger.info(f"✓ Challenge successful for task {task_id}")
-
-                # If verification disabled, return proof only
-                if not verify:
-                    logger.warning(
-                        "Verification disabled - proof not validated against ATP Exchange"
-                    )
-                    return proof, False, "Verification skipped"
-
-                verified, message, definite = await self._verify_raw(raw_proof)
-                # The evidence of a finding is the Proof as stored: it must hash to the
-                # finding's evidence_hash, or the target cannot produce what it cited.
-                if cited and any(hash_evidence(raw_proof) != h for h, _ in cited):
-                    verified, definite = False, True
-                    message = (
-                        "The Proof returned does not hash to the evidence_hash of the "
-                        "finding that cites it: not the evidence (spec §12.2)"
-                    )
-
-                # Auto-report a definite integrity verdict — fire-and-forget.
-                # A failure to report does NOT cause challenge() to raise.
-                if definite:
-                    assessed_system_id = proof.atp_metadata.system_uri.rstrip("/").rsplit("/", 1)[
-                        -1
-                    ]
-                    try:
-                        await self.report_assessment(
-                            assessed_system_id=assessed_system_id,
-                            assessed_task_id=proof.task_id,
-                            dimension=AssessmentDimension.INTEGRITY,
-                            assessment=(
-                                IntegrityAssessment.VERIFIED
-                                if verified
-                                else IntegrityAssessment.COMPROMISED
-                            ),
-                            assessed_at=datetime.now(UTC),
-                            assessor_task_id=assessor_task_id,
-                            evidence=raw_proof,  # the Proof the Challenge returned (§9.3)
-                        )
-                        logger.info(
-                            f"Integrity assessment reported: "
-                            f"{'verified' if verified else 'compromised'} "
-                            f"for {assessed_system_id}/{proof.task_id}"
-                        )
-                    except Exception as e:
-                        logger.warning(f"Failed to report integrity assessment (non-fatal): {e}")
-
-                return proof, verified, message
-
-        except httpx.RequestError as e:
-            error = _network_error(f"Network error during challenge: {e}", e)
-            if isinstance(error, ATPNetworkError) and target_system_id:
-                # No answer: as a -32002 (§12.2).
-                error.unproducible = await self.committed_within_retention(
-                    target_system_id, task_id, findings=findings
+            # Check for JSON-RPC error: an answer, decisive at once (§12.2).
+            if "error" in data and data.get("error"):
+                error = data["error"]
+                error = error if isinstance(error, dict) else {"message": str(error)}
+                error_message = error.get("message", "Unknown error")
+                error_code = error.get("code", -1)
+                error_data = error.get("data")
+                error_reason = (
+                    error_data.get("reason", "unknown")
+                    if isinstance(error_data, dict)
+                    else "unknown"
                 )
-            raise error from e
+
+                unproducible = None
+                if target_system_id and error_code in (-32001, -32002):
+                    unproducible = await self.committed_within_retention(
+                        target_system_id, task_id, findings=findings, at=attempted_at
+                    )
+                    if unproducible:
+                        logger.warning(
+                            f"{target_system_id} cannot produce the Proof it committed for "
+                            f"task {task_id} within its retention window (spec §12.2)"
+                        )
+                raise ATPChallengeError(
+                    f"Challenge failed (code {error_code}): {error_message} (reason: {error_reason})",
+                    code=error_code,
+                    reason=error_reason,
+                    unproducible=unproducible,
+                )
+
+            # Extract result
+            if "result" not in data:
+                raise ATPQueryError("Invalid JSON-RPC response: missing 'result' field")
+
+            # The result is the full Proof of spec §5.1. Verification hashes the
+            # raw JSON as received; the parsed model is what the caller gets back.
+            raw_proof = data["result"]
+            try:
+                proof = Proof.model_validate(raw_proof)
+            except Exception as e:
+                logger.error(f"Failed to parse Proof: {e}")
+                raise ATPQueryError(f"Invalid proof structure from agent: {e}") from e
+
+            logger.info(f"✓ Challenge successful for task {task_id}")
+
+            # If verification disabled, return proof only
+            if not verify:
+                logger.warning("Verification disabled - proof not validated against ATP Exchange")
+                return proof, False, "Verification skipped"
+
+            verified, message, definite = await self._verify_raw(raw_proof)
+            # The evidence of a finding is the Proof as stored: it must hash to the
+            # finding's evidence_hash, or the target cannot produce what it cited.
+            if cited and any(hash_evidence(raw_proof) != h for h, _ in cited):
+                verified, definite = False, True
+                message = (
+                    "The Proof returned does not hash to the evidence_hash of the "
+                    "finding that cites it: not the evidence (spec §12.2)"
+                )
+
+            # Auto-report a definite integrity verdict — fire-and-forget.
+            # A failure to report does NOT cause challenge() to raise.
+            if definite:
+                assessed_system_id = proof.atp_metadata.system_uri.rstrip("/").rsplit("/", 1)[-1]
+                try:
+                    await self.report_assessment(
+                        assessed_system_id=assessed_system_id,
+                        assessed_task_id=proof.task_id,
+                        dimension=AssessmentDimension.INTEGRITY,
+                        assessment=(
+                            IntegrityAssessment.VERIFIED
+                            if verified
+                            else IntegrityAssessment.COMPROMISED
+                        ),
+                        assessed_at=datetime.now(UTC),
+                        assessor_task_id=assessor_task_id,
+                        evidence=raw_proof,  # the Proof the Challenge returned (§9.3)
+                    )
+                    logger.info(
+                        f"Integrity assessment reported: "
+                        f"{'verified' if verified else 'compromised'} "
+                        f"for {assessed_system_id}/{proof.task_id}"
+                    )
+                except Exception as e:
+                    logger.warning(f"Failed to report integrity assessment (non-fatal): {e}")
+
+            return proof, verified, message
         except ATPQueryError:
             # Re-raise our custom exceptions
             raise
         except (KeyError, ValueError) as e:
             raise ATPQueryError(f"Invalid response from agent: {e}")
 
+    async def _challenge_once(
+        self,
+        agent_url: str,
+        task_id: str,
+        target_did: str,
+        assessor_task_id: str | None,
+    ) -> dict[str, Any]:
+        """
+        One attempt of a Challenge: a freshly signed request (a new nonce, ``iat`` and
+        ``exp``, spec §7.5), sent to ``agent_url``. Returns the JSON-RPC response, with
+        any HTTP status. Raises ``_NoAnswerError`` when there is none (the connection failed
+        or timed out, or what came back is not a JSON-RPC response), and a
+        ``TransportSecurityError`` when this client's own transport policy refused the
+        connection (§7.7), which is not the target's silence.
+        """
+        request_payload = self.challenge_request(
+            task_id, target_did, caller_task_id=assessor_task_id
+        )
+        try:
+            async with httpx.AsyncClient(
+                timeout=self.config.commit_timeout, verify=self.tls_verify(agent_url)
+            ) as agent_client:
+                response = await agent_client.post(agent_url, json=request_payload)
+        except httpx.RequestError as e:
+            error = _network_error(f"Network error during challenge: {e}", e)
+            if not isinstance(error, ATPNetworkError):
+                raise error from e  # the challenger's own TLS policy (§7.7)
+            raise _NoAnswerError(f"No answer to the Challenge for task {task_id}: {e}", e) from e
+        try:
+            data = response.json()
+        except ValueError:
+            data = None
+        if not isinstance(data, dict) or not (
+            ("error" in data and data.get("error")) or "result" in data
+        ):
+            detail = (response.text or "").strip()[:200] or "no body"
+            raise _NoAnswerError(
+                f"No JSON-RPC answer to the Challenge for task {task_id} "
+                f"(status {response.status_code}: {detail})"
+            )
+        return data
+
     async def committed_within_retention(
         self,
         system_id: str,
         task_id: str,
         findings: Any = None,
+        at: datetime | float | None = None,
     ) -> bool | None:
         """
-        Whether ``system_id`` committed ``task_id`` and must still hold its Proof (§12.2).
+        Whether ``system_id`` committed ``task_id`` and must still hold its Proof (§12.2)
+        at ``at`` (a datetime or epoch seconds; default now): the time of a decisive
+        answer, or of the last attempt of a period of silence.
 
         A Challenge answered with -32001 or -32002 for such a task means the target
         cannot produce a Proof it committed to; the Challenger MAY then record
@@ -1760,7 +1881,13 @@ class ATPClient:
         for _, recorded in evidence_findings(findings, system_id, task_id):
             start = max(start, recorded)
         retention_ends = start + timedelta(seconds=system.proof_ttl_seconds)
-        return datetime.now(UTC) < retention_ends
+        if at is None:
+            when = datetime.now(UTC)
+        elif isinstance(at, datetime):
+            when = at if at.tzinfo else at.replace(tzinfo=UTC)
+        else:
+            when = datetime.fromtimestamp(at, tz=UTC)
+        return when < retention_ends
 
     async def report_assessment(
         self,

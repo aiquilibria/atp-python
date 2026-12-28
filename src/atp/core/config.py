@@ -37,6 +37,7 @@ class ATPConfig:
         proof_db_path: str | None = None,
         signing_key: Signer | None = None,
         tls_context: ssl.SSLContext | None = None,
+        challenge_silence_seconds: float = 300.0,
     ):
         """
         Initialize ATP configuration.
@@ -64,6 +65,10 @@ class ATPConfig:
                 ``atp.core.transport.pq_ssl_context()``: TLS 1.3 with key exchange
                 restricted to X25519MLKEM768 (spec §7.7). Pass another only if it
                 enforces the same.
+            challenge_silence_seconds: How long a Challenger retries a Challenge that
+                gets no answer before the silence counts (spec §12.2), from the first
+                attempt: 300 by default, and never more than 300 (a larger value
+                behaves as 300).
         """
         # Load from environment variables if not provided
         self.api_key = api_key or os.getenv("ATP_API_KEY")
@@ -100,6 +105,7 @@ class ATPConfig:
 
         self.signing_key = signing_key or _signing_key_from_env()
         self.tls_context = tls_context
+        self.challenge_silence_seconds = min(float(challenge_silence_seconds), 300.0)
 
         # Validate required fields
         if not self.api_key:
