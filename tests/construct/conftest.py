@@ -51,8 +51,13 @@ class Clock:
         self.offset += seconds
 
     def freeze(self) -> None:
-        """Stop the wall clock where it is (``advance`` still moves it)."""
-        self.frozen = time.time()
+        """
+        Stop the wall clock where it is (``advance`` still moves it), at a whole
+        millisecond: a scheduler keeps an event's time as a datetime, which has
+        microseconds, so a time with finer digits could come back a fraction later
+        than it went in, and an event due exactly at ``advance(n)`` would not be due.
+        """
+        self.frozen = round(time.time(), 3)
 
 
 @pytest.fixture
