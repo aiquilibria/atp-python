@@ -75,8 +75,23 @@ class TestATPTaskContext:
             # Check proof was stored
             stored = await proof_store.get(task.atp_task_id)
             assert stored is not None
-            assert stored.proof_data.task.invocation["input"]["query"] == "test query"
-            assert stored.proof_data.task.outcome["response"]["text"] == "test response"
+            assert stored.invocation["input"]["query"] == "test query"
+            assert stored.outcome["result"]["response"] == "test response"
+            # Spec v0.2.1 §5.1 shapes
+            assert stored.invocation == {
+                "method": "query",
+                "trigger": {"source": "user_api"},
+                "input": {"query": "test query"},
+            }
+            assert stored.outcome == {
+                "result": {"response": "test response", "actions": []},
+                "status": "success",
+                "error": None,
+            }
+            # The committed sketch is the Proof without its content (spec §5.2)
+            sketch = mock_commit.call_args.kwargs["proof_sketch"]
+            assert sketch.model_dump(mode="json") == stored.to_sketch().model_dump(mode="json")
+            assert task.proof is not None and task.outcome == stored.outcome
 
             # Check commit was attempted
             assert mock_commit.called
@@ -90,18 +105,41 @@ class TestATPTaskContext:
             # No commit should happen
             assert not mock_commit.called
 
-    async def test_context_no_commit_on_error(self, atp_client, proof_store):
-        """Test no commit if exception occurs."""
-        with patch.object(atp_client, "create_commit", new=AsyncMock()) as mock_commit:
-            try:
-                async with atp_task(atp_client, proof_store, "test query") as task:
-                    task.set_response("test response")
-                    raise ValueError("Test error")
-            except ValueError:
-                pass
+    async def test_failed_task_is_recorded_and_committed(self, atp_client, proof_store):
+        """Spec §5.1: a failed Task is recorded, hashed, and committed like any other."""
+        from atp.core.hashing import hash_with_prefix
 
-            # No commit should happen on error
-            assert not mock_commit.called
+        with patch.object(atp_client, "create_commit", new=AsyncMock()) as mock_commit:
+            with pytest.raises(ValueError) as info:
+                async with atp_task(atp_client, proof_store, "test query") as task:
+                    task.set_response("partial")
+                    raise ValueError("Test error")
+
+            assert mock_commit.called  # committed although the task failed
+            stored = await proof_store.get(task.atp_task_id)
+            assert stored.outcome == {
+                "status": "error",
+                "error": {"code": "ValueError", "message": "Test error"},
+            }
+            assert stored.cryptography.outcome_hash == hash_with_prefix(stored.outcome)
+            sketch = mock_commit.call_args.kwargs["proof_sketch"]
+            assert sketch.cryptography.outcome_hash == stored.cryptography.outcome_hash
+            # The response context carries the failed outcome (§7.3).
+            assert info.value.atp_response_context == task.response_context()
+            assert task.response_context()["outcome"]["status"] == "error"
+
+    async def test_explicit_error_with_partial_result(self, atp_client, proof_store):
+        with patch.object(atp_client, "create_commit", new=AsyncMock()) as mock_commit:
+            async with atp_task(atp_client, proof_store, "test query") as task:
+                task.set_error(
+                    "upstream_timeout", "Lab analyzer timed out", {"response": "partial"}
+                )
+            assert mock_commit.called
+            assert task.outcome == {
+                "status": "error",
+                "error": {"code": "upstream_timeout", "message": "Lab analyzer timed out"},
+                "result": {"response": "partial"},
+            }
 
 
 class TestATPResponse:
@@ -122,6 +160,14 @@ class TestATPResponse:
             assert "result" in result
             assert "atp_committed" in result
             assert result["result"] == "Response to: test question"
+            # §7.3 response context: responder identity and the recorded outcome
+            assert result["atp_committed"] is True
+            stored = await proof_store.get(result["atp_task_id"])
+            assert result["outcome"] == stored.outcome
+            assert result["atp_metadata"] == {
+                "responder_system_uri": "http://test-exchange/systems/test-system-id",
+                "responder_task_id": result["atp_task_id"],
+            }
 
     async def test_decorator_without_wrapper(self, atp_client, proof_store):
         """Test decorator with response_wrapper=False."""

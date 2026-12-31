@@ -1,36 +1,46 @@
 """
-ATP Core Module — ATP v0.1.0
+ATP Core Module — ATP spec v0.2 (v0.2.1)
 
 Framework-agnostic implementation of the Agent Trust Protocol.
 """
 
+from atp.core.challenge import ChallengeHandler, ChallengePolicy, challenge_result
 from atp.core.client import ATPClient
 from atp.core.config import ATPConfig
 from atp.core.exceptions import (
     ATPAuthError,
+    ATPChallengeError,
     ATPCommitError,
     ATPError,
     ATPNetworkError,
+    ATPNotFoundError,
     ATPQueryError,
     ATPRegistrationError,
     ATPVerificationError,
 )
 from atp.core.hashing import (
+    canonical_json,
+    canonical_timestamp,
     compute_data_hash,
     compute_dependencies_hash,
     compute_proof_hash,
+    dependency_to_proof_entry,
     hash_with_prefix,
 )
 from atp.core.models import (
     DEFAULT_CLASSIFICATION,
     NEUTRAL_BY_DIMENSION,
+    ONTOLOGY_URI,
+    ONTOLOGY_VERSION,
+    SPEC_URI,
+    SPEC_VERSION,
+    UNCLASSIFIED,
     AssessmentDimension,
     AssessmentRecord,
     AssessmentsResponse,
     ATPIdentity,
     ATPMetadata,
     ATPSystemIdentity,
-    ATPTrustLevel,
     Capability,
     Commit,
     CommitResponse,
@@ -41,34 +51,59 @@ from atp.core.models import (
     DependencyEvaluation,
     IntegrityAssessment,
     Ontology,
-    ProofData,
-    ProofDataTask,
+    Proof,
     ProofSketch,
+    ProofStorage,
     QualityAssessment,
-    StoredProof,
     System,
     SystemRegistration,
 )
+from atp.core.proof import (
+    TRIGGER_SOURCES,
+    build_error_outcome,
+    build_invocation,
+    build_outcome,
+    build_proof,
+    build_response_context,
+    is_valid_task_id,
+    new_task_id,
+)
 from atp.core.storage import InMemoryProofStore, ProofStore, SQLiteProofStore
 from atp.core.utils import ATPResponseWrapper, ATPTaskContext, atp_response, atp_task
+from atp.core.verification import verify_outcome, verify_proof
 
 __all__ = [
     # Client
     "ATPClient",
+    # Challenge (target side)
+    "ChallengeHandler",
+    "ChallengePolicy",
+    "challenge_result",
     # Config
     "ATPConfig",
     # Exceptions
     "ATPError",
     "ATPAuthError",
+    "ATPChallengeError",
+    "ATPNotFoundError",
     "ATPCommitError",
     "ATPNetworkError",
     "ATPQueryError",
     "ATPRegistrationError",
     "ATPVerificationError",
+    # Protocol versions
+    "SPEC_VERSION",
+    "SPEC_URI",
+    "ONTOLOGY_VERSION",
+    "ONTOLOGY_URI",
+    "UNCLASSIFIED",
     # Hashing
+    "canonical_json",
+    "canonical_timestamp",
     "compute_data_hash",
     "compute_dependencies_hash",
     "compute_proof_hash",
+    "dependency_to_proof_entry",
     "hash_with_prefix",
     # Models — proof sketch (committed to Exchange)
     "ATPMetadata",
@@ -82,10 +117,8 @@ __all__ = [
     # Models — full proof (stored locally for challenge-response)
     "ATPIdentity",
     "ATPSystemIdentity",
-    "ATPTrustLevel",
-    "ProofData",
-    "ProofDataTask",
-    "StoredProof",
+    "Proof",
+    "ProofStorage",
     # Models — assessments
     "AssessmentDimension",
     "AssessmentRecord",
@@ -104,6 +137,18 @@ __all__ = [
     "ProofStore",
     "InMemoryProofStore",
     "SQLiteProofStore",
+    # Proof content
+    "TRIGGER_SOURCES",
+    "build_error_outcome",
+    "build_invocation",
+    "build_outcome",
+    "build_proof",
+    "build_response_context",
+    # Verification
+    "verify_outcome",
+    "verify_proof",
+    "is_valid_task_id",
+    "new_task_id",
     # Utilities
     "atp_task",
     "atp_response",

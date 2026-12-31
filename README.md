@@ -23,8 +23,9 @@ standardized way for agents to:
 - 🌐 **Remain interoperable** — transport-agnostic protocol works with any agent framework
 - 📜 **Build reputation** — committed, countersigned records establish trust over time
 
-This SDK implements the **participant side of ATP v0.2** ([specification](https://agenttrustprotocol.org/spec/v0.2)):
-proof construction over canonical-JSON SHA-256 commitments, local proof persistence with
+This SDK implements the **participant side of ATP v0.2** (spec version 0.2.1,
+[specification](https://agenttrustprotocol.org/spec/v0.2)):
+proof construction over SHA-256 commitments to RFC 8785 canonical JSON, local proof persistence with
 TTL-based retention, system registration, Proof Sketch commitment, both sides of the JSON-RPC
 `atp.challenge` flow, integrity verification against Exchange-committed sketches, and assessment
 reporting across the three trust dimensions (Integrity, Quality, Compliance).
@@ -84,9 +85,22 @@ proof, verified, message = await client.challenge(
 # matches the Proof Sketch committed to the Exchange.
 ```
 
-Serving the challenge side is one route: mount a JSON-RPC 2.0 `atp.challenge` handler at your
-registered `url` that returns the stored proof for a validated challenger. See
-[`examples`](https://github.com/aiquilibria/atp-examples) for a complete FastAPI implementation.
+Serving the challenge side is one route: mount `ChallengeHandler` at your registered `url`. It
+validates the challenger against the Exchange, returns the stored proof, and answers denials with
+the spec's JSON-RPC error codes (`-32001` not found, `-32002` expired — also after the Proof is
+deleted, `-32003` denied, `-32004` unrecognized Exchange, `-32005` Exchange unreachable):
+
+```python
+from atp import ChallengeHandler
+
+handler = ChallengeHandler(store, client)
+
+@app.post("/")                      # any HTTP framework
+async def atp_challenge(request):
+    return await handler.handle(await request.body())
+```
+
+See [`examples`](https://github.com/aiquilibria/atp-examples) for a complete FastAPI implementation.
 
 ---
 
@@ -95,8 +109,12 @@ registered `url` that returns the stored proof for a validated challenger. See
 | Module | Purpose |
 |--------|---------|
 | `atp.core.client` | `ATPClient` — registration, commits, challenges, verification, assessments |
-| `atp.core.models` | `ProofSketch`, `ProofData`, `Dependency`, `AssessmentRecord`, … (spec §5, §9) |
-| `atp.core.hashing` | Canonical-JSON SHA-256 hashing (spec §5.3) |
+| `atp.core.models` | `Proof`, `ProofSketch`, `Dependency`, `AssessmentRecord`, … (spec §5, §9) |
+| `atp.core.hashing` | RFC 8785 canonical JSON, canonical timestamps, SHA-256 hashing (spec §5.3, §5.5) |
+| `atp.core.proof` | `build_proof`, invocation / outcome builders, version 4 task ids (spec §5.1, §10) |
+| `atp.core.verification` | Integrity checks that hash received objects as received (spec §5.1, §9.2) |
+| `atp.core.challenge` | `ChallengeHandler` — target side of `atp.challenge` (spec §12.2) |
+| `atp.core.countersignature` | Exchange commit countersignature verification (spec §11.4) |
 | `atp.core.storage` | `SQLiteProofStore` / `InMemoryProofStore` with TTL retention |
 | `atp.core.utils` | `atp_task` context manager — proof lifecycle without boilerplate |
 | `atp.adapters.base` | `FrameworkAdapter` — the extension point for framework integrations |

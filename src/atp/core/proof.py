@@ -1,0 +1,214 @@
+"""
+ATP Proof content builders — spec v0.2 §5.1
+
+Build the ``invocation`` and ``outcome`` objects of a full Proof in the shape the
+spec defines, so their hashes reproduce across implementations::
+
+    invocation = {"method": ..., "trigger": {"source": ..., ...}, "input": {"query": ..., ...}}
+    outcome    = {"result": {"response": ..., "actions": [...]}, "status": ..., "error": ...}
+"""
+
+import uuid
+from collections.abc import Iterable
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from atp.core.hashing import compute_dependencies_hash, hash_with_prefix
+from atp.core.models import (
+    ATPMetadata,
+    Capability,
+    Cryptography,
+    Dependency,
+    Proof,
+    ProofStorage,
+)
+
+# Free string (spec §5.1); RECOMMENDED values are listed in TRIGGER_SOURCES.
+DEFAULT_TRIGGER_SOURCE = "user_api"
+TRIGGER_SOURCES = ("user_api", "agent", "construct", "schedule", "event")
+
+
+def build_invocation(
+    query: Any,
+    *,
+    method: str = "query",
+    source: str = DEFAULT_TRIGGER_SOURCE,
+    requester_system_uri: str | None = None,
+    authenticated: bool | None = None,
+    context: dict[str, Any] | None = None,
+    parameters: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Build a Proof ``invocation`` object (spec §5.1, §5.4).
+
+    Optional trigger and input members are included only when supplied.
+
+    Args:
+        query: The task input.
+        method: ``"query"``, ``"scheduled"``, or ``"event"`` (spec §5.4).
+        source: What triggered execution — a free string; ``TRIGGER_SOURCES``
+            lists the recommended values (spec §5.1).
+        requester_system_uri: System URI of the requesting ATP system, if any.
+        authenticated: Whether the requester was authenticated.
+        context: Input context, if any.
+        parameters: Input parameters, if any.
+    """
+    trigger: dict[str, Any] = {"source": source}
+    if requester_system_uri is not None:
+        trigger["requester_system_uri"] = requester_system_uri
+    if authenticated is not None:
+        trigger["authenticated"] = authenticated
+    task_input: dict[str, Any] = {"query": query}
+    if context is not None:
+        task_input["context"] = context
+    if parameters is not None:
+        task_input["parameters"] = parameters
+    return {"method": method, "trigger": trigger, "input": task_input}
+
+
+def build_outcome(
+    response: Any,
+    *,
+    status: str = "success",
+    actions: list[Any] | None = None,
+    error: Any = None,
+) -> dict[str, Any]:
+    """
+    Build a Proof ``outcome`` object (spec §5.1)::
+
+        {"result": {"response": response, "actions": actions}, "status": status, "error": error}
+    """
+    return {
+        "result": {"response": response, "actions": list(actions or [])},
+        "status": status,
+        "error": error,
+    }
+
+
+def build_error_outcome(
+    code: str,
+    message: str,
+    *,
+    result: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Build the outcome of a failed Task (spec §5.1)::
+
+        {"status": "error", "error": {"code": code, "message": message}}
+
+    with ``result`` carrying partial results when given (omitted otherwise). A
+    failed Task is recorded, hashed, and committed like any other.
+    """
+    outcome: dict[str, Any] = {
+        "status": "error",
+        "error": {"code": str(code), "message": str(message)},
+    }
+    if result is not None:
+        outcome["result"] = result
+    return outcome
+
+
+def build_proof(
+    *,
+    system_uri: str,
+    task_id: str,
+    invocation: dict[str, Any],
+    outcome: dict[str, Any],
+    ttl_seconds: int,
+    system_type: str = "agent",
+    classification: Capability | None = None,
+    dependencies: Iterable[Dependency] = (),
+    timestamp: datetime | None = None,
+    created_at: datetime | None = None,
+) -> Proof:
+    """
+    Assemble a full Proof (spec §5.1) and compute its hashes.
+
+    ``invocation`` and ``outcome`` are recorded and hashed exactly as given;
+    any extra members are kept and covered by the hashes.
+
+    Args:
+        system_uri: The executing system's URI at the Exchange.
+        task_id: Version 4 UUID generated before execution.
+        invocation: Recorded invocation (see ``build_invocation``).
+        outcome: Recorded outcome (see ``build_outcome``).
+        ttl_seconds: How long the Proof is retained locally.
+        system_type: ``"agent"``, ``"toolbox"``, or ``"construct"``.
+        classification: Task classification (spec §6.1).
+        dependencies: Declared dependencies (spec §8.4).
+        timestamp: Task completion time (default: now).
+        created_at: When the Proof is stored (default: ``timestamp``).
+    """
+    require_valid_task_id(task_id)
+    timestamp = timestamp or datetime.now(UTC)
+    created_at = created_at or timestamp
+    deps = list(dependencies)
+    return Proof(
+        atp_metadata=ATPMetadata(
+            system_uri=system_uri,
+            system_type=system_type,
+            task_id=task_id,
+            classification=classification,
+        ),
+        invocation=invocation,
+        outcome=outcome,
+        dependencies=deps,
+        cryptography=Cryptography(
+            invocation_hash=hash_with_prefix(invocation),
+            outcome_hash=hash_with_prefix(outcome),
+            dependencies_hash=compute_dependencies_hash(deps),
+        ),
+        timestamp=timestamp,
+        storage=ProofStorage(
+            created_at=created_at,
+            ttl_days=ttl_seconds // 86400,
+            expires_at=created_at + timedelta(seconds=ttl_seconds),
+        ),
+    )
+
+
+def build_response_context(
+    proof: Proof,
+    assessments: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """
+    Build the ATP response context for a completed Task (spec §7.3)::
+
+        {"atp_metadata": {"responder_system_uri": ..., "responder_task_id": ...},
+         "outcome": <the outcome exactly as recorded in the Proof>}
+
+    The requester recomputes ``outcome_hash`` from this ``outcome`` and compares
+    it with the committed Proof Sketch (§8.2 step 4). ``assessments`` may carry a
+    self-reported integrity level only; Quality and Compliance MUST NOT be
+    self-reported.
+    """
+    meta: dict[str, Any] = {
+        "responder_system_uri": proof.atp_metadata.system_uri,
+        "responder_task_id": proof.task_id,
+    }
+    if assessments:
+        meta["assessments"] = assessments
+    return {"atp_metadata": meta, "outcome": proof.outcome}
+
+
+def new_task_id() -> str:
+    """Return a fresh task identifier: a random (version 4) UUID, lowercase (spec §10)."""
+    return str(uuid.uuid4())
+
+
+def is_valid_task_id(task_id: str) -> bool:
+    """True when ``task_id`` is a lowercase, hyphenated version 4 UUID (spec §10, §11.5)."""
+    try:
+        parsed = uuid.UUID(task_id)
+    except (ValueError, TypeError, AttributeError):
+        return False
+    return parsed.version == 4 and str(parsed) == task_id
+
+
+def require_valid_task_id(task_id: str) -> str:
+    """Return ``task_id`` unchanged, or raise ``ValueError`` unless it is a version 4 UUID."""
+    if not is_valid_task_id(task_id):
+        raise ValueError(
+            f"task_id must be a lowercase, hyphenated version 4 UUID (spec §10): {task_id!r}"
+        )
+    return task_id
