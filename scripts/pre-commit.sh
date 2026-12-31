@@ -84,7 +84,10 @@ if ! git diff --cached --name-only | grep -Eq "$TEMPLATE_PATHS"; then
 elif ! command -v node >/dev/null 2>&1 || ! command -v "${UV_CMD[0]}" >/dev/null 2>&1; then
     echo -e "${YELLOW}⊘ The CDK toolchain is not installed (Node.js and uv): cfn-lint skipped; CI runs it${NC}\n"
 else
-    if check "Synthesis and cfn-lint" env UV="${UV:-uv}" scripts/lint_templates.sh; then
+    # The template tests need the CDK libraries and are skipped without them, so
+    # the plain pytest run above does not cover them: run them here, with them.
+    if check "Synthesis and cfn-lint" env UV="${UV:-uv}" scripts/lint_templates.sh &&
+        check "Template tests" "${UV_CMD[@]}" run --extra dev --with-requirements deploy/aws/requirements.txt python -m pytest -q tests/deploy; then
         TEMPLATES_STATUS="passed"
         echo -e "\n${GREEN}${BOLD}✓ Template validation successful!${NC}\n"
     else

@@ -62,3 +62,8 @@ jobs:
       - name: Synthesize and lint the templates (cfn-lint)
         if: steps.changes.outputs.lint == 'true'
         run: scripts/lint_templates.sh
+
+      # Skipped without the CDK libraries, so the plain test job does not cover them.
+      - name: Template tests
+        if: steps.changes.outputs.lint == 'true'
+        run: uv run --extra dev --with-requirements deploy/aws/requirements.txt python -m pytest -q tests/deploy

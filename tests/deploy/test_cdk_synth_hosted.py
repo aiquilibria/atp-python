@@ -515,7 +515,11 @@ def test_organization_outputs(org: dict[str, Any]) -> None:
         "ArchiveKeyArn",
         "ArchiveFunctionArn",
         "ArchiveRestApiId",
+        "ArchiveApiKeyParameterName",
     }
+    # The parameter the Exchange writes the archive's API key to (HOSTED.md): the name
+    # is part of the template contract, and the Exchange writes to it by that name.
+    assert outputs["ArchiveApiKeyParameterName"]["Value"] == "/atp/archive/exchange-api-key"
     assert outputs["RegionalDomainName"]["Value"] == {
         "Fn::GetAtt": ["Domain", "RegionalDomainName"]
     }
@@ -654,7 +658,10 @@ def test_archive_role_is_least_privilege(org: dict[str, Any]) -> None:
     # and no listing, of objects or of versions.
     text = json.dumps(_policy(org, "ArchiveRole"))
     assert '"Proofs"' not in text
-    assert text.count("ssm:") == 1  # GetParameter of its API key, above
+    # One SSM action, GetParameter of its API key, above. Actions are counted as JSON
+    # strings ("ssm:...), since the parameter's ARN also contains ":ssm:".
+    assert text.count('"ssm:') == 1
+    assert text.count(":ssm:") == 1  # and that one parameter is the only SSM resource
     for absent in (
         "kms:Sign",
         "ssm:GetParametersByPath",
