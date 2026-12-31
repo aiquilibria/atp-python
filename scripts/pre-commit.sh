@@ -64,6 +64,9 @@ else
     check "ruff format --check" "${RUN[@]}" ruff format --check src tests scripts deploy examples ||
         PYTHON_SUCCESS=false
     check "mypy" "${RUN[@]}" mypy src || PYTHON_SUCCESS=false
+    # CI runs on Linux: a name that exists only on this system passes the check
+    # above and fails there (os.chflags did).
+    check "mypy (as on Linux)" "${RUN[@]}" mypy src --platform linux || PYTHON_SUCCESS=false
     check "pytest" "${RUN[@]}" pytest -q -x || PYTHON_SUCCESS=false
 fi
 

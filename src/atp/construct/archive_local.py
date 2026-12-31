@@ -141,6 +141,22 @@ _READ_ONLY = stat.S_IRUSR | stat.S_IRGRP
 # ---------------------------------------------------------------------------
 
 
+def _file_flags(path: Path) -> int:
+    """The file's BSD flags (``st_flags``): on macOS and the BSDs only, else 0."""
+    return int(getattr(os.stat(path), "st_flags", 0))
+
+
+def _set_file_flags(path: Path, flags: int) -> None:
+    """Set the file's BSD flags (``os.chflags``): callers check ``_flags`` first.
+
+    Looked up by name because the function exists on macOS and the BSDs only.
+    """
+    chflags = getattr(os, "chflags", None)
+    if chflags is None:
+        raise OSError("this system has no file flags")
+    chflags(path, flags)
+
+
 class DirectoryObjectStore:
     """
     An ``ObjectStore`` in a directory: one read-only file per object, created once,
@@ -243,7 +259,7 @@ class DirectoryObjectStore:
         if self.immutable:
             for p in (path, self._lock_path(path)):
                 try:
-                    os.chflags(p, os.stat(p).st_flags | stat.UF_IMMUTABLE)
+                    _set_file_flags(p, _file_flags(p) | stat.UF_IMMUTABLE)
                 except OSError as e:
                     logger.warning(f"could not set the immutable flag on {p}: {e}")
 
@@ -302,16 +318,16 @@ class DirectoryObjectStore:
         self._write_synced(tmp, json.dumps(lock).encode("utf-8"))
         if self._flags and lock_path.exists():
             try:
-                flags = os.stat(lock_path).st_flags
+                flags = _file_flags(lock_path)
                 if flags & stat.UF_IMMUTABLE:
-                    os.chflags(lock_path, flags & ~stat.UF_IMMUTABLE)
+                    _set_file_flags(lock_path, flags & ~stat.UF_IMMUTABLE)
             except OSError:
                 pass
         os.replace(tmp, lock_path)
         self._sync_dir(path.parent)
         if self.immutable:
             try:
-                os.chflags(lock_path, os.stat(lock_path).st_flags | stat.UF_IMMUTABLE)
+                _set_file_flags(lock_path, _file_flags(lock_path) | stat.UF_IMMUTABLE)
             except OSError as e:
                 logger.warning(f"could not set the immutable flag on {lock_path}: {e}")
 
@@ -326,9 +342,9 @@ class DirectoryObjectStore:
         for p in (path, self._lock_path(path)):
             if self._flags:  # set by this or an earlier run with immutable=True
                 try:
-                    flags = os.stat(p).st_flags
+                    flags = _file_flags(p)
                     if flags & stat.UF_IMMUTABLE:
-                        os.chflags(p, flags & ~stat.UF_IMMUTABLE)
+                        _set_file_flags(p, flags & ~stat.UF_IMMUTABLE)
                 except OSError:
                     pass
             p.unlink(missing_ok=True)
