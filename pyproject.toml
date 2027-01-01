@@ -14,8 +14,12 @@ dependencies = [
     "rfc8785==0.1.4",
 ]
 
+[project.scripts]
+# Create, register, and run a Construct (atp.construct.cli).
+atp-construct = "atp.construct.cli:main"
+
 [project.optional-dependencies]
-# An ASGI server, for serving a Construct (atp.construct.asgi).
+# `atp-construct serve`: an ASGI server.
 serve = [
     "uvicorn==0.55.0",
 ]
