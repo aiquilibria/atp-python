@@ -5,11 +5,11 @@ description = "Agent Trust Protocol (ATP) SDK"
 requires-python = ">=3.15"
 dependencies = [
     "aiosqlite==0.22.1",
-    "base58==2.1.1",
-    "cryptography==51.0.0",
-    "httpx==0.28.1",
-    "python-dotenv==1.2.4",
-    "pydantic==2.14.2",
+    "base58==2.2.0",
+    "cryptography==51.0.1",
+    "httpx==0.29.0",
+    "python-dotenv==1.2.5",
+    "pydantic==2.14.4",
     "structlog==26.1.0",
     "rfc8785==0.1.4",
 ]
@@ -21,19 +21,19 @@ atp-construct = "atp.construct.cli:main"
 [project.optional-dependencies]
 # `atp-construct serve`: an ASGI server.
 serve = [
-    "uvicorn==0.55.0",
+    "uvicorn==0.58.0",
 ]
 # examples/shell_mcp_server.py: the official MCP Python SDK.
 examples = [
-    "mcp==2.3.0",
+    "mcp==2.4.1",
 ]
 dev = [
-    "mcp==2.3.0",
-    "ruff==0.17.3",
-    "mypy==2.4.1",
+    "mcp==2.4.1",
+    "ruff==0.17.8",
+    "mypy==2.5.0",
     "pytest==9.2.0",
     "pytest-cov==7.1.0",
-    "pytest-asyncio==1.4.1",
+    "pytest-asyncio==1.5.0",
 ]
 
 [build-system]
