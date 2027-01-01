@@ -91,11 +91,11 @@ async def test_a_call_is_replicated_before_it_is_committed(world, clock, exchang
     assert replica.committed_at_put[use_id] is False  # stored there first
     sketch(exchange, gateway.construct.system_id, use_id)  # then committed
     # The bytes are the Proof exactly as stored, which a Challenge is answered from.
-    puted = replica.stored[use_id]
-    assert puted == gateway.objects.get(gateway.construct.proofs.key(use_id))
-    assert json.loads(puted) == await gateway.construct.proofs.get_record(use_id)
+    replicated = replica.stored[use_id]
+    assert replicated == gateway.objects.get(gateway.construct.proofs.key(use_id))
+    assert json.loads(replicated) == await gateway.construct.proofs.get_record(use_id)
     challenged = await gateway.app.challenges.proof_store.get_record(use_id)
-    assert json.loads(puted) == challenged
+    assert json.loads(replicated) == challenged
 
 
 async def test_a_call_whose_put_fails_is_not_committed_and_the_call_fails(world, clock, exchange):
@@ -124,7 +124,7 @@ async def test_a_call_whose_put_fails_is_not_committed_and_the_call_fails(world,
     await gateway.scheduler.run_due()
     assert commits(exchange, gateway.construct) == []
 
-    # The replica is back: puted, then committed.
+    # The replica is back: stored there, then committed.
     replica.failing = False
     clock.advance(10)
     await gateway.scheduler.run_due()
@@ -182,7 +182,7 @@ async def test_an_put_that_fails_once_is_retried_within_the_hold(world, clock, e
     assert commits(exchange, gateway.construct) == [use_id]
 
 
-async def test_a_pending_commit_is_not_puted_twice(world, clock, exchange):
+async def test_a_pending_commit_is_not_stored_twice(world, clock, exchange):
     gateway, upstream, replica = world
     upstream.script = ["result"]
     _, token = await open_token(gateway, clock)
@@ -213,7 +213,7 @@ async def test_a_streamed_call_is_replicated_before_its_final_message(world, clo
     response = await start_call(gateway, token)
     assert response.stream is not None
 
-    # Intermediate messages are forwarded before anything is puted or committed.
+    # Intermediate messages are forwarded before anything reaches the replica or is committed.
     for _ in range(2):
         _, message = parse(await response.stream.__anext__())
         assert message["method"] == "notifications/message"
@@ -223,11 +223,11 @@ async def test_a_streamed_call_is_replicated_before_its_final_message(world, clo
 
     # The final message comes after the put and the commit, in that order.
     assert "result" in final
-    [(use_id, puted)] = replica.puts
+    [(use_id, replicated)] = replica.puts
     assert replica.committed_at_put[use_id] is False
     assert commits(exchange, gateway.construct) == [use_id]
     assert final["result"]["_meta"]["atp/response"]["atp_metadata"]["responder_task_id"] == use_id
-    assert [e["seq"] for e in json.loads(puted)["outcome"]["stream"]] == [1, 2]
+    assert [e["seq"] for e in json.loads(replicated)["outcome"]["stream"]] == [1, 2]
     assert gateway.construct.streams.open() == {}
 
 

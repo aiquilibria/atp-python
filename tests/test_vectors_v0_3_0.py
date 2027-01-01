@@ -1,4 +1,4 @@
-"""ATP v0.3.0 (draft) identity and delegation vectors (spec §4.5, §4.6, §7.5, §7.6, §9.4,
+"""ATP v0.3.0 identity and delegation vectors (spec §4.5, §4.6, §7.5, §7.6, §9.4,
 §11.6, §13.3).
 
 ``tests/vectors/vectors_v0.3.0.json`` is copied verbatim from the specification

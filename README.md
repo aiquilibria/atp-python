@@ -5,7 +5,7 @@
 > Enable AI agents to create cryptographically verifiable proofs of their work.
 
 [![Python 3.15+](https://img.shields.io/badge/python-3.15+-blue.svg)](https://www.python.org/downloads/)
-[![ATP Spec](https://img.shields.io/badge/ATP%20spec-v0.3%20draft-teal.svg)](https://agenttrustprotocol.org/spec/v0.3)
+[![ATP Spec](https://img.shields.io/badge/ATP%20spec-v0.3-teal.svg)](https://agenttrustprotocol.org/spec/v0.3)
 [![Tests](https://img.shields.io/badge/tests-656%20passing-brightgreen.svg)](./tests)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](./LICENSE)
 
@@ -23,7 +23,7 @@ standardized way for agents to:
 - 🌐 **Remain interoperable** — transport-agnostic protocol works with any agent framework
 - 📜 **Build reputation** — committed, countersigned records establish trust over time
 
-This branch implements the **participant side of ATP v0.3** (spec version 0.3.0, draft,
+This SDK implements the **participant side of ATP v0.3** (spec version 0.3.0,
 [specification](https://agenttrustprotocol.org/spec/v0.3)) — registered ML-DSA keys published as
 did:web DID documents, system commit signatures, UCAN 1.0 delegation chains, signed Challenges
 and delegated calls, content parts, and TLS 1.3 with X25519MLKEM768 — on top of the v0.2 core:

@@ -1,4 +1,4 @@
-"""ATP v0.3.0 (draft) Exchange vectors (spec §4.5, §4.6, §5.5, §9.3, §11.4, §11.6).
+"""ATP v0.3.0 Exchange vectors (spec §4.5, §4.6, §5.5, §9.3, §11.4, §11.6).
 
 ``tests/vectors/vectors_v0.3.0_exchange.json`` is copied verbatim from the specification
 repository (``test-vectors/vectors_v0.3.0_exchange.json``; copied 2026-12-25 at spec

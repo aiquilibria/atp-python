@@ -1,7 +1,7 @@
 """
 Agent Trust Protocol (ATP) Python SDK
 
-Framework-agnostic core implementing ATP spec v0.3 (v0.3.0, draft), with the
+Framework-agnostic core implementing ATP spec v0.3 (v0.3.0), with the
 ``FrameworkAdapter`` extension point for framework integrations.
 """
 
@@ -54,7 +54,7 @@ from atp.core import (
 )
 from atp.core.models import SPEC_VERSION
 
-__version__ = "0.3.0.dev0"
+__version__ = "0.3.0"
 
 __all__ = [
     # Core Client
