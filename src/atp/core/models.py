@@ -1,41 +1,212 @@
 """
 ATP Data Models
 
-Data structures for ATP proofs and commits — ATP spec v0.2 (v0.2.1).
+Data structures for ATP proofs and commits — ATP spec v0.3 (v0.3.0).
 """
 
+import copy
+import re
+from collections.abc import Iterable
 from datetime import datetime
 from enum import StrEnum
 from typing import Annotated, Any
 from uuid import UUID
 
-from pydantic import BaseModel, Field, PlainSerializer, field_serializer, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    Field,
+    PlainSerializer,
+    PrivateAttr,
+    SerializerFunctionWrapHandler,
+    ValidatorFunctionWrapHandler,
+    field_serializer,
+    model_serializer,
+    model_validator,
+)
 
-from atp.core.hashing import canonical_timestamp, dependency_to_proof_entry
+from atp.core.hashing import canonical_timestamp, dependency_to_proof_entry, parse_timestamp
 
 # ---------------------------------------------------------------------------
 # Protocol versions
 # ---------------------------------------------------------------------------
 
-SPEC_VERSION = "0.2.1"
-SPEC_URI = "https://agenttrustprotocol.org/spec/v0.2"
+SPEC_VERSION = "0.3.0"
+SPEC_URI = "https://agenttrustprotocol.org/spec/v0.3"
+# The ontology version the SDK's default classification (``unclassified``) names: the
+# earliest under which ``unclassified`` is valid, accepted by every v0.3 Exchange.
 ONTOLOGY_VERSION = "0.2.1"
 ONTOLOGY_URI = "https://agenttrustprotocol.org/ontology/v0.2.1"
 
+# The ontology versions an Exchange accepts (spec §6.2), and their URIs.
+ONTOLOGY_VERSION_0_2_0 = "0.2.0"
+ONTOLOGY_URI_0_2_0 = "https://agenttrustprotocol.org/ontology/v0.2.0"
+ONTOLOGY_VERSION_0_2_1 = "0.2.1"
+ONTOLOGY_URI_0_2_1 = "https://agenttrustprotocol.org/ontology/v0.2.1"
+ONTOLOGY_VERSION_0_3_0 = "0.3.0"
+ONTOLOGY_URI_0_3_0 = "https://agenttrustprotocol.org/ontology/v0.3.0"
+
 # Capability identifier recording that a Task was not classified (ontology v0.2.1).
 UNCLASSIFIED = "unclassified"
+# Capability identifier of a use of a tool or service on a principal's behalf that is
+# not itself a model task: file access, command execution, calls to external services
+# (ontology v0.3.0). A Construct classifies the uses it records with it unless a more
+# specific identifier applies (spec §6.2).
+TOOL_USE = "tool-use"
+
+_REGISTRY_0_2_0 = frozenset(
+    {
+        # Code
+        "code-completion", "code-debugging", "code-explanation", "code-generation",
+        "code-translation", "reinforcement-learning", "test-generation",
+        # Multimodal
+        "document-question-answering", "image-text-to-text", "table-question-answering",
+        "video-text-to-text", "visual-question-answering",
+        # NLP
+        "audio-classification", "automatic-speech-recognition", "conversational",
+        "feature-extraction", "fill-mask", "question-answering", "sentence-similarity",
+        "summarization", "tabular-classification", "tabular-regression",
+        "text2text-generation", "text-classification", "text-generation", "text-to-speech",
+        "time-series-forecasting", "token-classification", "translation",
+        "zero-shot-classification",
+        # Systems (ATP extensions)
+        "configuration-management", "incident-response", "infrastructure-automation",
+        "log-analysis", "performance-optimization", "robotics", "security-scanning",
+        # Vision
+        "depth-estimation", "image-classification", "image-segmentation", "image-to-image",
+        "image-to-text", "object-detection", "text-to-image", "unconditional-image-generation",
+        "video-classification", "video-generation", "zero-shot-image-classification",
+    }
+)  # fmt: skip
+
+# The capability registry of each accepted ontology version, by version (spec §6.2;
+# agenttrustprotocol.org/ontology/v0.2.0, v0.2.1, v0.3.0). Each is exhaustive for its
+# version: ``unclassified`` from v0.2.1, ``tool-use`` only from v0.3.0.
+CAPABILITY_REGISTRY: dict[str, frozenset[str]] = {
+    ONTOLOGY_VERSION_0_2_0: _REGISTRY_0_2_0,
+    ONTOLOGY_VERSION_0_2_1: _REGISTRY_0_2_0 | {UNCLASSIFIED},
+    ONTOLOGY_VERSION_0_3_0: _REGISTRY_0_2_0 | {UNCLASSIFIED, TOOL_USE},
+}
+
+# The URI of each accepted ontology version, and the version of each accepted URI.
+ONTOLOGY_URIS: dict[str, str] = {
+    ONTOLOGY_VERSION_0_2_0: ONTOLOGY_URI_0_2_0,
+    ONTOLOGY_VERSION_0_2_1: ONTOLOGY_URI_0_2_1,
+    ONTOLOGY_VERSION_0_3_0: ONTOLOGY_URI_0_3_0,
+}
+ACCEPTED_ONTOLOGY_URIS: dict[str, str] = {uri: v for v, uri in ONTOLOGY_URIS.items()}
+
+# The versions the SDK names in the classifications it makes, the earliest first
+# (``ontology_for``).
+_RECORDED_VERSIONS = (ONTOLOGY_VERSION_0_2_1, ONTOLOGY_VERSION_0_3_0)
+
+_OCCUPATION = re.compile(r"^\d{2}-\d{4}\.\d{2}$")
+
+
+def ontology_for(capabilities: Iterable[str]) -> tuple[str, str]:
+    """
+    The ontology version and URI a classification with these capabilities names: the
+    earliest the SDK records (v0.2.1, then v0.3.0) under which every one is valid, so
+    ``tool-use`` names v0.3.0 and the identifiers of v0.2.1 keep naming v0.2.1. When
+    none is, the latest, under which ``check_classification`` refuses it.
+    """
+    wanted = set(capabilities)
+    for version in _RECORDED_VERSIONS:
+        if wanted <= CAPABILITY_REGISTRY[version]:
+            return version, ONTOLOGY_URIS[version]
+    return _RECORDED_VERSIONS[-1], ONTOLOGY_URIS[_RECORDED_VERSIONS[-1]]
+
+
+def check_classification(classification: Any) -> tuple[bool, str]:
+    """
+    Whether a classification, as recorded (a JSON object, or a ``Capability``), is
+    valid as far as the SDK knows the ontology (spec §6.1, §6.2): an ``ontology`` with
+    the ``ontology_uri`` of an accepted version (v0.2.0, v0.2.1, v0.3.0) and, when
+    given, the ``ontology_version`` of that URI; at least one of ``occupation``,
+    ``work_activities``, ``capabilities``; an occupation of the form ``NN-NNNN.NN``;
+    capability identifiers from the registry of the version the URI names (so
+    ``tool-use`` only under v0.3.0, ``unclassified`` under v0.2.1 and v0.3.0); and
+    ``unclassified`` alone. Null and empty members count as absent, except
+    ``ontology_version``: null (or absent) is not checked, and any other value must be
+    exactly the version string ``ontology_uri`` names (``"0.3.0"`` for
+    ``…/ontology/v0.3.0``), so an empty or non-string value is refused (a point for
+    the specification, whose §6 is silent; the Exchange and aiquilibria-desktop
+    apply the same rule).
+
+    Returns:
+        ``(ok, message)``
+    """
+    if isinstance(classification, Capability):
+        classification = classification_record(classification)
+    if not isinstance(classification, dict):
+        return False, "A classification is an object"
+    ontology = classification.get("ontology")
+    if not isinstance(ontology, dict):
+        return False, "A classification carries an ontology object"
+    uri = ontology.get("ontology_uri")
+    version = ACCEPTED_ONTOLOGY_URIS.get(uri) if isinstance(uri, str) else None
+    if version is None:
+        return False, (
+            f"ontology_uri {uri!r} names no accepted ontology version "
+            f"({', '.join(ONTOLOGY_URIS)}; spec §6.2)"
+        )
+    declared = ontology.get("ontology_version")
+    if declared is not None and declared != version:
+        return False, f"ontology_version {declared!r} is not the version of {uri}"
+    occupation = ontology.get("occupation")
+    activities = ontology.get("work_activities")
+    capabilities = ontology.get("capabilities")
+    if occupation is not None and (
+        not isinstance(occupation, str) or (occupation and not _OCCUPATION.match(occupation))
+    ):
+        return False, f"occupation {occupation!r} is not an O*NET SOC code NN-NNNN.NN"
+    for name, value in (("work_activities", activities), ("capabilities", capabilities)):
+        if value is not None and (
+            not isinstance(value, list) or not all(isinstance(v, str) for v in value)
+        ):
+            return False, f"{name} is a list of strings"
+    if not (occupation or activities or capabilities):
+        return False, (
+            "A classification carries at least one of occupation, work_activities, "
+            "capabilities (spec §6.1)"
+        )
+    capabilities = capabilities or []
+    unknown = [c for c in capabilities if c not in CAPABILITY_REGISTRY[version]]
+    if unknown:
+        return False, (
+            f"capability {unknown[0]!r} is not in the registry of ontology v{version} (spec §6.2)"
+        )
+    if UNCLASSIFIED in capabilities and (len(capabilities) > 1 or occupation or activities):
+        return False, (
+            f"'{UNCLASSIFIED}' must be the only capability, with no occupation or work_activities"
+        )
+    return True, "The classification is valid"
+
+
+def _rfc3339(value: Any) -> Any:
+    """Timestamps arrive as RFC 3339 strings (spec §5.3) or as ``datetime`` objects."""
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str):
+        return parse_timestamp(value)
+    raise ValueError(f"Not an RFC 3339 timestamp: {value!r}")
+
 
 # A datetime that serializes to JSON in the canonical timestamp form (spec §5.3):
-# UTC, ``Z`` suffix, at most microseconds, trailing fractional zeros stripped.
+# UTC, ``Z`` suffix, at most microseconds, trailing fractional zeros stripped. From
+# JSON it takes an RFC 3339 string and nothing else: not a date alone, a time without
+# a zone, a space for the "T", or a number, which ``datetime`` parsing would accept.
 CanonicalDatetime = Annotated[
-    datetime, PlainSerializer(canonical_timestamp, return_type=str, when_used="json")
+    datetime,
+    BeforeValidator(_rfc3339),
+    PlainSerializer(canonical_timestamp, return_type=str, when_used="json"),
 ]
 
 
 class CommitStatus(StrEnum):
     """Commit status values.
 
-    All commits are immediately ``CONFIRMED`` via an Ed25519 exchange signature.
+    All commits are immediately ``CONFIRMED`` via the Exchange countersignature.
     Blockchain anchoring is asynchronous (~1-2 min) and is tracked via the
     ``blockchain_signature`` field on ``Commit``, not via a separate status.
     """
@@ -68,7 +239,7 @@ class Ontology(BaseModel):
     capabilities: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
-    def _unclassified_stands_alone(self) -> "Ontology":
+    def _unclassified_stands_alone(self) -> Ontology:
         """``unclassified`` is the only capability, with no occupation or work activities."""
         if UNCLASSIFIED in self.capabilities and (
             len(self.capabilities) > 1 or self.occupation or self.work_activities
@@ -114,12 +285,66 @@ DEFAULT_CLASSIFICATION = Capability(
 )
 
 
+def classification_of(capabilities: Iterable[str], description: str | None = None) -> Capability:
+    """
+    The classification of a Task with these capability identifiers (and no occupation
+    or work activities), under the ontology version ``ontology_for`` names for them.
+    """
+    capabilities = list(capabilities)
+    version, uri = ontology_for(capabilities)
+    return Capability(
+        description=description,
+        ontology=Ontology(ontology_version=version, ontology_uri=uri, capabilities=capabilities),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tool use — the classification of the uses a Construct records (spec §6.2): a
+# use of a tool or service on its principal's behalf is classified ``tool-use``
+# (ontology v0.3.0) unless a more specific identifier applies. The only default
+# other than ``unclassified`` that an SDK may make (§6.2).
+# ---------------------------------------------------------------------------
+TOOL_USE_CLASSIFICATION = Capability(
+    ontology=Ontology(
+        ontology_version=ONTOLOGY_VERSION_0_3_0,
+        ontology_uri=ONTOLOGY_URI_0_3_0,
+        capabilities=[TOOL_USE],
+    ),
+)
+
+
+def classification_record(classification: Capability) -> dict[str, Any]:
+    """
+    A classification as the SDK records it in a Proof (spec §5.3 omit-empty, §6.1):
+    ``description`` and ``ontology``, and in ``ontology`` the members
+    ``ontology_version``, ``ontology_uri``, ``occupation``, ``work_activities``, and
+    ``capabilities``, each omitted when null or empty. ``classification_hash``
+    covers exactly this object (§5.5).
+    """
+    ontology = classification.ontology
+    out: dict[str, Any] = {}
+    if classification.description:
+        out["description"] = classification.description
+    recorded: dict[str, Any] = {}
+    if ontology.ontology_version:
+        recorded["ontology_version"] = ontology.ontology_version
+    recorded["ontology_uri"] = ontology.ontology_uri
+    if ontology.occupation:
+        recorded["occupation"] = ontology.occupation
+    if ontology.work_activities:
+        recorded["work_activities"] = list(ontology.work_activities)
+    if ontology.capabilities:
+        recorded["capabilities"] = list(ontology.capabilities)
+    out["ontology"] = recorded
+    return out
+
+
 class ATPMetadata(BaseModel):
     """
     ATP protocol metadata for a proof sketch (spec v0.2 §5.1).
 
     Attributes:
-        spec_version: ATP spec version (defaults to ``SPEC_VERSION``, "0.2.1")
+        spec_version: ATP spec version (defaults to ``SPEC_VERSION``, "0.3.0")
         spec_uri: URI of the spec document
         system_uri: Full URI of the system: {exchange_base_url}/systems/{system_id}
         system_type: "agent", "toolbox", or "construct"
@@ -127,6 +352,11 @@ class ATPMetadata(BaseModel):
         classification: Task classification (REQUIRED by Exchange v0.2.0+).
             When ``None``, ``ATPClient.create_commit()`` substitutes
             ``DEFAULT_CLASSIFICATION`` (``unclassified``) automatically.
+        context: What invoked the Task (spec v0.3 §5.1), exactly as recorded: ``{}``
+            when nothing ATP can name invoked it, or ``{"invoked_by": {"system_uri",
+            "task_id"}}`` naming the Task within which the request it executes was
+            made. REQUIRED in a v0.3 Proof (``context_hash`` covers it); absent from a
+            v0.2.1 Proof. Omitted from JSON when ``None``.
     """
 
     spec_version: str = SPEC_VERSION
@@ -137,6 +367,45 @@ class ATPMetadata(BaseModel):
     # Classification is REQUIRED for all commits as of ATP v0.2.0 Exchange enforcement.
     # ATPClient.create_commit() substitutes DEFAULT_CLASSIFICATION when this is None.
     classification: Capability | None = None
+    context: dict[str, Any] | None = None
+
+    # The classification exactly as received, when this object was parsed from JSON
+    # (a commit read from the Exchange, a stored Proof), with the parsed value it
+    # belongs to. classification_hash covers the classification as recorded (§5.5),
+    # so what was received is what is hashed and what is serialized again.
+    _received: tuple[Capability, dict[str, Any]] | None = PrivateAttr(default=None)
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _keep_received(cls, data: Any, handler: ValidatorFunctionWrapHandler) -> ATPMetadata:
+        obj: ATPMetadata = handler(data)
+        raw = data.get("classification") if isinstance(data, dict) else None
+        if isinstance(raw, dict) and obj.classification is not None:
+            obj._received = (obj.classification, copy.deepcopy(raw))
+        return obj
+
+    def classification_record(self) -> dict[str, Any] | None:
+        """
+        The classification as recorded (spec §5.1): as received when this metadata
+        was parsed from JSON and the classification is unchanged since, otherwise in
+        the form the SDK records (``classification_record``). ``None`` without one.
+        """
+        if self.classification is None:
+            return None
+        if self._received is not None and self._received[0] is self.classification:
+            return copy.deepcopy(self._received[1])
+        return classification_record(self.classification)
+
+    @field_serializer("classification")
+    def _classification(self, _value: Capability | None) -> dict[str, Any] | None:
+        return self.classification_record()
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_context(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        if data.get("context") is None:
+            data.pop("context", None)
+        return data
 
 
 class DependencyEvaluation(BaseModel):
@@ -206,12 +475,32 @@ class Cryptography(BaseModel):
             creates; absent only in local records written by SDK 0.2.0, which are
             returned as recorded. ``compute_proof_hash`` rejects a missing value —
             the formula without it is retired (spec §5.5).
+        classification_hash: sha256: prefixed hash of ``atp_metadata.classification``
+            as recorded (``compute_classification_hash``). REQUIRED in a v0.3 Proof,
+            where it is the last term of ``proof_hash``; absent from a v0.2.1 Proof.
+            Omitted from JSON when ``None``.
+        context_hash: sha256: prefixed hash of ``atp_metadata.context`` as recorded
+            (``compute_context_hash``). REQUIRED in a v0.3 Proof, where it is the last
+            term of ``proof_hash``; absent from a v0.2.1 Proof. Omitted from JSON when
+            ``None``.
     """
 
     algorithm: str = "SHA-256"
     invocation_hash: str  # "sha256:" + 64 lowercase hex chars
     outcome_hash: str  # "sha256:" + 64 lowercase hex chars
     dependencies_hash: str | None = None  # "sha256:" + 64 lowercase hex chars
+    classification_hash: str | None = None  # "sha256:" + 64 lowercase hex chars (v0.3)
+    context_hash: str | None = None  # "sha256:" + 64 lowercase hex chars (v0.3)
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_classification_hash(
+        self, handler: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        for member in ("classification_hash", "context_hash"):
+            if data.get(member) is None:
+                data.pop(member, None)
+        return data
 
 
 class ProofSketch(BaseModel):
@@ -239,6 +528,22 @@ class ProofSketch(BaseModel):
         return _serialize_proof_dependencies(deps)
 
 
+def sketch_from_record(data: dict[str, Any]) -> ProofSketch:
+    """
+    Parse a Proof Sketch received as JSON (a commit read from the Exchange).
+
+    Differs from ``ProofSketch.model_validate`` in one respect: a sketch whose
+    ``atp_metadata`` carries no ``spec_version`` is given the empty string, not this
+    SDK's version. ``spec_version`` selects the ``proof_hash`` formula (spec §5.5),
+    and a sketch without one selects none; it must not be read as a v0.3 sketch.
+    """
+    sketch = ProofSketch.model_validate(data)
+    meta = data.get("atp_metadata") if isinstance(data, dict) else None
+    if isinstance(meta, dict) and "spec_version" not in meta:
+        sketch.atp_metadata.spec_version = ""
+    return sketch
+
+
 # ---------------------------------------------------------------------------
 # Exchange API response models
 # ---------------------------------------------------------------------------
@@ -251,6 +556,7 @@ class SystemRegistration(BaseModel):
     Attributes:
         system_uri: Full URI of the registered system
         system_id: Unique system identifier hash
+        did: The system's did:web DID (spec §4.6)
         registered_at: Registration timestamp
         status: Registration status (always "active" for new registrations)
         capabilities_registered: Count of capabilities declared
@@ -263,6 +569,7 @@ class SystemRegistration(BaseModel):
 
     system_uri: str
     system_id: str
+    did: str | None = None
     registered_at: CanonicalDatetime
     status: str
     capabilities_registered: int
@@ -275,8 +582,8 @@ class CommitResponse(BaseModel):
     """
     Commit creation response.
 
-    ``status`` is always ``"confirmed"`` — the Exchange issues an Ed25519
-    signature synchronously. The ``extensions.catalog`` field that previously
+    ``status`` is always ``"confirmed"`` — the Exchange countersigns
+    synchronously (spec §11.4). The ``extensions.catalog`` field that previously
     indicated "exchange" vs "blockchain" is no longer present; blockchain
     anchoring is now automatic and unconditional for every commit.
 
@@ -285,7 +592,7 @@ class CommitResponse(BaseModel):
         system_id: System that created the commit
         task_id: Task identifier
         status: Always "confirmed" on success
-        signature: Ed25519 exchange signature (always present on confirmed commits)
+        signature: Exchange countersignature ``{alg, kid, sig}`` (spec §11.4)
         cataloged_at: Exchange signature timestamp
         cataloged_at_raw: ``cataloged_at`` exactly as the Exchange returned it; the
             countersignature covers this string (spec §11.4)
@@ -300,7 +607,7 @@ class CommitResponse(BaseModel):
     system_id: str
     task_id: str
     status: str
-    signature: str | None = None
+    signature: dict[str, Any] | str | None = None
     cataloged_at: CanonicalDatetime | None = None
     cataloged_at_raw: str | None = None
     proof_hash: str | None = None
@@ -313,7 +620,7 @@ class Commit(BaseModel):
     """
     Full commit details returned by Exchange query endpoints (ATP v0.2.0+).
 
-    Every commit is immediately confirmed with an Ed25519 exchange signature.
+    Every commit is immediately confirmed with the Exchange countersignature.
     Blockchain anchoring happens asynchronously (~1-2 minutes) and is reflected
     in the four flat ``blockchain_*`` fields once the batch worker has run.
 
@@ -324,7 +631,9 @@ class Commit(BaseModel):
         task_id: Task UUID
         proof_sketch: Embedded proof sketch object (not a string)
         status: "confirmed" or "failed" (never "pending" — exchange sig is synchronous)
-        signature: Ed25519 exchange signature (always present on confirmed commits)
+        signature: Exchange countersignature ``{alg, kid, sig}`` (spec §11.4); a v0.2
+            commit carries its Ed25519 signature as a string, which does not verify
+            under v0.3
         cataloged_at: Exchange signature timestamp
         cataloged_at_raw: ``cataloged_at`` exactly as the Exchange returned it; the
             countersignature covers this string (spec §11.4)
@@ -341,7 +650,7 @@ class Commit(BaseModel):
     task_id: UUID
     proof_sketch: ProofSketch
     status: CommitStatus
-    signature: str | None = None
+    signature: dict[str, Any] | str | None = None
     cataloged_at: CanonicalDatetime | None = None
     cataloged_at_raw: str | None = None
     created_at: CanonicalDatetime
@@ -360,7 +669,7 @@ class Commit(BaseModel):
     classification_description: str | None = None
 
     @classmethod
-    def from_api_response(cls, data: dict[str, Any]) -> "Commit":
+    def from_api_response(cls, data: dict[str, Any]) -> Commit:
         """
         Create Commit from API response.
 
@@ -375,9 +684,9 @@ class Commit(BaseModel):
         proof_sketch_data = data["proof_sketch"]
         if isinstance(proof_sketch_data, str):
             # Defensive: handle if server returns string for any reason
-            import json
+            from atp.core.hashing import parse_json
 
-            proof_sketch_data = json.loads(proof_sketch_data)
+            proof_sketch_data = parse_json(proof_sketch_data)
 
         return cls(
             id=UUID(data["id"]) if isinstance(data["id"], str) else data["id"],
@@ -386,18 +695,18 @@ class Commit(BaseModel):
                 UUID(data["organization_id"]) if data.get("organization_id") else None
             ),
             task_id=UUID(data["task_id"]) if isinstance(data["task_id"], str) else data["task_id"],
-            proof_sketch=ProofSketch.model_validate(proof_sketch_data),
+            proof_sketch=sketch_from_record(proof_sketch_data),
             status=CommitStatus(data["status"]),
             signature=data.get("signature"),
             cataloged_at=(
-                datetime.fromisoformat(data["cataloged_at"]) if data.get("cataloged_at") else None
+                parse_timestamp(data["cataloged_at"]) if data.get("cataloged_at") else None
             ),
             cataloged_at_raw=data.get("cataloged_at"),
-            created_at=datetime.fromisoformat(data["created_at"]),
+            created_at=parse_timestamp(data["created_at"]),
             # Flat blockchain anchor fields (null until the batch worker anchors the commit)
             blockchain_signature=data.get("blockchain_signature"),
             blockchain_confirmed_at=(
-                datetime.fromisoformat(data["blockchain_confirmed_at"])
+                parse_timestamp(data["blockchain_confirmed_at"])
                 if data.get("blockchain_confirmed_at")
                 else None
             ),
@@ -421,7 +730,8 @@ class System(BaseModel):
         name: System name
         capabilities: Declared capabilities (ATP v0.2.0)
         extensions: Protocol extensions (e.g., Sigstore credentials)
-        created_at: Registration timestamp
+        created_at: Registration timestamp (``created_at``, or ``registered_at`` as the
+            public record of ``GET /systems/{id}`` names it)
         url: Registered challenge endpoint, if any
         proof_ttl_seconds: Registered proof retention window, if declared
     """
@@ -431,16 +741,17 @@ class System(BaseModel):
     name: str
     capabilities: list[Capability] = Field(default_factory=list)
     extensions: dict[str, Any] = Field(default_factory=dict)
-    created_at: CanonicalDatetime
+    created_at: CanonicalDatetime | None = None
     url: str | None = None
     proof_ttl_seconds: int | None = None
 
     @classmethod
-    def from_api_response(cls, data: dict[str, Any]) -> "System":
+    def from_api_response(cls, data: dict[str, Any]) -> System:
         """Create System from API response."""
         system_id = data.get("system_id") or data.get("id")
         if not system_id:
             raise ValueError("Response missing system_id/id field")
+        registered = data.get("created_at") or data.get("registered_at")
 
         return cls(
             system_id=system_id,
@@ -448,7 +759,7 @@ class System(BaseModel):
             name=data["name"],
             capabilities=[Capability.model_validate(c) for c in data.get("capabilities", [])],
             extensions=data.get("extensions") or data.get("identity_ext") or {},
-            created_at=datetime.fromisoformat(data["created_at"]),
+            created_at=parse_timestamp(registered) if registered else None,
             url=data.get("url"),
             proof_ttl_seconds=data.get("proof_ttl_seconds"),
         )
@@ -507,7 +818,7 @@ class Proof(BaseModel):
         invocation: Recorded invocation (``method``, ``trigger.source``, ``input``, …)
         outcome: Recorded outcome (``result``, ``status``, ``error``, …)
         dependencies: Declared dependencies
-        cryptography: The three hashes
+        cryptography: The hashes, ``classification_hash`` among them in a v0.3 Proof
         timestamp: When the task completed
         storage: Local retention window
     """
@@ -598,6 +909,12 @@ class AssessmentRecord(BaseModel):
         assessment: The verdict (e.g. 'verified', 'passed', 'compliant')
         assessed_at: When the assessment was performed
         created_at: When the record was stored in the Exchange
+        evidence_hash: Optional ``sha256:`` hash of the record the assessor examined
+            (spec §9.3)
+        assessor_signature: The assessor's ``{kid, alg, sig}`` over
+            ``signed_request`` (spec §9.3); verify with ``ATPClient.verify_assessment``
+        signed_request: The submitted request exactly as signed, returned verbatim
+        recorded_at: When the Exchange received it (keys are judged at this time)
     """
 
     assessment_id: str
@@ -609,10 +926,18 @@ class AssessmentRecord(BaseModel):
     assessment: str  # one of the per-dimension verdict strings
     assessed_at: CanonicalDatetime
     created_at: CanonicalDatetime
+    evidence_hash: str | None = None
+    assessor_signature: dict[str, str] | None = None
+    signed_request: dict[str, Any] | None = None
+    recorded_at: CanonicalDatetime | None = None
 
     @classmethod
-    def from_api_response(cls, data: dict[str, Any]) -> "AssessmentRecord":
+    def from_api_response(cls, data: dict[str, Any]) -> AssessmentRecord:
         """Create AssessmentRecord from raw API response dict."""
+        signature = data.get("assessor_signature")
+        signed = data.get("signed_request")
+        recorded = data.get("recorded_at")
+        created: str = data.get("created_at") or data["recorded_at"]
         return cls(
             assessment_id=data["assessment_id"],
             assessor_system_id=data["assessor_system_id"],
@@ -621,8 +946,12 @@ class AssessmentRecord(BaseModel):
             assessed_task_id=str(data["assessed_task_id"]),
             dimension=AssessmentDimension(data["dimension"]),
             assessment=data["assessment"],
-            assessed_at=datetime.fromisoformat(data["assessed_at"]),
-            created_at=datetime.fromisoformat(data["created_at"]),
+            assessed_at=parse_timestamp(data["assessed_at"]),
+            created_at=parse_timestamp(created),
+            evidence_hash=data.get("evidence_hash"),
+            assessor_signature=signature if isinstance(signature, dict) else None,
+            signed_request=signed if isinstance(signed, dict) else None,
+            recorded_at=parse_timestamp(recorded) if recorded else None,
         )
 
 
@@ -641,7 +970,7 @@ class AssessmentsResponse(BaseModel):
     assessments: list[AssessmentRecord] = Field(default_factory=list)
 
     @classmethod
-    def from_api_response(cls, data: dict[str, Any]) -> "AssessmentsResponse":
+    def from_api_response(cls, data: dict[str, Any]) -> AssessmentsResponse:
         """Create AssessmentsResponse from raw API response dict."""
         return cls(
             system_id=data["system_id"],
@@ -692,5 +1021,7 @@ class ATPRequestMeta(BaseModel):
         #   4. Calls execute()/ainvoke() — domain logic sees no ATP calls
     """
 
-    caller_task_id: str | None = None  # caller's current ATP task id (audit trail)
+    # The caller's in-flight Task (version 4 UUID); REQUIRED on every request made
+    # within a Task (spec v0.3 §7.2). ``build_request_context`` sets it.
+    caller_task_id: str | None = None
     dependencies: list[Dependency] = []

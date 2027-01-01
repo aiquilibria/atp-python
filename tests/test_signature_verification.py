@@ -1,7 +1,9 @@
-"""Commit countersignature verification against the spec v0.2.1 vectors (§5.5, §11.4).
+"""Commit countersignature verification (spec v0.3 §11.4).
 
-Signatures are reproduced from the vectors' Ed25519 seed with PyNaCl's signing key
-and verified with the SDK, so the check is real end to end — no mocks.
+The Exchange countersigns with ML-DSA-65 and publishes its keys at ``/exchange/keys``.
+The commits reuse the v0.2.1 vectors' identifiers and ``proof_hash`` cases (§5.5 is
+unchanged); signatures are made here with a fixed-seed ML-DSA-65 key and verified with
+the SDK, so the check is real end to end — no mocks.
 """
 
 import json
@@ -9,13 +11,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID, uuid4
 
-import base58
 import pytest
-from nacl.signing import SigningKey
 
 from atp.core import ATPClient, ATPConfig
 from atp.core.countersignature import countersignature_message, verify_countersignature
 from atp.core.hashing import compute_proof_hash
+from atp.core.identity import RegisteredKey, parse_key_list
+from atp.core.keys import ML_DSA_87, SigningKey, b64url_encode
 from atp.core.models import (
     ATPMetadata,
     Commit,
@@ -28,17 +30,36 @@ from atp.core.models import (
 VECTORS = json.loads(
     (Path(__file__).parent / "vectors" / "vectors_v0.2.1.json").read_text(encoding="utf-8")
 )
-CS = VECTORS["countersignature"]
-CASES = CS["cases"]
-PUBLIC_KEY = CS["public_key_hex"]
+CASES = VECTORS["countersignature"]["cases"]
 PROOF_HASH_CASES = {c["proof_hash"]: c for c in VECTORS["proof_hash"]}
 
-# A different, valid Ed25519 key for the wrong-key negative case.
-OTHER_PUBLIC_KEY = SigningKey(bytes(range(1, 33))).verify_key.encode().hex()
+KID = "exchange-2026-12"
+EXCHANGE_KEY = SigningKey(bytes(range(32)), kid=KID)
+OTHER_KEY = SigningKey(bytes(range(1, 33)), kid=KID)
+VALID_FROM = datetime(2026, 1, 1, tzinfo=UTC)
 
 
-def _vector_key() -> SigningKey:
-    return SigningKey(bytes.fromhex(CS["private_key_seed_hex"]))
+def _keys(key: SigningKey = EXCHANGE_KEY, **validity) -> list[RegisteredKey]:
+    entry = {**key.public_key.to_jwk(key.kid), "valid_from": "2026-01-01T00:00:00Z", **validity}
+    return parse_key_list({"keys": [entry]})
+
+
+KEYS = _keys()
+OTHER_KEYS = _keys(OTHER_KEY)
+
+
+def _sign(case: dict, key: SigningKey = EXCHANGE_KEY) -> dict:
+    message = countersignature_message(
+        case["commit_id"],
+        case["task_id"],
+        case["system_id"],
+        case["proof_hash"],
+        case["cataloged_at"],
+    )
+    return {"alg": key.alg, "kid": key.kid, "sig": b64url_encode(key.sign(message.encode()))}
+
+
+SIGNATURES = {c["cataloged_at"]: _sign(c) for c in CASES}
 
 
 def _flip_hex(s: str) -> str:
@@ -52,25 +73,15 @@ def _verify(case: dict, **overrides) -> bool:
         "system_id": case["system_id"],
         "proof_hash": case["proof_hash"],
         "cataloged_at": case["cataloged_at"],
-        "signature": case["signature"],
-        "public_key": PUBLIC_KEY,
+        "signature": SIGNATURES[case["cataloged_at"]],
+        "exchange_keys": KEYS,
     }
     args.update(overrides)
     return verify_countersignature(**args)
 
 
-# ---------------------------------------------------------------------------
-# Vector reproduction
-# ---------------------------------------------------------------------------
-
-
-def test_public_key_from_seed():
-    assert _vector_key().verify_key.encode().hex() == PUBLIC_KEY
-    assert CS["algorithm"] == "Ed25519"
-
-
 @pytest.mark.parametrize("case", CASES, ids=lambda c: c["cataloged_at"])
-def test_message_and_signature_reproduce(case):
+def test_message_matches_vector(case):
     message = countersignature_message(
         case["commit_id"],
         case["task_id"],
@@ -79,8 +90,6 @@ def test_message_and_signature_reproduce(case):
         case["cataloged_at"],
     )
     assert message == case["message"]
-    signature = _vector_key().sign(message.encode("utf-8")).signature
-    assert base58.b58encode(signature).decode() == case["signature"]
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda c: c["cataloged_at"])
@@ -89,21 +98,17 @@ def test_signature_verifies(case):
 
 
 # ---------------------------------------------------------------------------
-# Negative cases (vectors["countersignature"]["negative"])
+# Negative cases
 # ---------------------------------------------------------------------------
-
-NEGATIVE = {n["mutate"]: n for n in CS["negative"]}
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda c: c["cataloged_at"])
 def test_tampered_proof_hash_is_invalid(case):
-    assert NEGATIVE["proof_hash"]["expect"] == "invalid"
     assert not _verify(case, proof_hash=_flip_hex(case["proof_hash"]))
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda c: c["cataloged_at"])
 def test_tampered_cataloged_at_is_invalid(case):
-    assert NEGATIVE["cataloged_at"]["expect"] == "invalid"
     assert not _verify(case, cataloged_at="2026-02-07T10:30:01Z")
 
 
@@ -115,22 +120,46 @@ def test_reformatted_cataloged_at_is_invalid(case):
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda c: c["cataloged_at"])
-def test_wrong_public_key_is_invalid(case):
-    assert NEGATIVE["public_key"]["expect"] == "invalid"
-    assert not _verify(case, public_key=OTHER_PUBLIC_KEY)
+def test_wrong_key_is_invalid(case):
+    assert not _verify(case, exchange_keys=OTHER_KEYS)
+
+
+def test_unknown_kid_is_invalid():
+    signature = {**SIGNATURES[CASES[0]["cataloged_at"]], "kid": "exchange-2025-01"}
+    assert not _verify(CASES[0], signature=signature)
+
+
+def test_key_outside_its_validity_period_is_invalid():
+    case = CASES[0]
+    assert not _verify(case, exchange_keys=_keys(valid_from="2026-03-01T00:00:00Z"))
+    assert not _verify(case, exchange_keys=_keys(valid_until="2026-02-01T00:00:00Z"))
+    assert _verify(case, exchange_keys=_keys(valid_until="2026-03-01T00:00:00Z"))
+
+
+def test_other_algorithms_are_invalid():
+    # §11.4: the Exchange signs with ML-DSA-65; a valid ML-DSA-87 signature is refused.
+    key87 = SigningKey(bytes(range(32)), alg=ML_DSA_87, kid=KID)
+    case = CASES[0]
+    assert not _verify(case, signature=_sign(case, key87), exchange_keys=_keys(key87))
+
+
+def test_v0_2_ed25519_signature_does_not_verify():
+    # §13.3: v0.2 Ed25519 countersignatures do not carry over to v0.3.
+    assert not _verify(CASES[0], signature=CASES[0]["signature"])
 
 
 @pytest.mark.parametrize(
-    "overrides",
+    "signature",
     [
-        {"signature": "not-base58-0OIl"},
-        {"signature": base58.b58encode(b"short").decode()},
-        {"public_key": "zz" * 32},
-        {"public_key": PUBLIC_KEY[:-2]},
+        None,
+        {"alg": "ML-DSA-65", "kid": KID},
+        {"alg": "ML-DSA-65", "kid": KID, "sig": "not base64url!"},
+        {"alg": "ML-DSA-65", "kid": KID, "sig": b64url_encode(b"short")},
+        {"alg": "Ed25519", "kid": KID, "sig": b64url_encode(bytes(64))},
     ],
 )
-def test_malformed_encodings_are_invalid(overrides):
-    assert not _verify(CASES[0], **overrides)
+def test_malformed_signatures_are_invalid(signature):
+    assert not _verify(CASES[0], signature=signature)
 
 
 # ---------------------------------------------------------------------------
@@ -167,7 +196,7 @@ def _api_commit(case: dict) -> dict:
             "timestamp": ph["timestamp"],
         },
         "status": "confirmed",
-        "signature": case["signature"],
+        "signature": SIGNATURES[case["cataloged_at"]],
         "cataloged_at": case["cataloged_at"],
         "created_at": case["cataloged_at"],
     }
@@ -183,19 +212,19 @@ def test_commit_proof_hash_matches_vector(case):
 @pytest.mark.parametrize("case", CASES, ids=lambda c: c["cataloged_at"])
 def test_client_verifies_commit(case):
     commit = Commit.from_api_response(_api_commit(case))
-    assert _client().verify_signature(commit, PUBLIC_KEY)
+    assert _client().verify_signature(commit, KEYS)
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda c: c["cataloged_at"])
 def test_client_rejects_wrong_key(case):
     commit = Commit.from_api_response(_api_commit(case))
-    assert not _client().verify_signature(commit, OTHER_PUBLIC_KEY)
+    assert not _client().verify_signature(commit, OTHER_KEYS)
 
 
 def test_client_rejects_tampered_sketch():
     body = _api_commit(CASES[0])
     body["proof_sketch"]["cryptography"]["outcome_hash"] = "sha256:" + "0" * 64
-    assert not _client().verify_signature(Commit.from_api_response(body), PUBLIC_KEY)
+    assert not _client().verify_signature(Commit.from_api_response(body), KEYS)
 
 
 def test_client_falls_back_to_canonical_cataloged_at():
@@ -204,7 +233,7 @@ def test_client_falls_back_to_canonical_cataloged_at():
         update={"cataloged_at_raw": None}
     )
     assert commit.cataloged_at == datetime(2026, 2, 7, 10, 30, 0, 410000, tzinfo=UTC)
-    assert _client().verify_signature(commit, PUBLIC_KEY)
+    assert _client().verify_signature(commit, KEYS)
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda c: c["cataloged_at"])
@@ -214,15 +243,15 @@ def test_client_verifies_commit_response(case):
         system_id=case["system_id"],
         task_id=case["task_id"],
         status="confirmed",
-        signature=case["signature"],
+        signature=SIGNATURES[case["cataloged_at"]],
         cataloged_at=datetime.fromisoformat(case["cataloged_at"]),
         cataloged_at_raw=case["cataloged_at"],
         created_at=datetime.fromisoformat(case["cataloged_at"]),
         message="ok",
         proof_hash=case["proof_hash"],
     )
-    assert _client().verify_signature(receipt, PUBLIC_KEY)
-    assert not _client().verify_signature(receipt, OTHER_PUBLIC_KEY)
+    assert _client().verify_signature(receipt, KEYS)
+    assert not _client().verify_signature(receipt, OTHER_KEYS)
 
 
 def test_commit_response_without_proof_hash_is_rejected():
@@ -231,21 +260,19 @@ def test_commit_response_without_proof_hash_is_rejected():
         system_id="a1b2b3",
         task_id=CASES[0]["task_id"],
         status="confirmed",
-        signature=CASES[0]["signature"],
+        signature=SIGNATURES[CASES[0]["cataloged_at"]],
         cataloged_at_raw=CASES[0]["cataloged_at"],
         created_at=datetime.now(UTC),
         message="ok",
     )
     with pytest.raises(ValueError, match="proof_hash"):
-        _client().verify_signature(receipt, PUBLIC_KEY)
+        _client().verify_signature(receipt, KEYS)
 
 
-def test_missing_signature_or_key_is_an_error():
+def test_missing_signature_is_an_error():
     commit = Commit.from_api_response(_api_commit(CASES[0]))
-    with pytest.raises(ValueError, match="public key"):
-        _client().verify_signature(commit, None)
     with pytest.raises(ValueError, match="signature"):
-        _client().verify_signature(commit.model_copy(update={"signature": None}), PUBLIC_KEY)
+        _client().verify_signature(commit.model_copy(update={"signature": None}), KEYS)
 
 
 # ---------------------------------------------------------------------------

@@ -56,7 +56,7 @@ uv run mypy src/atp
 
 ## 🔧 Code Standards
 
-- **Python Version**: 3.12+
+- **Python Version**: 3.15+ (`SSLContext.set_groups`, spec §7.7; `.python-version`)
 - **Line Length**: 100 characters
 - **Docstrings**: Required for public APIs
 - **Type Hints**: Strongly encouraged

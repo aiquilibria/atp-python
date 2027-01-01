@@ -24,10 +24,10 @@ from atp.core.exceptions import ATPProofNotFoundError
 from atp.core.models import DEFAULT_CLASSIFICATION
 from atp.core.proof import (
     build_error_outcome,
-    build_invocation,
     build_outcome,
     build_proof,
     build_response_context,
+    record_request,
     require_valid_task_id,
 )
 
@@ -66,7 +66,8 @@ class FrameworkAdapter(ABC):
             async def register(self, agent_config):
                 registration = await self.client.register_system(
                     name=agent_config.name,
-                    system_type="agent"
+                    system_type="agent",
+                    url=agent_config.challenge_url,  # REQUIRED (spec §4.5)
                 )
                 self.system_id = registration.system_id
                 return registration
@@ -97,8 +98,8 @@ class FrameworkAdapter(ABC):
                     raise ProofNotFoundError(f"No proof for task {task_id}")
                 return record
 
-    To serve the JSON-RPC ``atp.challenge`` endpoint itself (challenger validation
-    against the Exchange and the spec §12.2 error codes), use
+    To serve the JSON-RPC ``atp.challenge`` endpoint itself (verification of the
+    signed Challenge and the spec §12.2 error codes), use
     ``atp.core.ChallengeHandler`` — ``MinimalAdapter.handle_challenge`` shows the
     wiring.
     """
@@ -154,7 +155,7 @@ class MinimalAdapter(FrameworkAdapter):
         adapter = MinimalAdapter(config)
 
         # Register
-        await adapter.register(name="my-agent")
+        await adapter.register(name="my-agent", url="https://my-agent.example.com/challenge")
 
         # On task completion
         task_id = new_task_id()  # version 4 UUID, generated before execution
@@ -168,7 +169,7 @@ class MinimalAdapter(FrameworkAdapter):
         response = await adapter.handle_challenge(request_body)
     """
 
-    def __init__(self, config: "ATPConfig", challenge_policy: ChallengePolicy | None = None):
+    def __init__(self, config: ATPConfig, challenge_policy: ChallengePolicy | None = None):
         """
         Initialize minimal adapter.
 
@@ -198,9 +199,10 @@ class MinimalAdapter(FrameworkAdapter):
 
         Args:
             name: Agent name.
-            url: Publicly accessible URL of the agent (challenge endpoint). The
-                Exchange HEAD-checks this and stores the verification result. Required
-                for marketplace publishing.
+            url: REQUIRED (spec §4.5): the endpoint at which the agent's Challenges
+                are answered (JSON-RPC, §12.2), served by the agent or on its behalf.
+                The Exchange HEAD-checks this and stores the verification result.
+                Without it the registration is refused (``ATPRegistrationError``).
             proof_ttl_seconds: How long the agent retains full proofs for
                 challenge-response (seconds). Defaults to the Exchange default (90 days).
             capabilities: Explicit capability declarations to register. When omitted,
@@ -237,6 +239,9 @@ class MinimalAdapter(FrameworkAdapter):
         artifacts: dict[str, Any] | None = None,
         classification: Capability | None = None,
         error: dict[str, str] | None = None,
+        request: Any = None,
+        signed: Any = None,
+        dependencies: list[Any] | None = None,
         **kwargs,
     ) -> dict[str, Any]:
         """
@@ -256,9 +261,17 @@ class MinimalAdapter(FrameworkAdapter):
                 is then ``{status: "error", error: {...}}`` with any ``response``
                 and ``artifacts`` as partial results (spec §5.1). See
                 ``on_task_failed``.
+            request: The request the task executed (its body or ATP request context,
+                spec §7.2): its ``requester_system_uri`` and ``caller_task_id`` are
+                recorded, and the Task's context names that Task (spec v0.3 §5.1).
+            signed: Or the signed invocation of a signed request (§7.5): recorded as a
+                ``ucan/invocation`` part, and the context names its ``iss`` and
+                ``meta.atp.caller_task_id``.
+            dependencies: The Tasks this Task relied on (spec §8.4), e.g. the
+                ``AnswerCheck.dependency`` of each answer it received.
             classification: ATP classification for this task. When ``None``,
                 ``ATPClient.create_commit()`` automatically substitutes
-                ``DEFAULT_CLASSIFICATION`` (question-answering).
+                ``DEFAULT_CLASSIFICATION`` (``unclassified``).
                 Provide a real ``Capability`` for accurate task-type tracking::
 
                     from atp.core.models import Capability, Ontology
@@ -298,15 +311,18 @@ class MinimalAdapter(FrameworkAdapter):
                 # An extra member, recorded and hashed with the outcome (spec §5.1).
                 outcome["result"]["artifacts"] = artifacts
 
+        invocation, context = record_request(query, request=request, signed=signed)
         proof = build_proof(
             system_uri=system_uri,
             system_type=self.client._system_types.get(self.system_id, "agent"),
             task_id=task_id,
-            invocation=build_invocation(query),
+            invocation=invocation,
             outcome=outcome,
             classification=classification or DEFAULT_CLASSIFICATION,
+            dependencies=list(dependencies or []),
             timestamp=now,
             ttl_seconds=self.config.proof_ttl_seconds,
+            context=context,
         )
 
         # Store locally (full proof with content)
@@ -366,8 +382,8 @@ class MinimalAdapter(FrameworkAdapter):
         """
         Serve one JSON-RPC 2.0 ``atp.challenge`` request (spec §12.2).
 
-        Validates the challenger against the Exchange, then returns the full proof
-        record or a JSON-RPC error (``-32001``/``-32002``/``-32003``).
+        Verifies the signed Challenge (spec §7.5, §10), then returns the full proof
+        record or a JSON-RPC error (``-32001`` … ``-32006``).
         """
         return await self.challenge_handler.handle(request)
 

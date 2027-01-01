@@ -1,21 +1,34 @@
 [project]
 name = "atp-python"
-version = "0.2.1"
+version = "0.3.0.dev0"
 description = "Agent Trust Protocol (ATP) SDK"
-requires-python = ">=3.12"
+requires-python = ">=3.15"
 dependencies = [
     "aiosqlite==0.22.1",
     "base58==2.1.1",
+    "cryptography==51.0.0",
     "httpx==0.28.1",
-    "pynacl==1.6.2",
     "python-dotenv==1.2.4",
     "pydantic==2.14.2",
     "structlog==26.1.0",
     "rfc8785==0.1.4",
 ]
 
+[project.scripts]
+# Create, register, and run a Construct (atp.construct.cli).
+atp-construct = "atp.construct.cli:main"
+
 [project.optional-dependencies]
+# `atp-construct serve`: an ASGI server.
+serve = [
+    "uvicorn==0.55.0",
+]
+# examples/shell_mcp_server.py: the official MCP Python SDK.
+examples = [
+    "mcp==2.3.0",
+]
 dev = [
+    "mcp==2.3.0",
     "ruff==0.17.3",
     "mypy==2.4.1",
     "pytest==9.2.0",
@@ -32,14 +45,14 @@ packages = ["src/atp"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py312"
+target-version = "py315"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "N", "W", "UP"]
 ignore = ["E501"]  # Line too long (handled by formatter)
 
 [tool.mypy]
-python_version = "3.12"
+python_version = "3.15"
 warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = false
