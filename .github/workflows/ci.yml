@@ -15,6 +15,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Python 3.15 (.python-version): SSLContext.set_groups restricts TLS key exchange to
+      # ML-KEM (spec §7.7); its ssl module must link OpenSSL 3.5 or later.
       - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
-      - run: uv run --extra dev pytest -q
+        with:
+          python-version: "3.15"
+      - run: uv run --extra dev --extra serve python -c "import ssl, sys; print(sys.version, ssl.OPENSSL_VERSION); assert ssl.OPENSSL_VERSION_INFO[:2] >= (3, 5)"
+      - run: uv run --extra dev --extra serve pytest -q
       - run: uv run --extra dev ruff check src tests
+      - run: uv run --extra dev ruff format --check src tests
+      - run: uv run --extra dev mypy src
