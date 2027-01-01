@@ -260,7 +260,8 @@ async def test_sdk_0_2_0_record_verifies_against_its_original_hashes(config, pro
     from unittest.mock import AsyncMock
 
     from atp.core import ATPClient, ChallengeHandler
-    from atp.core.models import ProofSketch, System
+    from atp.core.models import ProofSketch
+    from tests.core._factory import as_challenge_target, signed_challenge
 
     await proof_store.list()
     now = datetime.now(UTC)
@@ -288,24 +289,10 @@ async def test_sdk_0_2_0_record_verifies_against_its_original_hashes(config, pro
         }
     )
 
-    target = ATPClient(ATPConfig(api_key="k", exchange_url="https://exchange.example.com"))
-    target.get_system = AsyncMock(
-        return_value=System(system_id="c9", type="agent", name="c", created_at=now)
+    target = as_challenge_target(
+        ATPClient(ATPConfig(api_key="k", exchange_url="https://exchange.example.com"))
     )
-    response = await ChallengeHandler(proof_store, target).handle(
-        {
-            "jsonrpc": "2.0",
-            "method": "atp.challenge",
-            "params": {
-                "task_id": LEGACY_TASK,
-                "challenger": {
-                    "system_id": "c9",
-                    "atp_exchange_url": "https://exchange.example.com",
-                },
-            },
-            "id": 1,
-        }
-    )
+    response = await ChallengeHandler(proof_store, target).handle(signed_challenge(LEGACY_TASK))
     received = json.loads(json.dumps(response["result"]))  # over the wire
 
     challenger = ATPClient(ATPConfig(api_key="k", exchange_url="https://exchange.example.com"))

@@ -9,12 +9,13 @@ import logging
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import wraps
 from typing import Any, TypeVar
 
 from atp.core.client import ATPClient
 from atp.core.config import ATPConfig
+from atp.core.identity import did_from_system_uri
 from atp.core.models import (
     DEFAULT_CLASSIFICATION,
     AssessmentDimension,
@@ -26,13 +27,23 @@ from atp.core.models import (
 )
 from atp.core.proof import (
     build_error_outcome,
-    build_invocation,
     build_outcome,
     build_proof,
+    build_request_context,
     build_response_context,
     new_task_id,
+    record_request,
+)
+from atp.core.signed_requests import (
+    MCP_COMMAND,
+    SignedEnvelopes,
+    invoke,
+    mcp_args,
+    mcp_tools_call_params,
 )
 from atp.core.storage import ProofStore
+from atp.core.transport import transport_security_error
+from atp.core.ucan import Delegation
 from atp.core.verification import check_proof_hashes, compare_with_sketch
 
 logger = logging.getLogger(__name__)
@@ -41,9 +52,7 @@ logger = logging.getLogger(__name__)
 # Set by ATPTaskContext.__aenter__, reset in __aexit__.
 # ATPClientSession reads this to auto-register MCP tool-call proofs as
 # dependencies on the active task without any explicit plumbing in the agent.
-_current_atp_task: ContextVar["ATPTaskContext | None"] = ContextVar(
-    "_current_atp_task", default=None
-)
+_current_atp_task: ContextVar[ATPTaskContext | None] = ContextVar("_current_atp_task", default=None)
 
 T = TypeVar("T")
 
@@ -71,10 +80,21 @@ class ATPTaskContext:
         query: str,
         config: ATPConfig | None = None,
         classification: Capability | None = None,
+        *,
+        request: Any = None,
+        signed: Any = None,
     ):
         self.client = client
         self.proof_store = proof_store
         self.query = query
+        # The request this Task executes (spec v0.3 §5.1): its ATP request context
+        # (``request``) or its signed invocation (``signed``) identifies the caller,
+        # whose Task the context names (``invoked_by``).
+        self.request = request
+        self.signed = signed
+        # Answers received without a commit that could be read (§8.2): recorded as
+        # received in this Task's outcome (``outcome["received"]``).
+        self._received: list[dict[str, Any]] = []
         self.config = config or client.config
         self.atp_task_id = new_task_id()
         self.response: str | None = None
@@ -166,20 +186,23 @@ class ATPTaskContext:
         system_uri = self.client._system_uris.get(system_id, f"{exchange_url}/systems/{system_id}")
         system_type = self.client._system_types.get(system_id, "agent")
 
+        invocation, context = record_request(self.query, request=self.request, signed=self.signed)
+        outcome = (
+            self._error_outcome if self._error_outcome is not None else build_outcome(self.response)
+        )
+        if self._received:
+            outcome = {**outcome, "received": list(self._received)}
         proof = build_proof(
             system_uri=system_uri,
             system_type=system_type,
             task_id=self.atp_task_id,
-            invocation=build_invocation(self.query),
-            outcome=(
-                self._error_outcome
-                if self._error_outcome is not None
-                else build_outcome(self.response)
-            ),
+            invocation=invocation,
+            outcome=outcome,
             classification=self._classification,
             dependencies=self._dependencies,
             timestamp=now,
             ttl_seconds=self.config.proof_ttl_seconds,
+            context=context,
         )
 
         # Full Proof stays local (challenge-response); only the sketch is committed.
@@ -193,6 +216,94 @@ class ATPTaskContext:
         self.proof = proof
         self.outcome = proof.outcome
         self._committed = True
+
+    async def receive_answer(self, response: Any, **kwargs: Any) -> Any:
+        """
+        Receive the complete answer to a request this Task made (spec §8.2), with
+        ``ATPClient.receive_answer``: its commit is read (again, for at most 300 seconds,
+        while it cannot be read), the outcome and the context are checked, and the
+        entry is added to this Task's dependencies. An answer whose commit could not be
+        read is recorded as received in this Task's outcome (``outcome["received"]``),
+        its Task listed with Integrity ``compromised``, and reported; this Task is
+        committed all the same, and its Proof, the finding's evidence, is kept at least
+        ``proof_ttl_seconds`` from the finding's ``recorded_at`` (spec v0.3 §5.1,
+        ``ProofStore.retain``). Returns the ``AnswerCheck``.
+        """
+        check = await self.client.receive_answer(
+            response, caller_task_id=self.atp_task_id, **kwargs
+        )
+        if check.dependency is not None:
+            self._dependencies.append(check.dependency)
+        if check.uncommitted:
+            self._received.append(check.received_entry())
+        if check.recorded_at is not None:
+            ttl = timedelta(seconds=self.client.config.proof_ttl_seconds)
+            await self.proof_store.retain(self.atp_task_id, check.recorded_at + ttl)
+        return check
+
+    def request_context(
+        self,
+        dependencies: list[dict[str, Any]] | None = None,
+        requirements: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """
+        The ATP request context for a request this Task makes (spec §7.2), with
+        ``caller_task_id`` set to this Task — REQUIRED on every request made
+        within a Task.
+        """
+        return build_request_context(
+            self.atp_task_id,
+            requester_system_uri=self.client.system_uri,
+            dependencies=dependencies,
+            requirements=requirements,
+        )
+
+    def sign_request(
+        self,
+        *,
+        aud: str,
+        cmd: str,
+        args: dict[str, Any],
+        chain: list[Delegation] | None = None,
+    ) -> SignedEnvelopes:
+        """
+        Sign a request this Task makes (spec §7.5) with the client's registered key:
+        ``meta.atp.caller_task_id`` is this Task, and for a delegated capability
+        ``chain`` is the delegation chain held (root first). Carry the result with
+        a transport binding (``http_headers``, ``with_jsonrpc_params``, ``with_meta``).
+        """
+        key, did = self.client.signing_key, self.client.did
+        if key is None or did is None:
+            raise RuntimeError("Signing a request needs a registered system and its signing key")
+        invocation = invoke(
+            key,
+            iss=did,
+            aud=aud,
+            cmd=cmd,
+            args=args,
+            chain=chain,
+            caller_task_id=self.atp_task_id,
+        )
+        return SignedEnvelopes.of(invocation, chain or [])
+
+    def sign_mcp_tools_call(
+        self,
+        *,
+        aud: str,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+        cmd: str = MCP_COMMAND,
+        chain: list[Delegation] | None = None,
+    ) -> dict[str, Any]:
+        """
+        The ``params`` of an MCP ``tools/call`` this Task makes, signed in the MCP
+        binding (spec §7.5): ``cmd`` is the command of the endpoint called (``/`` for
+        a system that defines none; for a Construct's server endpoint ``/mcp/crm``,
+        ``/crm``), ``args`` are ``{"name": name, "arguments": arguments}``, and
+        ``_meta`` carries the signed request beside the request context (§7.2).
+        """
+        signed = self.sign_request(aud=aud, cmd=cmd, args=mcp_args(name, arguments), chain=chain)
+        return mcp_tools_call_params(name, arguments, signed, self.request_context())
 
     def response_context(self) -> dict[str, Any]:
         """
@@ -235,6 +346,9 @@ async def atp_task(
     query: str,
     config: ATPConfig | None = None,
     classification: Capability | None = None,
+    *,
+    request: Any = None,
+    signed: Any = None,
 ):
     """
     Async context manager for ATP tasks.
@@ -244,8 +358,14 @@ async def atp_task(
         proof_store: Local proof storage backend.
         query: The input query text for this task.
         config: Optional override config (defaults to client.config).
+        request: The request the Task executes (its body or ATP request context,
+            spec §7.2): its ``requester_system_uri`` and ``caller_task_id`` are
+            recorded and the Task's context names them (spec v0.3 §5.1).
+        signed: Or the signed invocation of a signed request (§7.5), recorded as a
+            ``ucan/invocation`` part; the context names its ``iss`` and
+            ``meta.atp.caller_task_id``.
         classification: ATP task classification (ATP v0.2.0+).
-            Defaults to ``DEFAULT_CLASSIFICATION`` (question-answering) when
+            Defaults to ``DEFAULT_CLASSIFICATION`` (``unclassified``) when
             not provided. Supply a real ``Capability`` for accurate tracking::
 
                 from atp.core.models import Capability, Ontology
@@ -271,7 +391,9 @@ async def atp_task(
 
         logger.info(f"ATP Task ID: {task.atp_task_id}")
     """
-    context = ATPTaskContext(client, proof_store, query, config, classification)
+    context = ATPTaskContext(
+        client, proof_store, query, config, classification, request=request, signed=signed
+    )
     async with context:
         yield context
 
@@ -337,14 +459,16 @@ async def challenge_and_verify(
     task_id: str,
     expected_invocation: dict[str, Any] | None = None,
     expected_outcome: dict[str, Any] | None = None,
+    target_system_uri: str | None = None,
+    caller_task_id: str | None = None,
 ) -> tuple[dict, bool, str]:
     """
     Challenge an agent for proof and automatically verify against ATP Exchange.
 
     The *caller* (``client``) must be a registered ATP system — i.e.
     ``client.register_system()`` must have been called before invoking this
-    function.  The caller's registered system acts as the assessor: it provides
-    the challenger identity sent in the JSON-RPC challenge request and is the
+    function.  The caller's registered system acts as the assessor: it signs the
+    JSON-RPC challenge request with its registered key (spec §7.5, §10) and is the
     entity whose name appears on the integrity assessment committed to the
     Exchange on success or failure.
 
@@ -355,7 +479,7 @@ async def challenge_and_verify(
     this function.
 
     Steps:
-    1. Include challenger identity in JSON-RPC challenge request
+    1. Sign the JSON-RPC challenge for the target (its System URI names it)
     2. Verify the received Proof against its own hashes, as received (spec §5.1)
     3. Verify the hashes against the committed Proof Sketch (spec §9.2)
     4. Optionally verify invocation/outcome content
@@ -367,6 +491,9 @@ async def challenge_and_verify(
         task_id: Task ID to challenge for
         expected_invocation: Optional invocation dict to verify content
         expected_outcome: Optional outcome dict to verify content
+        target_system_uri: The challenged system's System URI (the Challenge's
+            ``sub``, spec §10)
+        caller_task_id: The caller's Task within which the Challenge is made
 
     Returns:
         tuple: (proof_dict, verified, message) — ``proof_dict`` is the full
@@ -380,38 +507,18 @@ async def challenge_and_verify(
 
     if not system_id:
         return {}, False, "No registered system found. Call client.register_system() first."
+    if not target_system_uri:
+        return {}, False, "The target's System URI is needed to sign the Challenge (spec §10)"
 
     try:
-        system = await client.get_system(system_id)
-        challenger_identity: dict[str, Any] = {
-            "atp_exchange_url": client.config.exchange_url or "http://localhost:80",
-            "system_id": system_id,
-            "system_type": system.type,
-            "system_name": system.name,
-            "extensions": {},
-        }
-    except Exception:
-        challenger_identity = {
-            "atp_exchange_url": client.config.exchange_url or "http://localhost:80",
-            "system_id": system_id,
-            "system_type": "agent",
-            "system_name": "ATPClient",
-            "extensions": {},
-        }
-
-    # ATP v0.2.0 flat challenge params
-    request_payload = {
-        "jsonrpc": "2.0",
-        "method": "atp.challenge",
-        "params": {
-            "task_id": task_id,
-            "challenger": challenger_identity,
-        },
-        "id": 1,
-    }
+        request_payload = client.challenge_request(
+            task_id, did_from_system_uri(target_system_uri), caller_task_id=caller_task_id
+        )
+    except (RuntimeError, ValueError) as e:
+        return {}, False, f"Cannot sign the Challenge: {e}"
 
     try:
-        async with httpx.AsyncClient() as http_client:
+        async with httpx.AsyncClient(verify=client.tls_verify(agent_url)) as http_client:
             response = await http_client.post(agent_url, json=request_payload, timeout=30.0)
             response.raise_for_status()
             data = response.json()
@@ -421,7 +528,8 @@ async def challenge_and_verify(
 
             stored_proof = data["result"]
     except Exception as e:
-        return {}, False, f"Challenge request failed: {e}"
+        reason = transport_security_error(e, agent_url) or e
+        return {}, False, f"Challenge request failed: {reason}"
 
     # The result is the full Proof of spec §5.1, verified exactly as received.
     try:
@@ -446,6 +554,7 @@ async def challenge_and_verify(
                 dimension=AssessmentDimension.INTEGRITY,
                 assessment=assessment,
                 assessed_at=datetime.now(UTC),
+                evidence=stored_proof,  # the Proof the Challenge returned (§9.3)
             )
             logger.info(
                 f"Integrity assessment ({assessment.value}) submitted to Exchange — "
@@ -470,6 +579,12 @@ async def challenge_and_verify(
         # Network/exchange errors are ambiguous — no assessment reported
         return stored_proof, False, f"Failed to verify with ATP Exchange: {e}"
     ok, message = compare_with_sketch(stored_proof, commit.proof_sketch)
+    if ok:
+        # §9.2 step 13 for a Construct's Task for a call made with a token.
+        try:
+            ok, message = await client.check_token_call_listing(stored_proof)
+        except Exception as e:
+            return stored_proof, False, f"Failed to verify with ATP Exchange: {e}"
     if not ok:
         await _report(IntegrityAssessment.COMPROMISED)
         return stored_proof, False, message
@@ -526,6 +641,7 @@ async def pre_challenge_dependencies(
     client: ATPClient,
     agent_dependencies: list,
     dependencies: list[Dependency | dict],
+    caller_task_id: str | None = None,
 ) -> None:
     """
     Challenge upstream ATP proofs declared in ``ATPRequestMeta.dependencies``.
@@ -552,6 +668,10 @@ async def pre_challenge_dependencies(
         agent_dependencies: The agent's live dependency list (``self._atp_dependencies``).
         dependencies:       List of ``Dependency`` objects or raw dicts from
                             ``atp_metadata.dependencies`` in the inbound request.
+        caller_task_id:     The agent's Task within which the Challenges are made.
+
+    A Challenge is signed for its target, so an entry needs ``system_uri`` as well
+    as ``challenge_url``; entries without it are skipped with a warning.
     """
     for raw in dependencies:
         dep = Dependency(**raw) if isinstance(raw, dict) else raw
@@ -561,12 +681,17 @@ async def pre_challenge_dependencies(
         if not dep.task_id:
             logger.warning("atp_request_meta_dep_missing_task_id dep=%s", str(raw))
             continue
+        if not dep.system_uri:
+            logger.warning("atp_request_meta_dep_missing_system_uri dep=%s", str(raw))
+            continue
 
         try:
             proof_dict, verified, msg = await challenge_and_verify(
                 client=client,
                 agent_url=dep.challenge_url,
                 task_id=dep.task_id,
+                target_system_uri=dep.system_uri,
+                caller_task_id=caller_task_id,
             )
             if verified and proof_dict:
                 agent_dependencies.append(

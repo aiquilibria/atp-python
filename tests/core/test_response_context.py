@@ -98,3 +98,28 @@ async def test_verify_response_hashes_the_outcome_object_and_rejects_text():
     assert await client.verify_response("commit-1", proof.outcome)
     with pytest.raises(TypeError, match="outcome object"):
         await client.verify_response("commit-1", "Diagnosis: stable")
+
+
+@pytest.mark.parametrize(
+    "bind",
+    [
+        lambda c: {"content": [], "_meta": {"_atp_task_id": TASK_ID, "atp/response": c}},
+        lambda c: {"kind": "message", "parts": [], "metadata": {"atp/response": c}},
+        lambda c: {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"content": [], "_meta": {"atp/response": c}},
+        },
+    ],
+    ids=["mcp-call-tool-result", "a2a-reply", "json-rpc-envelope"],
+)
+async def test_response_binding_of_mcp_and_a2a(bind):
+    """§7.5 response binding: _meta["atp/response"] and metadata["atp/response"]."""
+    from atp.core.proof import response_context_of
+
+    proof = _proof()
+    context = build_response_context(proof)
+    assert response_context_of(bind(context)) == context
+    verified, _, _ = await _client(proof).verify_response_context(bind(context))
+    assert verified
+    assert response_context_of({"_meta": {"atp/response": "x"}}) is None
