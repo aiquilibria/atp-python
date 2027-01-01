@@ -162,7 +162,7 @@ class Signer(Protocol):
     Anything that signs with a registered key (spec §4.6): ``alg``, ``kid``, its
     ``public_key``, and ``sign``, which returns a pure ML-DSA signature (empty
     context) over ``message``. ``SigningKey`` holds the key in process; a signer
-    backed by a key service (an HSM or a cloud KMS) keeps it there.
+    backed by a key service (a hardware security module, for example) keeps it there.
     """
 
     alg: str
